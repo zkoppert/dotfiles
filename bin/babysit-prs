@@ -6,7 +6,7 @@ set -euo pipefail
 # Brew prepends /opt/homebrew/bin in interactive shells; replicate here
 # so `gh`, `python3`, and (optionally) `terminal-notifier` are on PATH
 # when launchd invokes us directly.
-export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"
+export PATH="$HOME/.local/share/agent-pr-notifications/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"
 
 companion="$HOME/repos/babysit-prs/babysit_prs.py"
 exec /usr/bin/env python3 "$companion" "$@"

@@ -37,6 +37,23 @@ class BabysitPrsWrapperTest(unittest.TestCase):
         self.env = dict(os.environ)
         self.env["HOME"] = str(self.home)
 
+    def test_uses_scoped_notifier_and_preserves_its_deferral_result(self) -> None:
+        adapter = self.home / ".local/share/agent-pr-notifications/bin/terminal-notifier"
+        adapter.parent.mkdir(parents=True)
+        adapter.write_text("#!/bin/sh\nexit 75\n")
+        adapter.chmod(0o755)
+        companion = self.home / "repos/babysit-prs/babysit_prs.py"
+        companion.write_text(
+            "import json, os, shutil, subprocess\n"
+            "notifier = shutil.which('terminal-notifier')\n"
+            "result = subprocess.run([notifier, '-message', 'https://github.com/acme/widgets/pull/7'], check=False)\n"
+            "with open(os.path.join(os.environ['HOME'], 'result.json'), 'w') as output:\n"
+            "    json.dump({'notifier': notifier, 'exit': result.returncode}, output)\n"
+        )
+        subprocess.run([str(self.wrapper)], env=self.env, check=True, capture_output=True)
+        result = json.loads((self.home / "result.json").read_text())
+        self.assertEqual(result, {"notifier": str(adapter), "exit": 75})
+
     def test_forwards_arguments_without_adding_deployment_flags(self) -> None:
         subprocess.run(
             [str(self.wrapper), "--dry-run", "--owner", "example-org"],

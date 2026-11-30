@@ -33,6 +33,7 @@ import argparse
 import contextlib
 import datetime
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -1538,11 +1539,74 @@ def mark_thread_done(thread_id: str) -> None:
     run_gh(["api", "-X", "DELETE", f"/notifications/threads/{thread_id}"], timeout=20)
 
 
-def macos_notify(title: str, message: str, url: str) -> None:
+DEFERRED_ROOT = Path.home() / ".local/state/agent-pr-notifications/triage-deferred"
+
+
+def deferred_directory(todo_file: Path) -> Path:
+    return DEFERRED_ROOT / hashlib.sha256(str(todo_file.resolve()).encode()).hexdigest()
+
+
+def load_deferred(todo_file: Path) -> dict:
+    directory = deferred_directory(todo_file)
+    if not directory.exists():
+        return {}
+    pending = {}
+    for path in directory.iterdir():
+        if path.suffix == ".json":
+            snapshot = json.loads(path.read_text())
+            classification = Classification(**snapshot["classification"])
+            if not classification.direct_mention or classification.bucket not in {BUCKET_Q2, BUCKET_INBOX}:
+                raise ValueError("Invalid deferred mention classification")
+            pending[str(snapshot["notification"]["id"])] = snapshot
+    return pending
+
+
+def save_deferred(todo_file: Path, notif: dict, classification: Classification) -> None:
+    directory = deferred_directory(todo_file)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    destination = directory / (hashlib.sha256(str(notif["id"]).encode()).hexdigest() + ".json")
+    fd, temporary = tempfile.mkstemp(dir=directory, prefix=".pending-")
+    try:
+        with os.fdopen(fd, "w") as handle:
+            json.dump({"notification": notif, "classification": vars(classification)}, handle)
+        try:
+            os.link(temporary, destination)
+        except FileExistsError:
+            pass
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def forget_deferred(todo_file: Path, thread_id: str) -> None:
+    path = deferred_directory(todo_file) / (hashlib.sha256(thread_id.encode()).hexdigest() + ".json")
+    path.unlink(missing_ok=True)
+
+
+def agent_owns_pr(url: str, *, dry_run: bool) -> bool:
+    command = Path.home() / ".local/bin/agent-pr-notifications"
+    try:
+        result = subprocess.run(
+            [str(command), "check", url, *(["--dry-run"] if dry_run else [])],
+            check=False, capture_output=True, text=True, timeout=10,
+        )
+        if result.returncode in {0, 75}:
+            if result.stderr:
+                logger.warning("PR ownership filter: %s", result.stderr.strip())
+            return result.returncode == 75
+        logger.error("PR ownership filter exited %s: %s", result.returncode, result.stderr)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.error("PR ownership filter unavailable: %s", exc)
+    if not dry_run:
+        macos_notify("PR notification filter", "Agent activity check failed. PR notifications remain enabled.",
+                     "https://github.com/notifications")
+    return False
+
+
+def macos_notify(title: str, message: str, url: str) -> bool:
     """Send a clickable macOS notification through terminal-notifier."""
     if not url:
         logger.warning("macos_notify skipped because the destination URL is empty")
-        return
+        return False
     try:
         result = subprocess.run(
             [
@@ -1567,8 +1631,10 @@ def macos_notify(title: str, message: str, url: str) -> None:
                 result.returncode,
                 result.stderr.strip(),
             )
+        return result.returncode == 0
     except (subprocess.SubprocessError, FileNotFoundError) as exc:
         logger.warning("macos_notify failed: %s", exc)
+        return False
 
 
 def get_my_login() -> str:
@@ -1944,17 +2010,30 @@ def run(args: argparse.Namespace) -> TriageStats:
     seen_ids = existing_thread_ids(data)
     mutations = TodoMutations()
     direct_mention_thread_ids: set[str] = set()
+    pending_ready: dict[str, dict] = {}
+    try:
+        pending = load_deferred(args.todo_file)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        logger.error("Deferred notification lookup failed: %s", exc)
+        pending = None
+        if not args.dry_run and not args.no_notify:
+            macos_notify("PR notification filter", "Deferred alert lookup failed. PR notifications remain enabled.", "https://github.com/notifications")
+    if pending:
+        current = {str(item.get("id") or ""): item for item in notifications}
+        current.update({key: value["notification"] for key, value in pending.items()})
+        notifications = list(current.values())
 
     for notif in notifications:
         thread_id = str(notif.get("id") or "")
-        if thread_id and thread_id in seen_ids:
+        if thread_id and thread_id in seen_ids and thread_id not in (pending or {}):
             stats.already_tracked += 1
             continue
-        classification = classify(
-            notif,
-            my_login=my_login,
-            q1_logins=NUX_TEAM_LOGINS_Q1,
-        )
+        if thread_id in (pending or {}):
+            classification = Classification(**pending[thread_id]["classification"])
+            if fetch_thread_state(notif) in CLOSED_STATES:
+                classification = Classification(BUCKET_DROP, "deferred mention on terminal PR")
+        else:
+            classification = classify(notif, my_login=my_login, q1_logins=NUX_TEAM_LOGINS_Q1)
         logger.debug(
             "thread %s → %s (%s)",
             thread_id,
@@ -1973,6 +2052,8 @@ def run(args: argparse.Namespace) -> TriageStats:
             if not args.dry_run:
                 try:
                     mark_thread_done(thread_id)
+                    if thread_id in (pending or {}):
+                        forget_deferred(args.todo_file, thread_id)
                 except (
                     subprocess.CalledProcessError,
                     subprocess.TimeoutExpired,
@@ -1981,9 +2062,24 @@ def run(args: argparse.Namespace) -> TriageStats:
                         f"mark-done failed for thread {thread_id}: {exc}"
                     )
             continue
+        if (classification.direct_mention and not args.no_notify
+                and str((notif.get("subject") or {}).get("type") or "").lower() == "pullrequest"
+                and pending is not None and agent_owns_pr(web_url(notif), dry_run=args.dry_run)):
+            try:
+                if not args.dry_run:
+                    save_deferred(args.todo_file, notif, classification)
+                logger.info("deferred agent-owned PR notification %s", thread_id)
+                continue
+            except OSError as exc:
+                logger.error("Could not preserve deferred mention: %s", exc)
+                macos_notify("PR notification filter", "Deferred alert storage failed. PR notifications remain enabled.", "https://github.com/notifications")
         entry = build_todo_entry(notif, classification)
         if classification.direct_mention and thread_id:
             direct_mention_thread_ids.add(thread_id)
+        if thread_id in (pending or {}):
+            pending_ready[thread_id] = entry
+            if thread_id in seen_ids:
+                continue
         if classification.bucket == BUCKET_Q2:
             mutations.add_q2.append(entry)
             stats.added_q2 += 1
@@ -2068,18 +2164,21 @@ def run(args: argparse.Namespace) -> TriageStats:
             added_entries = applied["added_entries"]
 
     if not args.no_notify and not args.dry_run:
-        for entry in added_entries:
+        deliverable = {str(item["notification"]["thread_id"]): item for item in added_entries}
+        deliverable.update(pending_ready)
+        for entry in deliverable.values():
             notif_meta = entry.get("notification")
             if not isinstance(notif_meta, dict):
                 continue
             thread_id = str(notif_meta.get("thread_id") or "")
             if thread_id not in direct_mention_thread_ids:
                 continue
-            macos_notify(
+            if macos_notify(
                 "GitHub mention",
                 str(entry.get("title") or "You were mentioned on GitHub"),
                 str(notif_meta.get("url") or ""),
-            )
+            ) and thread_id in (pending or {}):
+                forget_deferred(args.todo_file, thread_id)
 
     return stats
 
