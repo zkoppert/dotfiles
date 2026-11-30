@@ -134,6 +134,22 @@ class OwnershipTests(unittest.TestCase):
         self.assertEqual(run("release", *claim_args).returncode, 0)
         self.assertEqual(run("check", PR, "--dry-run").returncode, 0)
 
+    def test_native_notifier_uses_intel_homebrew_without_path_recursion(self):
+        completed = subprocess.CompletedProcess([], 0)
+        with mock.patch.object(Path, "is_file", side_effect=[False, True]), mock.patch.object(
+            os, "access", return_value=True,
+        ), mock.patch.object(gate.subprocess, "run", return_value=completed) as run:
+            self.assertEqual(gate.native(["-message", "original"]), 0)
+        run.assert_called_once_with(["/usr/local/bin/terminal-notifier", "-message", "original"], check=False, timeout=5)
+
+    def test_native_notifier_does_not_invoke_the_scoped_adapter(self):
+        adapter = Path.home() / ".local/share/agent-pr-notifications/bin/terminal-notifier"
+        with mock.patch.object(Path, "is_file", return_value=True), mock.patch.object(os, "access", return_value=True), mock.patch.object(
+            Path, "resolve", return_value=adapter,
+        ), mock.patch.object(gate.subprocess, "run") as run, self.assertRaises(FileNotFoundError):
+            gate.native(["-message", "original"])
+        run.assert_not_called()
+
     def test_notifier_suppression_failure_and_maintenance_passthrough(self):
         original = ["-title", "Review feedback", "-message", PR, "-execute", "literal command"]
         for owned in (True, False):

@@ -114,7 +114,11 @@ def active_prs(root, *, now=None):
 
 
 def native(args, *, timeout=5):
-    return subprocess.run([NATIVE, *args], check=False, timeout=timeout).returncode
+    adapter = Path.home() / ".local/share/agent-pr-notifications/bin/terminal-notifier"
+    for path in (Path(NATIVE), Path("/usr/local/bin/terminal-notifier")):
+        if path.is_file() and os.access(path, os.X_OK) and path.resolve() != adapter.resolve():
+            return subprocess.run([str(path), *args], check=False, timeout=timeout).returncode
+    raise FileNotFoundError("Native terminal-notifier is unavailable in either Homebrew location")
 
 
 def health(root, error):
