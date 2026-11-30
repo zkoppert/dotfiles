@@ -69,14 +69,16 @@ Tag lookups verify only candidates for the evaluated commits, not every unrelate
 Every supplied graph row must match its own workflow evidence. Conflicts and target vulnerability flags still prevent approval.
 Missing graph rows can use verified workflow-derived identities, but their vulnerability state stays unknown until fresh advisory queries succeed.
 Repeated references share upstream collection while retaining their workflow and subpath coverage.
-Both Action metadata files and declared Node entrypoints are checked against immutable source.
+Both Action metadata paths and declared Node entrypoints are checked against immutable source.
+Entrypoint presence uses verified regular-file tree entries, without fetching unchanged bundles merely to prove that they exist.
+Every changed implementation file still requires complete verified source evidence.
 Opaque Docker execution and unsupported nested execution remain explicit manual-review holds.
 
 For Actions, the collector derives changed paths from verified immutable Git trees and reconciles them with the comparison inventory.
 It verifies blob identity and byte lengths, then checks that supplied or recovered patches rebuild the exact target bytes.
 This preserves CRLF, Unicode separators, and missing final newlines without executing dependency code.
 Truncated trees, missing objects, unaccounted paths, mode changes, symlinks, submodules, and binary changes still prevent approval.
-Source collection has finite tree, object, byte and diff-work budgets. A blob above 1 MB or complete patches above 100 KB require manual review.
+Each Action collection permits at most 400 uncached evidence requests and 200 changed references, with finite tree, object, byte and diff-work budgets. A blob above 1 MB or complete patches above 100 KB require manual review.
 Automatic large-change review is not enabled. A checksum, filename or generated-file label never substitutes for source review.
 Other package ecosystems retain their existing collection path.
 The graph supplies dependency mappings; the model cross-checks the full covered manifest patch against that list.
@@ -88,6 +90,7 @@ On macOS, extended ACLs on cache directories or entries require manual repair be
 Dry runs can query APIs, invoke Copilot, and populate this local cache, but cannot approve or merge.
 Their API transport rejects write methods before invoking the GitHub CLI.
 GitHub read subprocesses have an 8 MB combined output limit; exceeding it stops collection and kills the owned process group.
+Oversized read responses do not retry.
 
 The review adds evidence, not a security guarantee.
 It doesn't verify published package archives, signatures, or package-to-source provenance.

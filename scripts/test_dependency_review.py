@@ -164,6 +164,33 @@ class EvidenceTests(unittest.TestCase):
     def setUp(self):
         self.api = EvidenceAPI()
 
+    def test_immutable_cache_never_reuses_mutable_advisory_responses(self):
+        api = mock.Mock()
+        api.request.side_effect = [{"value": 1}, {"value": 2}, {"value": 3}]
+        client = security.ImmutableReads(api)
+        immutable = "/repos/example/source/git/blobs/" + OLD
+        first = client.request("GET", immutable)
+        first["value"] = 999
+        self.assertEqual({"value": 1}, client.request("GET", immutable))
+        self.assertEqual(
+            {"value": 2}, client.request("GET", "/advisories?type=reviewed")
+        )
+        self.assertEqual(
+            {"value": 3}, client.request("GET", "/advisories?type=reviewed")
+        )
+        self.assertEqual(3, api.request.call_count)
+
+    def test_collection_request_budget_stops_before_another_api_call(self):
+        api = mock.Mock()
+        api.request.return_value = []
+        client = security.ImmutableReads(api)
+        for _ in range(400):
+            client.request("GET", "/advisories")
+        with self.assertRaises(security.ReviewBlocked) as caught:
+            client.request("GET", "/advisories")
+        self.assertEqual("large_review_required", caught.exception.code)
+        self.assertEqual(400, api.request.call_count)
+
     def test_consumer_diff_uses_immutable_shas_during_a_head_change_and_reversion(self):
         original_request = self.api.request
         paths = []
@@ -955,6 +982,20 @@ class ActionCollectionTests(unittest.TestCase):
                 ):
                     security.collect(self, CONSUMER, self.pr)
                 self.assertEqual([], self.upstream_compares())
+
+    def test_unchanged_large_entrypoint_uses_tree_identity_not_a_source_fetch(self):
+        large = b"//" + b"baseline" * 140000 + b"\nmodule.exports = {};\n"
+        old = {**upstream_files(1), "dist/index.js": large, "change.js": b"before();\n"}
+        new = {**old, "change.js": b"after();\n"}
+        self.build({WORKFLOW: ROOT_STEP}, old=old, new=new)
+        self.graph = self.graph_pair(WORKFLOW)
+        evidence = security.collect(self, CONSUMER, self.pr)
+        self.assertEqual(
+            ["change.js"],
+            [patch["path"] for patch in evidence["dependencies"][0]["patches"]],
+        )
+        blob = self.gits[UPSTREAM].blob_sha(self.after, "dist/index.js")
+        self.assertFalse(any(path.endswith("/blobs/" + blob) for path in self.requests))
 
     def test_subpath_and_repeated_references_share_one_upstream_diff_with_per_reference_provenance(
         self,

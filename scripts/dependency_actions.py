@@ -19,7 +19,7 @@ from dependency_failures import ReviewBlocked
 WORKFLOW_PATH = re.compile(r"\.github/workflows/[^/]+\.ya?ml$")
 SHA40 = re.compile(r"^[a-f0-9]{40}$")
 STABLE_VERSION = re.compile(r"^v\d+\.\d+\.\d+$")
-VERSION_COMMENT = re.compile(r"^\s*(?:#\s*(v\d+\.\d+\.\d+)\s*)?$")
+VERSION_COMMENT = re.compile(r"^\s*(?:#\s*(v?\d+\.\d+\.\d+)\s*)?$")
 ACTION_REF = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(/.+)?@([a-f0-9]{40})$")
 REPO_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
 WORKFLOW_KEYS = {"name", "on", "env", "defaults", "permissions", "jobs", "concurrency"}
@@ -72,16 +72,16 @@ def _parse_repo_url(url: str) -> str:
     return name
 
 
-def _graph_name(name: Any) -> str:
-    if not isinstance(name, str) or not REPO_NAME.fullmatch(name):
+def _graph_name(name: Any) -> tuple[str, str | None]:
+    if not isinstance(name, str):
         _blocked("dependency graph identity is unresolved", "identity_unresolved")
-    return name
-
-
-def _line_starts(text: str) -> list[int]:
-    starts = [0]
-    starts.extend(index + 1 for index, value in enumerate(text) if value == "\n")
-    return starts
+    parts = name.split("/")
+    repo = "/".join(parts[:2])
+    if not REPO_NAME.fullmatch(repo) or any(
+        part in {"", ".", ".."} or "\\" in part for part in parts[2:]
+    ):
+        _blocked("dependency graph identity is unresolved", "identity_unresolved")
+    return repo, "/".join(parts[2:]) if len(parts) > 2 else None
 
 
 def _validate_yaml_events(text: str) -> None:
@@ -165,7 +165,6 @@ def _extract_action_refs(manifest: str, text: str) -> dict[str, ActionRef]:
         _blocked("workflow root must be a mapping", "reference_unsupported")
     _validate_mapping(root)
 
-    starts = _line_starts(text)
     refs: dict[str, ActionRef] = {}
     jobs = _mapping_value(root, "jobs")
     if jobs is None:
@@ -195,10 +194,8 @@ def _extract_action_refs(manifest: str, text: str) -> dict[str, ActionRef]:
                 continue
             repo, subpath, sha = parsed
             line = uses.start_mark.line
-            if line >= len(starts):
-                _blocked("workflow step location is invalid", "reference_unsupported")
-            line_start = starts[line]
-            line_end = text.find("\n", line_start)
+            line_start = text.rfind("\n", 0, uses.start_mark.index) + 1
+            line_end = text.find("\n", uses.end_mark.index)
             if line_end < 0:
                 line_end = len(text)
             selector = f"jobs.{job_key_node.value}.steps[{step_index}].uses"
@@ -234,15 +231,7 @@ def _line_comment_version(suffix: str) -> str | None:
 
 
 def _read_text(source: Any, client: Any, repo: str, commit: str, path: str) -> str:
-    try:
-        text = source.read_text(client, repo, commit, path)
-    except ReviewBlocked:
-        raise
-    except Exception as exc:
-        _blocked(
-            f"immutable source read failed for {path}@{commit[:12]}: {exc}",
-            "source_unavailable",
-        )
+    text = _read_text_optional(source, client, repo, commit, path)
     if text is None:
         _blocked(
             f"required immutable file is absent: {path}@{commit[:12]}",
@@ -299,7 +288,7 @@ def _check_metadata_security(
     old_sha: str,
     new_sha: str,
 ) -> None:
-    for commit in {old_sha, new_sha}:
+    for commit in (old_sha, new_sha):
         _, text = _read_metadata(source, client, repo, commit, subpath)
         try:
             _validate_yaml_events(text)
@@ -348,7 +337,11 @@ def _check_metadata_security(
                             "Action entrypoint escapes its repository",
                             "source_incomplete",
                         )
-                    _read_text(source, client, repo, commit, resolved_path)
+                    if source.file_info(client, repo, commit, resolved_path) is None:
+                        _blocked(
+                            f"Action entrypoint is absent from immutable source: {resolved_path}",
+                            "source_incomplete",
+                        )
         if using_value == "composite":
             steps = runs.get("steps")
             if not isinstance(steps, list):
@@ -366,8 +359,10 @@ def _check_metadata_security(
 
 def _normalize_graph_pairs(
     graph_changes: list[dict[str, Any]],
-) -> dict[tuple[str, str, str, str], tuple[dict[str, Any], dict[str, Any]]]:
-    grouped: dict[tuple[str, str, str], dict[str, list[dict[str, Any]]]] = {}
+) -> dict[tuple[str, str, str | None, str, str], tuple[dict[str, Any], dict[str, Any]]]:
+    grouped: dict[tuple[str, str, str | None, str], dict[str, list[dict[str, Any]]]] = (
+        {}
+    )
     for change in graph_changes:
         if not isinstance(change, dict):
             _blocked("dependency graph entry is not a mapping", "graph_conflict")
@@ -379,9 +374,11 @@ def _normalize_graph_pairs(
         if change_type not in {"added", "removed"}:
             _blocked("dependency graph change type is unsupported", "graph_conflict")
         manifest = change.get("manifest")
-        name = _graph_name(change.get("name"))
+        if not isinstance(manifest, str) or not WORKFLOW_PATH.fullmatch(manifest):
+            _blocked("dependency graph manifest is invalid", "graph_conflict")
+        name, subpath = _graph_name(change.get("name"))
         bucket = grouped.setdefault(
-            (manifest, name, change.get("ecosystem")),
+            (manifest, name, subpath, change.get("ecosystem")),
             {"added": [], "removed": []},
         )
         flags = change.get("vulnerabilities")
@@ -394,9 +391,9 @@ def _normalize_graph_pairs(
         bucket[change_type].append(change)
 
     graph_rows: dict[
-        tuple[str, str, str, str], tuple[dict[str, Any], dict[str, Any]]
+        tuple[str, str, str | None, str, str], tuple[dict[str, Any], dict[str, Any]]
     ] = {}
-    for (manifest, name, _), bucket in grouped.items():
+    for (manifest, name, subpath, _), bucket in grouped.items():
         old = _collapse_graph_side(bucket["removed"], "removed")
         new = _collapse_graph_side(bucket["added"], "added")
         old_sha = old.get("version")
@@ -426,7 +423,7 @@ def _normalize_graph_pairs(
             )
         if new["vulnerabilities"]:
             _blocked("target dependency has vulnerability flags", "advisory_found")
-        key = (manifest, source_repo, old_sha, new_sha)
+        key = (manifest, source_repo.lower(), subpath, old_sha, new_sha)
         if key in graph_rows:
             previous = graph_rows[key]
             if _graph_signature(previous) != _graph_signature((old, new)):
@@ -464,6 +461,38 @@ def _graph_signature(pair: tuple[dict[str, Any], dict[str, Any]]) -> tuple[str, 
     return _stable_json(old), _stable_json(new)
 
 
+def _tag_refs(client: Any, repo: str, tag: str) -> list[dict[str, Any]]:
+    try:
+        refs = client.request(
+            "GET", f"/repos/{repo}/git/matching-refs/tags/{quote(tag, safe='')}"
+        )
+    except ReviewBlocked:
+        raise
+    except Exception as exc:
+        _blocked(f"tag reference lookup failed: {exc}", "identity_unresolved")
+    if not isinstance(refs, list) or len(refs) >= 1000:
+        _blocked(
+            "tag reference response is unavailable or too large", "identity_unresolved"
+        )
+    exact = []
+    for ref in refs:
+        if not isinstance(ref, dict) or not isinstance(ref.get("ref"), str):
+            _blocked("tag reference row is malformed", "identity_unresolved")
+        obj = ref.get("object")
+        if (
+            not isinstance(obj, dict)
+            or obj.get("type") not in {"commit", "tag"}
+            or not isinstance(obj.get("sha"), str)
+            or not SHA40.fullmatch(obj["sha"])
+        ):
+            _blocked("tag reference object is malformed", "identity_unresolved")
+        if ref["ref"] == f"refs/tags/{tag}":
+            exact.append(ref)
+    if len(exact) > 1:
+        _blocked("tag reference is ambiguous", "identity_unresolved")
+    return exact
+
+
 def _collect_tag_versions(
     client: Any, repo: str, wanted: set[str]
 ) -> dict[str, set[str]]:
@@ -472,6 +501,8 @@ def _collect_tag_versions(
         path = f"/repos/{repo}/tags?per_page={PAGE_SIZE}&page={page}"
         try:
             refs = client.request("GET", path)
+        except ReviewBlocked:
+            raise
         except Exception as exc:
             _blocked(f"tag lookup failed for {repo}: {exc}", "identity_unresolved")
         if not isinstance(refs, list):
@@ -491,12 +522,7 @@ def _collect_tag_versions(
             target = commit["sha"]
             if normalized is None or target not in wanted:
                 continue
-            matches = client.request(
-                "GET", f"/repos/{repo}/git/matching-refs/tags/{quote(raw_tag, safe='')}"
-            )
-            exact = [
-                entry for entry in matches if entry.get("ref") == f"refs/tags/{raw_tag}"
-            ]
+            exact = _tag_refs(client, repo, raw_tag)
             if len(exact) != 1 or _peel_tag(client, repo, exact[0]["object"]) != target:
                 _blocked(
                     "stable tag does not match its listed commit", "identity_unresolved"
@@ -521,20 +547,22 @@ def _peel_tag(client: Any, repo: str, obj: dict[str, Any]) -> str:
         ):
             _blocked("tag object is invalid", "identity_unresolved")
         if kind == "commit":
-            if not SHA40.fullmatch(sha):
-                _blocked("tag commit SHA is invalid", "identity_unresolved")
             return sha
         if kind != "tag":
             _blocked("tag did not peel to a commit", "identity_unresolved")
         try:
             response = client.request("GET", f"/repos/{repo}/git/tags/{sha}")
-            if response.get("sha") != sha or not isinstance(
-                response.get("object"), dict
+            if (
+                not isinstance(response, dict)
+                or response.get("sha") != sha
+                or not isinstance(response.get("object"), dict)
             ):
                 _blocked(
                     "annotated tag object identity is invalid", "identity_unresolved"
                 )
             current = response["object"]
+        except ReviewBlocked:
+            raise
         except Exception as exc:
             _blocked(f"annotated tag lookup failed: {exc}", "identity_unresolved")
     _blocked("annotated tag depth is unsupported", "identity_unresolved")
@@ -556,13 +584,7 @@ def _resolve_version(
     hints: set[str],
     wanted: set[str],
 ) -> str:
-    for hint in hints:
-        if _normalize_version(hint) is None:
-            _blocked(
-                "version comment is not a stable three-component tag",
-                "identity_unresolved",
-            )
-    normalized_hints = {_normalize_version(hint) for hint in hints if hint}
+    normalized_hints = {_normalize_version(hint) for hint in hints}
     if None in normalized_hints:
         _blocked(
             "version comment is not a stable three-component tag", "identity_unresolved"
@@ -573,15 +595,8 @@ def _resolve_version(
         version = next(iter(normalized_hints))
         resolved = set()
         for candidate in (version, version.removeprefix("v")):
-            refs = client.request(
-                "GET",
-                f"/repos/{repo}/git/matching-refs/tags/{quote(candidate, safe='')}",
-            )
-            if not isinstance(refs, list):
-                _blocked("tag reference response is invalid", "identity_unresolved")
-            for ref in refs:
-                if ref.get("ref") == f"refs/tags/{candidate}":
-                    resolved.add(_peel_tag(client, repo, ref["object"]))
+            for ref in _tag_refs(client, repo, candidate):
+                resolved.add(_peel_tag(client, repo, ref["object"]))
         if resolved != {sha}:
             _blocked(
                 "version comment does not match the pinned commit",
@@ -591,7 +606,7 @@ def _resolve_version(
     if repo not in tags_by_repo:
         tags_by_repo[repo] = _collect_tag_versions(client, repo, wanted)
     candidates = tags_by_repo[repo].get(sha, set())
-    if len(candidates) != 1 or (normalized_hints and normalized_hints != candidates):
+    if len(candidates) != 1:
         _blocked(
             f"stable version identity is unresolved for {repo}@{sha[:12]}",
             "identity_unresolved",
@@ -681,7 +696,7 @@ def _reference_updates(
             {
                 "manifest": manifest,
                 "selector": selector,
-                "repo": new_ref.repo,
+                "repo": new_ref.repo.lower(),
                 "subpath": new_ref.subpath,
                 "old_sha": old_ref.sha,
                 "new_sha": new_ref.sha,
@@ -728,8 +743,12 @@ def resolve(
         old_text = _read_text(source, client, repo, before, manifest)
         new_text = _read_text(source, client, repo, after, manifest)
         updates.extend(_reference_updates(manifest, old_text, new_text))
+        if len(updates) > 200:
+            _blocked(
+                "workflow update exceeds the reference budget", "large_review_required"
+            )
 
-    matched_graph_keys: set[tuple[str, str, str, str]] = set()
+    matched_graph_keys: set[tuple[str, str, str | None, str, str]] = set()
     tags_cache: dict[str, dict[str, set[str]]] = {}
     grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
 
@@ -748,20 +767,23 @@ def resolve(
                 "new_vulnerabilities": [],
             },
         )
-        graph_key = (
-            update["manifest"],
-            update["repo"],
-            update["old_sha"],
-            update["new_sha"],
-        )
-        graph_pair = graph_rows.get(graph_key)
-        graph_status = "matched"
-        if graph_pair is None:
-            graph_status = "missing"
+        graph_keys = {
+            (
+                update["manifest"],
+                update["repo"],
+                subpath,
+                update["old_sha"],
+                update["new_sha"],
+            )
+            for subpath in (None, update["subpath"])
+        }
+        matches = graph_keys & graph_rows.keys()
+        graph_status = "matched" if matches else "missing"
+        if not matches:
             bucket["missing_graph"] = True
-        else:
+        for graph_key in matches:
             matched_graph_keys.add(graph_key)
-            old_graph, new_graph = graph_pair
+            old_graph, new_graph = graph_rows[graph_key]
             bucket["old_vulnerabilities"].extend(old_graph.get("vulnerabilities", []))
             bucket["new_vulnerabilities"].extend(new_graph.get("vulnerabilities", []))
         bucket["references"].append(
@@ -783,7 +805,7 @@ def resolve(
         if update["new_hint"]:
             bucket["new_hints"].add(update["new_hint"])
 
-    unmatched = sorted(set(graph_rows) - matched_graph_keys)
+    unmatched = set(graph_rows) - matched_graph_keys
     if unmatched:
         _blocked(
             "dependency graph entries do not match workflow Action updates",
@@ -796,7 +818,7 @@ def resolve(
             "reference_unsupported",
         )
     pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
-    canonical_repos = set()
+    canonical_repos = {}
     for (action_repo, old_sha, new_sha), bucket in sorted(grouped.items()):
         if action_repo not in canonical_repos:
             metadata = client.request("GET", f"/repos/{action_repo}")
@@ -810,7 +832,7 @@ def resolve(
                     "canonical Action repository identity is unresolved",
                     "identity_unresolved",
                 )
-            canonical_repos.add(action_repo)
+            canonical_repos[action_repo] = metadata
         for subpath in sorted(bucket["subpaths"]):
             _check_metadata_security(
                 source, client, action_repo, subpath, old_sha, new_sha
@@ -827,7 +849,8 @@ def resolve(
         new_version = _resolve_version(
             tags_cache, client, action_repo, new_sha, bucket["new_hints"], wanted
         )
-        source_url = f"https://github.com/{action_repo}"
+        canonical_name = canonical_repos[action_repo]["full_name"]
+        source_url = f"https://github.com/{canonical_name}"
         if bucket["missing_graph"]:
             old_vulnerabilities: list[dict[str, Any]] | None = None
             new_vulnerabilities: list[dict[str, Any]] | None = None
@@ -844,7 +867,7 @@ def resolve(
         action_paths = sorted(bucket["subpaths"])
         old = {
             "ecosystem": "actions",
-            "name": action_repo,
+            "name": canonical_name,
             "manifest": manifest,
             "pinned_sha": old_sha,
             "version": old_version,
@@ -856,7 +879,7 @@ def resolve(
         }
         new = {
             "ecosystem": "actions",
-            "name": action_repo,
+            "name": canonical_name,
             "manifest": manifest,
             "pinned_sha": new_sha,
             "version": new_version,

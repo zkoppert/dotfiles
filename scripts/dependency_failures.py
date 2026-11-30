@@ -41,6 +41,11 @@ REASONS = {
         "The Action executes code outside the verified source evidence.",
         "Review the external execution artifact before approval.",
     ),
+    "advisory_unavailable": (
+        "advisory",
+        "Current vulnerability advisory data is incomplete or unavailable.",
+        "Restore complete target advisory checks before approval.",
+    ),
     "advisory_found": (
         "advisory",
         "Target dependency evidence reports a vulnerability.",

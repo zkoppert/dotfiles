@@ -326,6 +326,7 @@ class ImmutableReads:
         self.client = client
         self.cache = {}
         self.bytes = 0
+        self.requests = 0
 
     def request(self, method, path, *args, **kwargs):
         immutable = (
@@ -338,6 +339,11 @@ class ImmutableReads:
         )
         if immutable and path in self.cache:
             return copy.deepcopy(self.cache[path])
+        self.requests += 1
+        if self.requests > 400:
+            raise ReviewBlocked(
+                "source collection exceeds its request budget", "large_review_required"
+            )
         result = self.client.request(method, path, *args, **kwargs)
         if immutable and len(self.cache) < 400:
             size = len(json.dumps(result).encode())
@@ -371,6 +377,7 @@ def collect(client: Any, repo: str, pr: dict[str, Any]) -> dict[str, Any]:
         for item in comparison["files"]
     )
     immutable = ImmutableReads(client)
+    evidence_client = immutable if actions else client
     if actions:
         consumer = dependency_sources.collect_patches(
             immutable,
@@ -418,14 +425,21 @@ def collect(client: Any, repo: str, pr: dict[str, Any]) -> dict[str, Any]:
         for name in sorted(names):
             query = quote(f"{name}@{new['version'].removeprefix('v')}", safe="")
             for kind in ("reviewed", "malware", "unreviewed"):
-                batch = client.request(
-                    "GET",
-                    f"/advisories?type={kind}&ecosystem={new['ecosystem']}&affects={query}&per_page=100",
-                )
+                try:
+                    batch = evidence_client.request(
+                        "GET",
+                        f"/advisories?type={kind}&ecosystem={new['ecosystem']}&affects={query}&per_page=100",
+                    )
+                except ReviewBlocked:
+                    raise
+                except Exception as exc:
+                    raise ReviewBlocked(
+                        f"target advisory lookup failed: {exc}", "advisory_unavailable"
+                    ) from exc
                 if not isinstance(batch, list) or len(batch) >= 100:
                     raise ReviewBlocked(
                         "advisory results are incomplete or too large",
-                        "source_incomplete",
+                        "advisory_unavailable",
                     )
                 advisories.extend(batch)
         active = sorted(
@@ -442,14 +456,14 @@ def collect(client: Any, repo: str, pr: dict[str, Any]) -> dict[str, Any]:
             if source != pypi_source(new["name"], new["version"]):
                 raise ReviewBlocked(f"PyPI upstream source changed: {new['name']}")
         upstream = source_repo(source)
-        before = resolve_tag(client, upstream, old["version"])
-        after = resolve_tag(client, upstream, new["version"])
+        before = resolve_tag(evidence_client, upstream, old["version"])
+        after = resolve_tag(evidence_client, upstream, new["version"])
         if any(
             entry.get("pinned_sha", sha) != sha
             for entry, sha in ((old, before), (new, after))
         ):
             raise ReviewBlocked("Action version tag does not match its pinned commit")
-        comparison = client.request(
+        comparison = evidence_client.request(
             "GET", f"/repos/{upstream}/compare/{before}...{after}?per_page=100"
         )
         if (
@@ -704,8 +718,13 @@ def review(
                 )
                 verdict = validate_verdict(json.loads(result.stdout), digest)
             except (subprocess.SubprocessError, OSError, json.JSONDecodeError) as exc:
+                detail = str(exc)
+                for name in ("stdout", "stderr"):
+                    output = getattr(exc, name, None)
+                    if output:
+                        detail += f"\n{name}: {str(output)[:2000]}"
                 raise ReviewBlocked(
-                    f"source reviewer failed: {exc}", "reviewer_failed"
+                    f"source reviewer failed: {detail}", "reviewer_failed"
                 ) from exc
         write_cached_verdict(cache, path.name, verdict)
     return {**verdict, "model": MODEL, "evidence": evidence}

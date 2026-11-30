@@ -25,7 +25,7 @@ MAX_TREES = 400
 MAX_TREE_ENTRIES = 40_000
 MAX_BLOBS = 200
 MAX_FETCH_BYTES = 16_000_000
-MAX_DIFF_STEPS = 2_000_000
+MAX_DIFF_STEPS = 200_000
 MAX_PATH_DEPTH = 32
 CONTEXT = 3
 
@@ -86,6 +86,8 @@ class _Objects:
     def _get(self, path: str) -> Any:
         try:
             return self.client.request("GET", f"/repos/{self.repo}/{path}")
+        except ReviewBlocked:
+            raise
         except Exception as exc:
             # A failed read is never evidence that an object is absent.
             raise _unavailable(f"immutable object is unavailable: {path}") from exc
@@ -202,23 +204,39 @@ def _text(data: bytes, path: str) -> str:
         raise _incomplete(f"non-UTF-8 file requires manual review: {path}") from exc
 
 
-def read_text(client: Any, repo: str, commit: str, path: str) -> str | None:
-    """Return verified UTF-8 text, or None only when the path is proven absent."""
+def _locate(client: Any, repo: str, commit: str, path: str):
+    """Locate a regular file in a complete verified immutable tree."""
     parts = _path_parts(path)
     objects = _Objects(client, repo)
     entries = objects.tree(objects.root_tree(commit))
     for index, part in enumerate(parts):
         entry = entries.get(part)
         if entry is None:
-            return None
+            return objects, None
         last = index == len(parts) - 1
         if entry["mode"] in REGULAR:
-            return _text(objects.blob(entry), path) if last else None
+            return objects, entry if last else None
         if entry["type"] == "tree" and not last:
             entries = objects.tree(entry["sha"])
             continue
         raise _incomplete(f"path is not a regular file: {path}")
-    return None
+    return objects, None
+
+
+def file_info(client: Any, repo: str, commit: str, path: str) -> dict | None:
+    """Prove regular-file presence without fetching unchanged implementation bytes."""
+    _, entry = _locate(client, repo, commit, path)
+    return dict(entry) if entry is not None else None
+
+
+def read_text(client: Any, repo: str, commit: str, path: str) -> str | None:
+    """Return verified UTF-8 text, or None only when the path is proven absent."""
+    objects, entry = _locate(client, repo, commit, path)
+    if entry is None:
+        return None
+    if entry["size"] > MAX_BLOB_BYTES:
+        raise _large(f"file exceeds the inline source-review limit: {path}")
+    return _text(objects.blob(entry), path)
 
 
 def _changed_files(
@@ -324,8 +342,9 @@ def collect_patches(
                 f"file comparison status contradicts immutable trees: {path}"
             )
     entries = [entry for pair in changes.values() for entry in pair if entry]
-    if any(entry["size"] > MAX_BLOB_BYTES for entry in entries):
-        raise _large("file exceeds the inline source-review limit")
+    for path, pair in changes.items():
+        if any(entry and entry["size"] > MAX_BLOB_BYTES for entry in pair):
+            raise _large(f"file exceeds the inline source-review limit: {path}")
     if (
         len(entries) > MAX_BLOBS
         or sum(entry["size"] for entry in entries) > MAX_FETCH_BYTES

@@ -55,6 +55,13 @@ class DependencyActionsTests(unittest.TestCase):
         )
         source.start()
         self.addCleanup(source.stop)
+        entries = mock.patch.object(
+            dependency_actions.dependency_sources,
+            "file_info",
+            side_effect=self.file_info,
+        )
+        entries.start()
+        self.addCleanup(entries.stop)
         self._add_tags(REPO, "v1.2.3", OLD)
         self._add_tags(REPO, "v1.2.4", NEW)
         self._add_tags(SUBPATH_REPO, "v2.0.0", OTHER_OLD)
@@ -67,6 +74,12 @@ class DependencyActionsTests(unittest.TestCase):
 
     def read_text(self, client, repo, commit, path):
         return self.source_store.get((repo, commit, path))
+
+    def file_info(self, client, repo, commit, path):
+        text = self.read_text(client, repo, commit, path)
+        return (
+            {"mode": "100644", "size": len(text.encode())} if text is not None else None
+        )
 
     def set_workflow(self, path, old_text, new_text):
         self.source_store[("owner/repo", "before", path)] = old_text
@@ -424,6 +437,69 @@ class DependencyActionsTests(unittest.TestCase):
         with self.assertRaises(ReviewBlocked) as caught:
             self.resolve([], [self.workflow_patch(path)])
         self.assertEqual("reference_unsupported", caught.exception.code)
+
+    def test_yaml_line_break_marks_use_actual_scalar_offsets(self):
+        path = ".github/workflows/test.yml"
+        old = f"# comment with another YAML break\u2028\njobs:\n  build:\n    steps:\n      - uses: {REPO}@{OLD} # v1.2.3\n"
+        self.set_workflow(path, old, old.replace(OLD, NEW).replace("v1.2.3", "v1.2.4"))
+        self.set_metadata(REPO, OLD, NEW)
+        pairs, _ = self.resolve([], [self.workflow_patch(path)])
+        self.assertEqual("v1.2.4", pairs[0][1]["version"])
+
+    def test_matching_refs_malformed_objects_are_typed_identity_holds(self):
+        for response in (
+            None,
+            {},
+            [None],
+            [{"ref": "refs/tags/v1.2.3"}],
+            [{"ref": "refs/tags/v1.2.3", "object": None}],
+            [{"ref": "refs/tags/v1.2.3", "object": {"type": "commit", "sha": "bad"}}],
+        ):
+            with self.subTest(response=response), mock.patch.object(
+                self.client, "request", return_value=response
+            ):
+                with self.assertRaises(ReviewBlocked) as caught:
+                    dependency_actions._tag_refs(self.client, REPO, "v1.2.3")
+                self.assertEqual("identity_unresolved", caught.exception.code)
+
+    def test_permissions_edit_cannot_hide_behind_a_valid_pin_update(self):
+        path = ".github/workflows/test.yml"
+        old = f"permissions:\n  contents: read\njobs:\n  build:\n    steps:\n      - uses: {REPO}@{OLD}\n"
+        self.set_workflow(
+            path,
+            old,
+            old.replace(OLD, NEW).replace("contents: read", "contents: write"),
+        )
+        with self.assertRaises(ReviewBlocked) as caught:
+            self.resolve([], [self.workflow_patch(path)])
+        self.assertEqual("reference_unsupported", caught.exception.code)
+
+    def test_graph_qualified_subpath_matches_only_the_observed_reference(self):
+        path = ".github/workflows/test.yml"
+        old = f"jobs:\n  build:\n    steps:\n      - uses: {REPO}/sub/action@{OLD}\n"
+        self.set_workflow(path, old, old.replace(OLD, NEW))
+        self.set_metadata(REPO, OLD, NEW, subpath="sub/action")
+        graph = self.graph_row(path, REPO, OLD, NEW)
+        for entry in graph:
+            entry["name"] += "/sub/action"
+        pairs, _ = self.resolve(graph, [self.workflow_patch(path)])
+        self.assertEqual("complete", pairs[0][1]["graph_coverage"])
+        for entry in graph:
+            entry["name"] = REPO + "/another/path"
+        with self.assertRaises(ReviewBlocked) as caught:
+            self.resolve(graph, [self.workflow_patch(path)])
+        self.assertEqual("graph_conflict", caught.exception.code)
+
+    def test_repository_case_does_not_change_graph_identity(self):
+        path = ".github/workflows/test.yml"
+        old = f"jobs:\n  build:\n    steps:\n      - uses: {REPO.upper()}@{OLD}\n"
+        self.set_workflow(path, old, old.replace(OLD, NEW))
+        self.set_metadata(REPO, OLD, NEW)
+        pairs, _ = self.resolve(
+            self.graph_row(path, REPO, OLD, NEW), [self.workflow_patch(path)]
+        )
+        self.assertEqual(REPO, pairs[0][1]["name"])
+        self.assertEqual("complete", pairs[0][1]["graph_coverage"])
 
 
 if __name__ == "__main__":
