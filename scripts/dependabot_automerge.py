@@ -20,6 +20,7 @@ from dependabot_alerts import publish
 from dependabot_api import AutomationError, GitHub, classify_ci
 from dependabot_scope import in_scope
 from dependency_context import collect_ci_context
+from dependency_failures import ReviewBlocked
 from dependency_review import review
 
 sys.path.insert(
@@ -223,6 +224,8 @@ def handle(
                 )
         except API_ERRORS as exc:
             result.update(action="hold", reason=f"security review unavailable: {exc}")
+            if isinstance(exc, ReviewBlocked) and exc.code is not None:
+                result.update(reason_code=exc.code, review_stage=exc.stage)
     if dry_run or result["action"] not in {"merge", "rebase"}:
         return result
     current = client.request("GET", path)
@@ -409,7 +412,9 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             report = {}
             try:
-                scan(GitHub(), config, args.dry_run, report=report)
+                scan(
+                    GitHub(read_only=args.dry_run), config, args.dry_run, report=report
+                )
                 if not args.dry_run:
                     publish(report, args.report)
                 print(json.dumps(report, indent=2))
