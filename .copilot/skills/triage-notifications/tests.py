@@ -1355,6 +1355,36 @@ def test_closed_deferred_self_authored_pr_keeps_completion_archive(todo_file):
     notify.assert_not_called()
 
 
+@pytest.mark.parametrize("no_prune", [False, True])
+def test_deferred_archive_retries_failed_writes_without_losing_active_fields(todo_file, no_prune):
+    notif = _notif("mention")
+    classification = triage.Classification(triage.BUCKET_Q2, "mention", True)
+    triage.save_deferred(todo_file, notif, classification)
+    entry = triage.build_todo_entry(notif, classification)
+    entry["notes"] = "Keep this manually added context"
+    data = triage.load_todo(todo_file)
+    data["prioritized"]["q2_schedule"].append(entry)
+    triage.write_todo_atomic(todo_file, data)
+    before = todo_file.read_bytes()
+    responses = {"/user": json.dumps({"login": "zkoppert"}), "/notifications?all=true": "[]",
+                 "/repos/zkoppert/example/pulls/42": json.dumps({"state": "closed", "user": {"login": "zkoppert"}})}
+    args = triage.parse_args(["--todo-file", str(todo_file), *(["--no-prune"] if no_prune else [])])
+    with patch("triage.subprocess.run", side_effect=_gh_returns(responses)), patch("triage.mark_thread_done") as clear:
+        with patch("triage.write_todo_atomic", side_effect=OSError("archive write failed")):
+            assert triage.run(args).errors
+        clear.assert_not_called()
+        assert todo_file.read_bytes() == before
+        assert "1001" in triage.load_deferred(todo_file)
+        stats = triage.run(args)
+        assert stats.archived_to_done == 1
+        clear.assert_called_once_with("1001")
+    completed = yaml.safe_load(todo_file.read_text())
+    assert completed["prioritized"]["q2_schedule"] == []
+    assert completed["done"][0]["notes"] == "Keep this manually added context"
+    assert completed["done"][0]["status"] == "done"
+    assert triage.load_deferred(todo_file) == {}
+
+
 def test_concurrent_replay_delivers_a_deferred_mention_once(todo_file, tmp_path):
     triage.save_deferred(todo_file, _notif("mention"), triage.Classification(triage.BUCKET_Q2, "mention", True))
     log = tmp_path / "deliveries.log"
