@@ -1982,7 +1982,22 @@ def clear_url_deduped_threads(
 
 
 def run(args: argparse.Namespace) -> TriageStats:
-    """Main entrypoint - returns stats so tests can assert behaviour."""
+    if args.dry_run or args.no_notify:
+        return _run(args)
+    with contextlib.ExitStack() as cleanup:
+        try:
+            directory = deferred_directory(args.todo_file)
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            lock = cleanup.enter_context((directory / "replay.lock").open("a"))
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        except OSError as exc:
+            logger.error("Deferred replay lock failed: %s", exc)
+            macos_notify("PR notification filter", "Deferred alert locking failed. PR notifications remain enabled.", "https://github.com/notifications")
+            return _run(args, allow_deferral=False)
+        return _run(args)
+
+
+def _run(args: argparse.Namespace, *, allow_deferral: bool = True) -> TriageStats:
     stats = TriageStats()
 
     try:
@@ -2012,7 +2027,7 @@ def run(args: argparse.Namespace) -> TriageStats:
     direct_mention_thread_ids: set[str] = set()
     pending_ready: dict[str, dict] = {}
     try:
-        pending = load_deferred(args.todo_file)
+        pending = load_deferred(args.todo_file) if allow_deferral else None
     except (OSError, ValueError, TypeError, KeyError) as exc:
         logger.error("Deferred notification lookup failed: %s", exc)
         pending = None
@@ -2030,8 +2045,10 @@ def run(args: argparse.Namespace) -> TriageStats:
             continue
         if thread_id in (pending or {}):
             classification = Classification(**pending[thread_id]["classification"])
-            if fetch_thread_state(notif) in CLOSED_STATES:
-                classification = Classification(BUCKET_DROP, "deferred mention on terminal PR")
+            terminal_state = fetch_thread_state(notif)
+            if terminal_state in CLOSED_STATES:
+                classification = classify(notif, my_login=my_login, q1_logins=NUX_TEAM_LOGINS_Q1,
+                                          state_fetcher=lambda _notif, state=terminal_state: state)
         else:
             classification = classify(notif, my_login=my_login, q1_logins=NUX_TEAM_LOGINS_Q1)
         logger.debug(

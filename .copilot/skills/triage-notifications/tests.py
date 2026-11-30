@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime
 import json
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -1340,6 +1341,54 @@ def test_deferred_comment_survives_newer_comment_and_delivery_failure(todo_file,
         assert stats.added_q2 == 0 and stats.dropped == 0
         assert notify.call_count == 2
         assert triage.load_deferred(todo_file) == {}
+
+
+def test_closed_deferred_self_authored_pr_keeps_completion_archive(todo_file):
+    triage.save_deferred(todo_file, _notif("mention"), triage.Classification(triage.BUCKET_Q2, "mention", True))
+    responses = {"/user": json.dumps({"login": "zkoppert"}), "/notifications?all=true": "[]",
+                 "/repos/zkoppert/example/pulls/42": json.dumps({"state": "closed", "user": {"login": "zkoppert"}})}
+    with patch("triage.subprocess.run", side_effect=_gh_returns(responses)), patch("triage.macos_notify") as notify:
+        stats = triage.run(triage.parse_args(["--todo-file", str(todo_file), "--no-prune"]))
+    assert stats.archived_to_done == 1
+    assert yaml.safe_load(todo_file.read_text())["done"][0]["link"] == "https://github.com/zkoppert/example/pull/42"
+    assert triage.load_deferred(todo_file) == {}
+    notify.assert_not_called()
+
+
+def test_concurrent_replay_delivers_a_deferred_mention_once(todo_file, tmp_path):
+    triage.save_deferred(todo_file, _notif("mention"), triage.Classification(triage.BUCKET_Q2, "mention", True))
+    log = tmp_path / "deliveries.log"
+    script = f'''import os,sys,time
+from pathlib import Path
+sys.path.insert(0, {str(Path(triage.__file__).parent)!r})
+import triage
+triage.DEFERRED_ROOT = Path({str(triage.DEFERRED_ROOT)!r})
+triage.get_my_login = lambda: "zkoppert"
+triage.fetch_notifications = lambda: [{_notif("mention")!r}]
+triage.fetch_thread_state = lambda item: "open"
+triage.agent_owns_pr = lambda *args, **kwargs: False
+triage.commit_todo_changes = lambda *args: False
+def notify(*args):
+    with open({str(log)!r}, "a") as output: output.write("delivered\\n")
+    time.sleep(.2)
+    return True
+triage.macos_notify = notify
+Path({str(tmp_path)!r}, "ready." + str(os.getpid())).touch()
+while len(list(Path({str(tmp_path)!r}).glob("ready.*"))) < 2: time.sleep(.01)
+triage.run(triage.parse_args(["--todo-file", {str(todo_file)!r}, "--no-prune"]))
+'''
+    processes = [subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(2)]
+    try:
+        for process in processes:
+            _out, error = process.communicate(timeout=10)
+            assert process.returncode == 0, error.decode()
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+    assert log.read_text().splitlines() == ["delivered"]
+    assert triage.load_deferred(todo_file) == {}
 
 
 @pytest.mark.parametrize("failure", [FileNotFoundError("missing"), subprocess.TimeoutExpired("filter", 10), 1])
