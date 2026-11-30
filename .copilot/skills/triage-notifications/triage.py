@@ -431,6 +431,7 @@ class TodoMutations:
     add_q2: list[dict[str, Any]] = field(default_factory=list)
     add_inbox: list[dict[str, Any]] = field(default_factory=list)
     add_done: list[dict[str, Any]] = field(default_factory=list)
+    archive_deferred: list[dict[str, Any]] = field(default_factory=list)
     mark_done: list[MarkDoneDelta] = field(default_factory=list)
     prune: list[PruneDelta] = field(default_factory=list)
 
@@ -1200,6 +1201,19 @@ def apply_todo_mutations(
         "changed": False,
     }
 
+    for candidate in mutations.archive_deferred:
+        thread_id = _item_thread_id(candidate)
+        archived = next((item for _bucket, items in _active_notification_buckets(data)
+                         for item in items if _item_thread_id(item) == thread_id), candidate)
+        removed = _remove_pruned_entry(data, PruneDelta(str(archived["id"]), thread_id))
+        archived["status"] = "done"
+        archived["completed"] = archived.get("completed") or candidate["completed"]
+        archived.setdefault("link", candidate["link"])
+        if _append_unique(data, data["done"], archived):
+            applied["added_done"] += 1
+            changed = True
+        changed = changed or bool(removed)
+
     for prune_delta in mutations.prune:
         removed = _remove_pruned_entry(data, prune_delta)
         if removed:
@@ -1878,9 +1892,11 @@ def collect_stale_notification_prunes(
     stats: TriageStats,
     *,
     dry_run: bool,
+    exclude_thread_ids: set[str] | None = None,
 ) -> list[PruneDelta]:
     """Compute stale-entry removals without mutating the loaded todo snapshot."""
-    prunes = stale_notification_prune_deltas(data)
+    prunes = [delta for delta in stale_notification_prune_deltas(data)
+              if delta.thread_id not in (exclude_thread_ids or set())]
     for delta in prunes:
         if delta.thread_id and not dry_run:
             try:
@@ -1982,7 +1998,22 @@ def clear_url_deduped_threads(
 
 
 def run(args: argparse.Namespace) -> TriageStats:
-    """Main entrypoint - returns stats so tests can assert behaviour."""
+    if args.dry_run or args.no_notify:
+        return _run(args)
+    with contextlib.ExitStack() as cleanup:
+        try:
+            directory = deferred_directory(args.todo_file)
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            lock = cleanup.enter_context((directory / "replay.lock").open("a"))
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        except OSError as exc:
+            logger.error("Deferred replay lock failed: %s", exc)
+            macos_notify("PR notification filter", "Deferred alert locking failed. PR notifications remain enabled.", "https://github.com/notifications")
+            return _run(args, allow_deferral=False)
+        return _run(args)
+
+
+def _run(args: argparse.Namespace, *, allow_deferral: bool = True) -> TriageStats:
     stats = TriageStats()
 
     try:
@@ -2011,8 +2042,9 @@ def run(args: argparse.Namespace) -> TriageStats:
     mutations = TodoMutations()
     direct_mention_thread_ids: set[str] = set()
     pending_ready: dict[str, dict] = {}
+    terminal_archives: set[str] = set()
     try:
-        pending = load_deferred(args.todo_file)
+        pending = load_deferred(args.todo_file) if allow_deferral else None
     except (OSError, ValueError, TypeError, KeyError) as exc:
         logger.error("Deferred notification lookup failed: %s", exc)
         pending = None
@@ -2030,8 +2062,16 @@ def run(args: argparse.Namespace) -> TriageStats:
             continue
         if thread_id in (pending or {}):
             classification = Classification(**pending[thread_id]["classification"])
-            if fetch_thread_state(notif) in CLOSED_STATES:
-                classification = Classification(BUCKET_DROP, "deferred mention on terminal PR")
+            terminal_state = fetch_thread_state(notif)
+            if terminal_state in CLOSED_STATES:
+                terminal_author = fetch_subject_author(notif)
+                if not terminal_author:
+                    stats.errors.append(f"deferred PR author lookup failed for thread {thread_id}")
+                    continue
+                verified_mention = dict(notif, reason="mention")
+                classification = classify(verified_mention, my_login=my_login, q1_logins=NUX_TEAM_LOGINS_Q1,
+                                          state_fetcher=lambda _notif, state=terminal_state: state,
+                                          subject_author_fetcher=lambda _notif, author=terminal_author: author)
         else:
             classification = classify(notif, my_login=my_login, q1_logins=NUX_TEAM_LOGINS_Q1)
         logger.debug(
@@ -2042,6 +2082,10 @@ def run(args: argparse.Namespace) -> TriageStats:
         )
         if classification.bucket == BUCKET_DROP:
             stats.dropped += 1
+            if thread_id in (pending or {}) and classification.archive_to_done:
+                mutations.archive_deferred.append(build_done_archive_entry(notif))
+                terminal_archives.add(thread_id)
+                continue
             if classification.archive_to_done:
                 mutations.add_done.append(build_done_archive_entry(notif))
             if classification.skip_mark_done:
@@ -2092,6 +2136,8 @@ def run(args: argparse.Namespace) -> TriageStats:
     for item in ready:
         notif_meta = item["notification"]
         thread_id = str(notif_meta["thread_id"])
+        if thread_id in terminal_archives:
+            continue
         mark_done_delta = MarkDoneDelta(
             item_id=str(item.get("id") or ""),
             thread_id=thread_id,
@@ -2117,13 +2163,15 @@ def run(args: argparse.Namespace) -> TriageStats:
     # pruned) but the write itself is gated below.
     if not args.no_prune:
         mutations.prune.extend(
-            collect_stale_notification_prunes(data, stats, dry_run=args.dry_run)
+            collect_stale_notification_prunes(data, stats, dry_run=args.dry_run,
+                                              exclude_thread_ids=terminal_archives)
         )
 
     has_todo_mutations = bool(
         mutations.add_q2
         or mutations.add_inbox
         or mutations.add_done
+        or mutations.archive_deferred
         or mutations.mark_done
         or mutations.prune
     )
@@ -2162,6 +2210,22 @@ def run(args: argparse.Namespace) -> TriageStats:
         reconcile_stats_from_applied(stats, applied)
         if not args.dry_run:
             added_entries = applied["added_entries"]
+
+    if not args.dry_run:
+        for thread_id in terminal_archives:
+            try:
+                with _todo_write_lock(args.todo_file):
+                    latest = load_todo(args.todo_file)
+                    confirmed = {_item_thread_id(item) for item in latest.get("done", [])}
+                    confirmed.update(_item_thread_id(item) for item in _iter_todo_items(latest)
+                                     if isinstance(item, dict) and item.get("status") == "done")
+                    if thread_id not in confirmed:
+                        stats.errors.append(f"completion archive unconfirmed for deferred thread {thread_id}")
+                        continue
+                    mark_thread_done(thread_id)
+                    forget_deferred(args.todo_file, thread_id)
+            except (OSError, yaml.YAMLError, _RuamelYAMLError, subprocess.SubprocessError) as exc:
+                stats.errors.append(f"deferred completion cleanup failed for thread {thread_id}: {exc}")
 
     if not args.no_notify and not args.dry_run:
         deliverable = {str(item["notification"]["thread_id"]): item for item in added_entries}
