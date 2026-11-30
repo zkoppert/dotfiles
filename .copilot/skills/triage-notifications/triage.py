@@ -2064,8 +2064,14 @@ def _run(args: argparse.Namespace, *, allow_deferral: bool = True) -> TriageStat
             classification = Classification(**pending[thread_id]["classification"])
             terminal_state = fetch_thread_state(notif)
             if terminal_state in CLOSED_STATES:
-                classification = classify(notif, my_login=my_login, q1_logins=NUX_TEAM_LOGINS_Q1,
-                                          state_fetcher=lambda _notif, state=terminal_state: state)
+                terminal_author = fetch_subject_author(notif)
+                if not terminal_author:
+                    stats.errors.append(f"deferred PR author lookup failed for thread {thread_id}")
+                    continue
+                verified_mention = dict(notif, reason="mention")
+                classification = classify(verified_mention, my_login=my_login, q1_logins=NUX_TEAM_LOGINS_Q1,
+                                          state_fetcher=lambda _notif, state=terminal_state: state,
+                                          subject_author_fetcher=lambda _notif, author=terminal_author: author)
         else:
             classification = classify(notif, my_login=my_login, q1_logins=NUX_TEAM_LOGINS_Q1)
         logger.debug(
@@ -2205,17 +2211,21 @@ def _run(args: argparse.Namespace, *, allow_deferral: bool = True) -> TriageStat
         if not args.dry_run:
             added_entries = applied["added_entries"]
 
-    if terminal_archives and not args.dry_run:
-        try:
-            with _todo_write_lock(args.todo_file):
-                confirmed = {_item_thread_id(item) for item in load_todo(args.todo_file).get("done", [])}
-            stats.errors.extend(f"completion archive unconfirmed for deferred thread {thread_id}"
-                                for thread_id in terminal_archives - confirmed)
-            for thread_id in terminal_archives & confirmed:
-                mark_thread_done(thread_id)
-                forget_deferred(args.todo_file, thread_id)
-        except (OSError, yaml.YAMLError, _RuamelYAMLError, subprocess.SubprocessError) as exc:
-            stats.errors.append(f"deferred completion cleanup failed: {exc}")
+    if not args.dry_run:
+        for thread_id in terminal_archives:
+            try:
+                with _todo_write_lock(args.todo_file):
+                    latest = load_todo(args.todo_file)
+                    confirmed = {_item_thread_id(item) for item in latest.get("done", [])}
+                    confirmed.update(_item_thread_id(item) for item in _iter_todo_items(latest)
+                                     if isinstance(item, dict) and item.get("status") == "done")
+                    if thread_id not in confirmed:
+                        stats.errors.append(f"completion archive unconfirmed for deferred thread {thread_id}")
+                        continue
+                    mark_thread_done(thread_id)
+                    forget_deferred(args.todo_file, thread_id)
+            except (OSError, yaml.YAMLError, _RuamelYAMLError, subprocess.SubprocessError) as exc:
+                stats.errors.append(f"deferred completion cleanup failed for thread {thread_id}: {exc}")
 
     if not args.no_notify and not args.dry_run:
         deliverable = {str(item["notification"]["thread_id"]): item for item in added_entries}

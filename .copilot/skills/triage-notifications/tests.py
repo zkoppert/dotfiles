@@ -1343,11 +1343,17 @@ def test_deferred_comment_survives_newer_comment_and_delivery_failure(todo_file,
         assert triage.load_deferred(todo_file) == {}
 
 
-def test_closed_deferred_self_authored_pr_keeps_completion_archive(todo_file):
-    triage.save_deferred(todo_file, _notif("mention"), triage.Classification(triage.BUCKET_Q2, "mention", True))
+@pytest.mark.parametrize("reason", ["mention", "comment"])
+def test_closed_deferred_self_authored_pr_keeps_completion_archive(todo_file, reason):
+    triage.save_deferred(todo_file, _notif(reason), triage.Classification(triage.BUCKET_Q2, "mention", True))
     responses = {"/user": json.dumps({"login": "zkoppert"}), "/notifications?all=true": "[]",
                  "/repos/zkoppert/example/pulls/42": json.dumps({"state": "closed", "user": {"login": "zkoppert"}})}
-    with patch("triage.subprocess.run", side_effect=_gh_returns(responses)), patch("triage.macos_notify") as notify:
+    def clear_locked(thread_id):
+        assert thread_id == "1001"
+        assert triage.load_todo(todo_file)["done"][0]["notification"]["thread_id"] == thread_id
+        with todo_file.with_name(todo_file.name + ".lock").open("a") as probe, pytest.raises(BlockingIOError):
+            triage.fcntl.flock(probe.fileno(), triage.fcntl.LOCK_EX | triage.fcntl.LOCK_NB)
+    with patch("triage.subprocess.run", side_effect=_gh_returns(responses)), patch("triage.macos_notify") as notify, patch("triage.mark_thread_done", side_effect=clear_locked):
         stats = triage.run(triage.parse_args(["--todo-file", str(todo_file), "--no-prune"]))
     assert stats.archived_to_done == 1
     assert yaml.safe_load(todo_file.read_text())["done"][0]["link"] == "https://github.com/zkoppert/example/pull/42"
@@ -1355,9 +1361,26 @@ def test_closed_deferred_self_authored_pr_keeps_completion_archive(todo_file):
     notify.assert_not_called()
 
 
+@pytest.mark.parametrize("reason", ["mention", "comment"])
+def test_deferred_terminal_author_failure_preserves_receipt_until_retry(todo_file, reason):
+    triage.save_deferred(todo_file, _notif(reason), triage.Classification(triage.BUCKET_Q2, "verified mention", True))
+    responses = {"/user": json.dumps({"login": "zkoppert"}), "/notifications?all=true": "[]",
+                 "/repos/zkoppert/example/pulls/42": json.dumps({"state": "closed", "user": {"login": "zkoppert"}})}
+    args = triage.parse_args(["--todo-file", str(todo_file), "--no-prune"])
+    with patch("triage.subprocess.run", side_effect=_gh_returns(responses)), patch("triage.mark_thread_done") as clear:
+        with patch("triage.fetch_subject_author", return_value=None):
+            assert triage.run(args).errors
+        clear.assert_not_called()
+        assert "1001" in triage.load_deferred(todo_file)
+        assert triage.run(args).archived_to_done == 1
+        clear.assert_called_once_with("1001")
+    assert triage.load_deferred(todo_file) == {}
+
+
 @pytest.mark.parametrize("no_prune", [False, True])
-def test_deferred_archive_retries_failed_writes_without_losing_active_fields(todo_file, no_prune):
-    notif = _notif("mention")
+@pytest.mark.parametrize("reason", ["mention", "comment"])
+def test_deferred_archive_retries_failed_writes_without_losing_active_fields(todo_file, no_prune, reason):
+    notif = _notif(reason)
     classification = triage.Classification(triage.BUCKET_Q2, "mention", True)
     triage.save_deferred(todo_file, notif, classification)
     entry = triage.build_todo_entry(notif, classification)
@@ -1385,6 +1408,33 @@ def test_deferred_archive_retries_failed_writes_without_losing_active_fields(tod
     assert completed["done"][0]["completed"] == "2026-10-01"
     assert completed["done"][0]["status"] == "done"
     assert triage.load_deferred(todo_file) == {}
+
+
+@pytest.mark.parametrize("section", ["in_progress", "blocked", "in_review"])
+@pytest.mark.parametrize("explicitly_complete", [False, True])
+def test_replay_preserves_manually_managed_work_until_explicit_completion(todo_file, section, explicitly_complete):
+    notif = _notif("comment")
+    classification = triage.Classification(triage.BUCKET_Q2, "verified mention", True)
+    triage.save_deferred(todo_file, notif, classification)
+    entry = triage.build_todo_entry(notif, classification)
+    entry.update(source="manual", status="done" if explicitly_complete else "in_progress", initiative_status="in_progress")
+    data = triage.load_todo(todo_file)
+    data[section] = [entry]
+    triage.write_todo_atomic(todo_file, data)
+    before = todo_file.read_bytes()
+    responses = {"/user": json.dumps({"login": "zkoppert"}), "/notifications?all=true": "[]",
+                 "/repos/zkoppert/example/pulls/42": json.dumps({"state": "closed", "user": {"login": "zkoppert"}})}
+    with patch("triage.subprocess.run", side_effect=_gh_returns(responses)), patch("triage.mark_thread_done") as clear:
+        result = triage.run(triage.parse_args(["--todo-file", str(todo_file), "--no-prune"]))
+    assert todo_file.read_bytes() == before
+    assert result.archived_to_done == 0
+    if explicitly_complete:
+        clear.assert_called_once_with("1001")
+        assert triage.load_deferred(todo_file) == {}
+    else:
+        clear.assert_not_called()
+        assert "1001" in triage.load_deferred(todo_file)
+        assert any("archive unconfirmed" in error for error in result.errors)
 
 
 def test_concurrent_replay_delivers_a_deferred_mention_once(todo_file, tmp_path):
