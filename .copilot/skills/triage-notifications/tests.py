@@ -1362,6 +1362,7 @@ def test_deferred_archive_retries_failed_writes_without_losing_active_fields(tod
     triage.save_deferred(todo_file, notif, classification)
     entry = triage.build_todo_entry(notif, classification)
     entry["notes"] = "Keep this manually added context"
+    entry["completed"] = "2026-10-01"
     data = triage.load_todo(todo_file)
     data["prioritized"]["q2_schedule"].append(entry)
     triage.write_todo_atomic(todo_file, data)
@@ -1381,6 +1382,7 @@ def test_deferred_archive_retries_failed_writes_without_losing_active_fields(tod
     completed = yaml.safe_load(todo_file.read_text())
     assert completed["prioritized"]["q2_schedule"] == []
     assert completed["done"][0]["notes"] == "Keep this manually added context"
+    assert completed["done"][0]["completed"] == "2026-10-01"
     assert completed["done"][0]["status"] == "done"
     assert triage.load_deferred(todo_file) == {}
 

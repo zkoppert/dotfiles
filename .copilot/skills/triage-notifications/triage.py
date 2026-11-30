@@ -1207,7 +1207,7 @@ def apply_todo_mutations(
                          for item in items if _item_thread_id(item) == thread_id), candidate)
         removed = _remove_pruned_entry(data, PruneDelta(str(archived["id"]), thread_id))
         archived["status"] = "done"
-        archived["completed"] = candidate["completed"]
+        archived["completed"] = archived.get("completed") or candidate["completed"]
         archived.setdefault("link", candidate["link"])
         if _append_unique(data, data["done"], archived):
             applied["added_done"] += 1
