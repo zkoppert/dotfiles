@@ -283,6 +283,62 @@ class ApiTests(unittest.TestCase):
             (7, "out\n", "err\n"), (result.returncode, result.stdout, result.stderr)
         )
 
+    def test_preview_transport_rejects_every_write_before_invoking_cli(self):
+        client = api.GitHub(read_only=True)
+        with mock.patch.object(api, "run_command") as run:
+            for method in ("POST", "PUT", "PATCH", "DELETE"):
+                with (
+                    self.subTest(method=method),
+                    self.assertRaisesRegex(api.AutomationError, "refuses"),
+                ):
+                    client.request(method, "/gists", {"body": "never sent"})
+            run.assert_not_called()
+
+    def test_bounded_real_read_preserves_both_streams(self):
+        result = api.run_command(
+            [
+                sys.executable,
+                "-c",
+                "import sys; print('out'); print('err', file=sys.stderr)",
+            ],
+            max_output_bytes=8,
+        )
+        self.assertEqual(
+            (0, "out\n", "err\n"), (result.returncode, result.stdout, result.stderr)
+        )
+
+    def test_bounded_read_kills_output_flood_before_buffering_it(self):
+        started = time.monotonic()
+        for stream in ("stdout", "stderr"):
+            with (
+                self.subTest(stream=stream),
+                self.assertRaisesRegex(api.AutomationError, "byte limit"),
+            ):
+                api.run_command(
+                    [
+                        sys.executable,
+                        "-c",
+                        f"import sys; s=sys.{stream}; [(s.write('x'*65536),s.flush()) for _ in range(1000)]",
+                    ],
+                    max_output_bytes=1024,
+                )
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_bounded_timeout_kills_descendant_holding_a_pipe(self):
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired) as error:
+            api.run_command(
+                [
+                    sys.executable,
+                    "-c",
+                    "import subprocess,sys; subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); print('started',flush=True)",
+                ],
+                timeout=0.5,
+                max_output_bytes=1024,
+            )
+        self.assertIn("started", error.exception.stdout)
+        self.assertLess(time.monotonic() - started, 10)
+
     def test_api_module_supports_the_bootstrap_python_syntax(self):
         ast.parse(Path(api.__file__).read_text(), feature_version=(3, 8))
 

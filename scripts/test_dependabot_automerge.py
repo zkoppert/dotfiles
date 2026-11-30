@@ -355,6 +355,19 @@ class SafetyTests(unittest.TestCase):
             self.assertEqual("hold", self.handle()["action"])
         self.assertEqual([], self.client.writes)
 
+    def test_typed_review_failure_holds_without_approval_and_records_fixed_identity(
+        self,
+    ):
+        self.review.side_effect = bot.ReviewBlocked(
+            "private source path and diagnostic", "large_review_required"
+        )
+        result = self.handle()
+        self.assertEqual("hold", result["action"])
+        self.assertEqual("large_review_required", result["reason_code"])
+        self.assertEqual("size", result["review_stage"])
+        self.assertIn("private source path", result["reason"])
+        self.assertEqual([], self.client.writes)
+
     def test_reports_keep_review_identity_without_copying_source_patches(self):
         self.review.return_value = {
             "decision": "allow",

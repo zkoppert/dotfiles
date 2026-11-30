@@ -15,6 +15,8 @@ from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 import dependency_review as security
+import dependency_sources as sources
+from test_dependency_sources import ENV as GIT_ENV, GitAPI
 
 INTEGRATION = "--integration" in sys.argv
 if INTEGRATION:
@@ -369,22 +371,6 @@ class EvidenceTests(unittest.TestCase):
         ):
             security.collect(self.api, "example/repo", PR)
 
-    def action_fixture(self):
-        for entry, sha in zip(self.api.changes, (OLD, NEW)):
-            entry.update(
-                ecosystem="actions",
-                name="example/source",
-                version=sha,
-                manifest=".github/workflows/test.yml",
-                source_repository_url="https://github.com/example/source",
-            )
-        patch = {
-            "path": ".github/workflows/test.yml",
-            "previous_path": "",
-            "patch": f"@@ -1 +1 @@\n-  - uses: example/source@{OLD} # v2.32.3\n+  - uses: example/source@{NEW} # v2.32.4",
-        }
-        return patch
-
     def test_companion_pyproject_only_covers_exact_lockfile_dependency_replacements(
         self,
     ):
@@ -445,152 +431,6 @@ class EvidenceTests(unittest.TestCase):
             ),
             calls.call_args_list,
         )
-
-    def test_pinned_actions_map_duplicate_workflows_to_verified_version_comments(self):
-        patch = self.action_fixture()
-        duplicate = {**patch, "path": ".github/workflows/other.yaml"}
-        pairs, manifests = security.action_versions(
-            security.dependency_pairs(self.api.changes), [patch, duplicate]
-        )
-        old, new = pairs[0]
-        self.assertEqual(
-            ("v2.32.3", "v2.32.4", OLD, NEW),
-            (old["version"], new["version"], old["pinned_sha"], new["pinned_sha"]),
-        )
-        self.assertEqual({patch["path"], duplicate["path"]}, manifests)
-
-    def test_distinct_commit_pairs_for_one_action_remain_separate_across_workflows(
-        self,
-    ):
-        first = self.action_fixture()
-        other_old, other_new = "e" * 40, "f" * 40
-        second = {
-            **first,
-            "path": ".github/workflows/other.yml",
-            "patch": first["patch"]
-            .replace(OLD, other_old)
-            .replace(NEW, other_new)
-            .replace("v2.32.3", "v3.0.0")
-            .replace("v2.32.4", "v3.0.1"),
-        }
-        other_changes = [
-            {**entry, "manifest": second["path"], "version": sha}
-            for entry, sha in zip(self.api.changes, (other_old, other_new))
-        ]
-        pairs, manifests = security.action_versions(
-            security.dependency_pairs(self.api.changes + other_changes), [first, second]
-        )
-        self.assertEqual(
-            [
-                ("v2.32.3", "v2.32.4", OLD, NEW),
-                ("v3.0.0", "v3.0.1", other_old, other_new),
-            ],
-            [
-                (old["version"], new["version"], old["pinned_sha"], new["pinned_sha"])
-                for old, new in pairs
-            ],
-        )
-        self.assertEqual({first["path"], second["path"]}, manifests)
-
-    def test_workflows_cannot_exchange_graph_scoped_commit_pairs(self):
-        first = self.action_fixture()
-        other_old, other_new = "e" * 40, "f" * 40
-        second = {
-            **first,
-            "path": ".github/workflows/other.yml",
-            "patch": first["patch"]
-            .replace(OLD, other_old)
-            .replace(NEW, other_new)
-            .replace("v2.32.3", "v3.0.0")
-            .replace("v2.32.4", "v3.0.1"),
-        }
-        other_changes = [
-            {**entry, "manifest": second["path"], "version": sha}
-            for entry, sha in zip(self.api.changes, (other_old, other_new))
-        ]
-        with self.assertRaises(security.ReviewBlocked):
-            security.action_versions(
-                security.dependency_pairs(self.api.changes + other_changes),
-                [
-                    {**first, "patch": second["patch"]},
-                    {**second, "patch": first["patch"]},
-                ],
-            )
-
-    def test_each_graph_pair_requires_evidence_in_its_own_workflow(self):
-        first = self.action_fixture()
-        other = {
-            **first,
-            "path": ".github/workflows/other.yml",
-            "patch": first["patch"].replace("example/source", "other/source"),
-        }
-        extra_changes = [
-            {
-                **entry,
-                "name": "other/source",
-                "source_repository_url": "https://github.com/other/source",
-            }
-            for entry in self.api.changes
-        ]
-        with self.assertRaises(security.ReviewBlocked):
-            security.action_versions(
-                security.dependency_pairs(self.api.changes + extra_changes),
-                [
-                    {**first, "patch": other["patch"]},
-                    {**first, "path": ".github/workflows/duplicate.yml"},
-                ],
-            )
-
-    def test_pinned_actions_cannot_cover_code_changes_or_conflicting_comments(self):
-        patch = self.action_fixture()
-        for bad in (
-            {**patch, "patch": patch["patch"] + "\n+  run: unsafe-command"},
-            {**patch, "path": "README.md"},
-            {**patch, "previous_path": "old.yml"},
-            {**patch, "patch": patch["patch"].replace(" # v2.32.4", "")},
-            {
-                **patch,
-                "patch": patch["patch"].replace(
-                    "+  - uses: example/source", "+  - uses: other/source"
-                ),
-            },
-            {**patch, "patch": patch["patch"].replace(NEW, "e" * 40)},
-        ):
-            with self.subTest(patch=bad), self.assertRaises(security.ReviewBlocked):
-                security.action_versions(
-                    security.dependency_pairs(self.api.changes), [bad]
-                )
-        conflicting = {
-            **patch,
-            "path": ".github/workflows/other.yml",
-            "patch": patch["patch"].replace("v2.32.4", "v2.32.5"),
-        }
-        with self.assertRaises(security.ReviewBlocked):
-            security.action_versions(
-                security.dependency_pairs(self.api.changes), [patch, conflicting]
-            )
-
-    def test_pinned_action_comment_cannot_substitute_for_a_matching_commit(self):
-        self.action_fixture()
-        self.api.files = [{**PATCH, "filename": ".github/workflows/test.yml"}]
-        pairs = [
-            (
-                dict(self.api.changes[0], version="v2.32.3", pinned_sha=OLD),
-                dict(self.api.changes[1], version="v2.32.4", pinned_sha="e" * 40),
-            )
-        ]
-        with (
-            mock.patch.object(
-                security, "action_versions", return_value=(pairs, {"uv.lock"})
-            ),
-            mock.patch.object(
-                security,
-                "checked_modes",
-                side_effect=lambda client, repo, before, after, patches: patches,
-            ),
-            self.assertRaisesRegex(security.ReviewBlocked, "tag does not match"),
-        ):
-            security.collect(self.api, "example/repo", PR)
 
     def test_advisory_queries_bind_the_target_package_version_and_ecosystem(self):
         self.api.advisories = [{"ghsa_id": "GHSA-target-only", "withdrawn_at": None}]
@@ -768,6 +608,426 @@ class EvidenceTests(unittest.TestCase):
         ):
             with self.assertRaises(security.ReviewBlocked):
                 security.source_repo(source)
+
+
+CONSUMER, UPSTREAM = "example/repo", "example/source"
+WORKFLOW, OTHER_WORKFLOW = ".github/workflows/ci.yml", ".github/workflows/other.yml"
+STEP = "      - uses: {repo}@{{sha}} # {{version}}\n"
+HEADER = "name: ci\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n"
+ROOT_STEP = HEADER + STEP.format(repo=UPSTREAM)
+ROOT_AND_SUB_STEPS = ROOT_STEP + STEP.format(repo=UPSTREAM + "/sub")
+NODE_METADATA = "name: {name}\nruns:\n  using: node20\n  main: {main}\n"
+KINDS = ("reviewed", "malware", "unreviewed")
+
+
+def upstream_files(generation, sub=False):
+    files = {
+        "action.yml": NODE_METADATA.format(
+            name="source", main="dist/index.js"
+        ).encode(),
+        "dist/index.js": f"run({generation});\n".encode(),
+    }
+    if sub:
+        files["sub/action.yml"] = NODE_METADATA.format(
+            name="sub", main="main.js"
+        ).encode()
+        files["sub/main.js"] = f"sub({generation});\n".encode()
+    return files
+
+
+class ActionCollectionTests(unittest.TestCase):
+    """Collect Action updates through real Git objects and the real YAML reader."""
+
+    def setUp(self):
+        self.gits = {}
+        for repo in (CONSUMER, UPSTREAM):
+            directory = tempfile.TemporaryDirectory()
+            self.addCleanup(directory.cleanup)
+            subprocess.run(
+                ["git", "init", "-q", directory.name], check=True, env=GIT_ENV
+            )
+            self.gits[repo] = GitAPI(directory.name)
+        self.requests = []
+        self.advisories = {}
+        self.graph = []
+        self.drop_upstream_rows = set()
+
+    def build(self, workflows, old=None, new=None, sub=False):
+        upstream = self.gits[UPSTREAM]
+        self.before = upstream.commit(old or upstream_files(1, sub))
+        self.after = upstream.commit(new or upstream_files(2, sub), parent=self.before)
+        self.tags = {"v1.0.0": self.before, "v1.0.1": self.after}
+        consumer = self.gits[CONSUMER]
+        states = (("v1.0.0", self.before), ("v1.0.1", self.after))
+        self.texts = [
+            {
+                path: template.format(sha=sha, version=version)
+                for path, template in workflows.items()
+            }
+            for version, sha in states
+        ]
+        self.consumer_base = consumer.commit(
+            {path: text.encode() for path, text in self.texts[0].items()}
+        )
+        self.consumer_head = consumer.commit(
+            {path: text.encode() for path, text in self.texts[1].items()},
+            parent=self.consumer_base,
+        )
+        self.pr = {
+            "number": 1,
+            "base": {"sha": self.consumer_base},
+            "head": {"sha": self.consumer_head},
+            "changed_files": len(workflows),
+        }
+
+    def row(self, api, before, after, path):
+        patch = api.diff(before, after, path)
+        lines = patch.split("\n")
+        return {
+            "filename": path,
+            "status": "modified",
+            "additions": sum(line.startswith("+") for line in lines),
+            "deletions": sum(line.startswith("-") for line in lines),
+            "patch": patch,
+        }
+
+    def changed_rows(self, repo, before, after):
+        api = self.gits[repo]
+        names = api.git("diff", "--name-only", before, after).decode().split()
+        return [self.row(api, before, after, name) for name in names]
+
+    def graph_pair(self, manifest):
+        common = {
+            "ecosystem": "actions",
+            "name": UPSTREAM,
+            "manifest": manifest,
+            "package_url": f"pkg:githubactions/{UPSTREAM}",
+            "scope": "runtime",
+            "source_repository_url": f"https://github.com/{UPSTREAM}",
+            "vulnerabilities": [],
+        }
+        return [
+            {**common, "change_type": "removed", "version": self.before},
+            {**common, "change_type": "added", "version": self.after},
+        ]
+
+    def advisory_queries(self):
+        queries = []
+        for path in self.requests:
+            if path.startswith("/advisories?"):
+                query = parse_qs(urlsplit(path).query)
+                queries.append(
+                    (query["type"][0], query["ecosystem"][0], query["affects"][0])
+                )
+        return sorted(queries)
+
+    def upstream_compares(self):
+        return [
+            path
+            for path in self.requests
+            if path.startswith(f"/repos/{UPSTREAM}/compare/")
+        ]
+
+    def request(self, method, path, payload=None, expression="."):
+        self.requests.append(path)
+        parsed = urlsplit(path)
+        git = re.fullmatch(
+            r"/repos/([^/]+/[^/]+)/git/(commits|trees|blobs)/([0-9a-f]{40})", path
+        )
+        if git:
+            return self.gits[git[1]].request(
+                method, f"/repos/owner/repo/git/{git[2]}/{git[3]}"
+            )
+        if path.startswith(f"/repos/{CONSUMER}/compare/"):
+            self.assertEqual("{files, merge_base: .merge_base_commit.sha}", expression)
+            return {
+                "files": self.changed_rows(
+                    CONSUMER, self.consumer_base, self.consumer_head
+                ),
+                "merge_base": self.consumer_base,
+            }
+        if (
+            path
+            == f"/repos/{CONSUMER}/dependency-graph/compare/{self.consumer_base}...{self.consumer_head}"
+        ):
+            return copy.deepcopy(self.graph)
+        if parsed.path == "/advisories":
+            query = parse_qs(parsed.query)
+            return copy.deepcopy(
+                self.advisories.get((query["type"][0], query["affects"][0]), [])
+            )
+        if path == f"/repos/{UPSTREAM}":
+            return {"id": 42, "full_name": UPSTREAM}
+        if parsed.path == f"/repos/{UPSTREAM}/tags":
+            page = parse_qs(parsed.query)["page"][0]
+            return (
+                [
+                    {"name": name, "commit": {"sha": sha, "url": "u"}}
+                    for name, sha in self.tags.items()
+                ]
+                if page == "1"
+                else []
+            )
+        if path.startswith(f"/repos/{UPSTREAM}/git/matching-refs/tags/"):
+            prefix = path.rsplit("/", 1)[1]
+            return [
+                {
+                    "ref": f"refs/tags/{name}",
+                    "object": {"type": "commit", "sha": sha, "url": "u"},
+                }
+                for name, sha in self.tags.items()
+                if name.startswith(prefix)
+            ]
+        if (
+            path
+            == f"/repos/{UPSTREAM}/compare/{self.before}...{self.after}?per_page=100"
+        ):
+            rows = self.changed_rows(UPSTREAM, self.before, self.after)
+            return {
+                "status": "ahead",
+                "merge_base_commit": {"sha": self.before},
+                "total_commits": 1,
+                "commits": [{"sha": self.after}],
+                "files": [
+                    item
+                    for item in rows
+                    if item["filename"] not in self.drop_upstream_rows
+                ],
+            }
+        raise AssertionError(path)
+
+    def advisory_for(self, kind, name, ghsa="GHSA-test", withdrawn=None):
+        self.advisories = {
+            (kind, f"{name}@1.0.1"): [{"ghsa_id": ghsa, "withdrawn_at": withdrawn}]
+        }
+
+    def assertHeldBeforeReviewer(self, code, message=None):
+        real_run, reviewer = subprocess.run, []
+
+        def run(command, *args, **kwargs):
+            if command[0] == "git":
+                return real_run(command, *args, **kwargs)
+            reviewer.append(command)
+            raise AssertionError("reviewer started before source evidence was complete")
+
+        with (
+            tempfile.TemporaryDirectory() as cache,
+            mock.patch.object(security.subprocess, "run", side_effect=run),
+            self.assertRaises(security.ReviewBlocked) as raised,
+        ):
+            security.review(self, CONSUMER, self.pr, Path(cache))
+        self.assertEqual(code, raised.exception.code, str(raised.exception))
+        if message:
+            self.assertIn(message, str(raised.exception))
+        self.assertEqual([], reviewer)
+
+    def test_small_sha_bump_collects_stable_versions_and_verified_source_patches(self):
+        self.build({WORKFLOW: ROOT_STEP})
+        self.graph = self.graph_pair(WORKFLOW)
+
+        evidence = security.collect(self, CONSUMER, self.pr)
+
+        [dependency] = evidence["dependencies"]
+        self.assertEqual(
+            (UPSTREAM, "v1.0.0", "v1.0.1", self.before, self.after, "complete", []),
+            tuple(
+                dependency[key]
+                for key in (
+                    "repository",
+                    "old_version",
+                    "new_version",
+                    "old_sha",
+                    "new_sha",
+                    "graph_coverage",
+                    "advisories",
+                )
+            ),
+        )
+        upstream, consumer = self.gits[UPSTREAM], self.gits[CONSUMER]
+        [patch] = dependency["patches"]
+        self.assertEqual(
+            (
+                "dist/index.js",
+                upstream.blob_sha(self.before, "dist/index.js"),
+                upstream.blob_sha(self.after, "dist/index.js"),
+            ),
+            (patch["path"], patch["old_blob"], patch["new_blob"]),
+        )
+        self.assertEqual(
+            b"run(2);\n",
+            sources.apply_patch(b"run(1);\n", patch["patch"]),
+        )
+        [workflow] = evidence["consumer_patches"]
+        self.assertEqual(
+            (
+                WORKFLOW,
+                consumer.blob_sha(self.consumer_base, WORKFLOW),
+                consumer.blob_sha(self.consumer_head, WORKFLOW),
+            ),
+            (workflow["path"], workflow["old_blob"], workflow["new_blob"]),
+        )
+        self.assertEqual(
+            self.texts[1][WORKFLOW].encode(),
+            sources.apply_patch(self.texts[0][WORKFLOW].encode(), workflow["patch"]),
+        )
+        self.assertEqual(
+            [(kind, "actions", "example/source@1.0.1") for kind in sorted(KINDS)],
+            self.advisory_queries(),
+        )
+
+    def test_partial_or_empty_graph_supplements_workflow_references_and_checks_advisories(
+        self,
+    ):
+        self.build({WORKFLOW: ROOT_STEP, OTHER_WORKFLOW: ROOT_STEP})
+        for label, graph, statuses in (
+            ("empty", [], ["missing", "missing"]),
+            ("one workflow", self.graph_pair(WORKFLOW), ["matched", "missing"]),
+        ):
+            with self.subTest(label):
+                self.graph = graph
+                self.requests.clear()
+                [dependency] = security.collect(self, CONSUMER, self.pr)["dependencies"]
+                self.assertEqual("partial", dependency["graph_coverage"])
+                self.assertEqual(
+                    [(WORKFLOW, statuses[0]), (OTHER_WORKFLOW, statuses[1])],
+                    [
+                        (item["manifest"], item["graph_status"])
+                        for item in dependency["references"]
+                    ],
+                )
+                self.assertEqual(
+                    [
+                        (kind, "actions", "example/source@1.0.1")
+                        for kind in sorted(KINDS)
+                    ],
+                    self.advisory_queries(),
+                )
+
+    def test_any_advisory_kind_for_the_action_or_its_subpath_blocks_even_without_graph_rows(
+        self,
+    ):
+        self.build({WORKFLOW: ROOT_AND_SUB_STEPS}, sub=True)
+        for kind in KINDS:
+            for name in (UPSTREAM, UPSTREAM + "/sub"):
+                with self.subTest(kind=kind, target=name):
+                    self.advisory_for(kind, name)
+                    with self.assertRaisesRegex(security.ReviewBlocked, "GHSA-test"):
+                        security.collect(self, CONSUMER, self.pr)
+        self.advisory_for("malware", UPSTREAM + "/sub", withdrawn="2026-01-01")
+        self.assertEqual(
+            [],
+            security.collect(self, CONSUMER, self.pr)["dependencies"][0]["advisories"],
+        )
+
+    def test_pin_and_tag_mismatch_blocks_even_when_the_resolver_reports_a_wrong_identity(
+        self,
+    ):
+        self.build({WORKFLOW: ROOT_STEP})
+        self.graph = self.graph_pair(WORKFLOW)
+        real = security.dependency_actions.resolve
+
+        def corrupted(side, key, value):
+            def resolve(*args):
+                pairs, manifests = real(*args)
+                old, new = pairs[0]
+                target = {"old": old, "new": new}[side]
+                target[key] = value
+                return pairs, manifests
+
+            return resolve
+
+        for label, side, key, value in (
+            ("old pin", "old", "pinned_sha", "e" * 40),
+            ("new pin", "new", "pinned_sha", "e" * 40),
+            ("new version names the old tag", "new", "version", "v1.0.0"),
+        ):
+            with self.subTest(label):
+                self.requests.clear()
+                with (
+                    mock.patch.object(
+                        security.dependency_actions,
+                        "resolve",
+                        corrupted(side, key, value),
+                    ),
+                    self.assertRaisesRegex(
+                        security.ReviewBlocked, "tag does not match"
+                    ),
+                ):
+                    security.collect(self, CONSUMER, self.pr)
+                self.assertEqual([], self.upstream_compares())
+
+    def test_subpath_and_repeated_references_share_one_upstream_diff_with_per_reference_provenance(
+        self,
+    ):
+        self.build({WORKFLOW: ROOT_AND_SUB_STEPS, OTHER_WORKFLOW: ROOT_STEP}, sub=True)
+        self.graph = self.graph_pair(WORKFLOW) + self.graph_pair(OTHER_WORKFLOW)
+
+        evidence = security.collect(self, CONSUMER, self.pr)
+
+        [dependency] = evidence["dependencies"]
+        self.assertEqual(1, len(self.upstream_compares()))
+        self.assertEqual(["", "sub"], dependency["action_paths"])
+        self.assertEqual("complete", dependency["graph_coverage"])
+        self.assertEqual(
+            [
+                (WORKFLOW, "jobs.test.steps[0].uses", "", "matched"),
+                (WORKFLOW, "jobs.test.steps[1].uses", "sub", "matched"),
+                (OTHER_WORKFLOW, "jobs.test.steps[0].uses", "", "matched"),
+            ],
+            sorted(
+                (
+                    item["manifest"],
+                    item["selector"],
+                    item["subpath"],
+                    item["graph_status"],
+                )
+                for item in dependency["references"]
+            ),
+        )
+        self.assertEqual(
+            ["dist/index.js", "sub/main.js"],
+            [item["path"] for item in dependency["patches"]],
+        )
+        self.assertEqual(
+            sorted(
+                (kind, "actions", f"{name}@1.0.1")
+                for kind in KINDS
+                for name in (UPSTREAM, UPSTREAM + "/sub")
+            ),
+            self.advisory_queries(),
+        )
+
+    def test_omitted_upstream_source_holds_before_the_reviewer_runs(self):
+        self.build({WORKFLOW: ROOT_AND_SUB_STEPS}, sub=True)
+        self.graph = self.graph_pair(WORKFLOW)
+        self.drop_upstream_rows = {"sub/main.js"}
+        self.assertHeldBeforeReviewer("source_incomplete", "sub/main.js")
+
+    def test_opaque_or_missing_action_execution_holds_before_the_reviewer_runs(self):
+        docker = (
+            b"name: source\nruns:\n  using: docker\n  image: docker://example/image\n"
+        )
+        nested = (
+            b"name: source\nruns:\n  using: composite\n  steps:\n"
+            b"    - uses: other/nested@v1\n"
+        )
+        for label, metadata, code in (
+            ("docker", docker, "external_execution"),
+            ("nested Action", nested, "external_execution"),
+        ):
+            with self.subTest(label):
+                self.build(
+                    {WORKFLOW: ROOT_STEP},
+                    new={**upstream_files(2), "action.yml": metadata},
+                )
+                self.graph = self.graph_pair(WORKFLOW)
+                self.assertHeldBeforeReviewer(code)
+        with self.subTest("missing entrypoint"):
+            new = upstream_files(2)
+            del new["dist/index.js"]
+            self.build({WORKFLOW: ROOT_STEP}, new=new)
+            self.graph = self.graph_pair(WORKFLOW)
+            self.assertHeldBeforeReviewer("source_incomplete", "dist/index.js")
 
 
 class ReviewerTests(unittest.TestCase):

@@ -1,0 +1,430 @@
+import unittest
+from unittest import mock
+from urllib.parse import parse_qs, urlsplit
+
+import dependency_actions
+from dependency_failures import ReviewBlocked
+
+OLD = "a" * 40
+NEW = "b" * 40
+OTHER_OLD = "c" * 40
+OTHER_NEW = "d" * 40
+REPO = "example/source"
+SUBPATH_REPO = "example/tooling"
+
+
+class FakeClient:
+    def __init__(self):
+        self.tag_refs = {}
+        self.annotated = {}
+
+    def request(self, method, path, expression="."):
+        self.last = (method, path, expression)
+        if "/tags?" in path:
+            parts = path.split("/repos/", 1)[1]
+            repo = parts.split("/tags?", 1)[0]
+            query = parse_qs(urlsplit(path).query)
+            page = int(query.get("page", ["1"])[0])
+            return self.tag_refs.get(repo, {}).get(page, [])
+        if "/git/tags/" in path:
+            sha = path.rsplit("/", 1)[-1]
+            return {"object": self.annotated[sha]}
+        if "/git/matching-refs/tags/" in path:
+            repo, tag = path.split("/repos/", 1)[1].split("/git/matching-refs/tags/", 1)
+            return [
+                {
+                    "ref": "refs/tags/" + entry["name"],
+                    "object": {"type": "commit", "sha": entry["commit"]["sha"]},
+                }
+                for entry in self.tag_refs.get(repo, {}).get(1, [])
+                if entry["name"] == tag
+            ]
+        if path.startswith("/repos/") and len(path.split("/")) == 4:
+            return {"id": 1234, "full_name": path.removeprefix("/repos/")}
+        raise AssertionError(path)
+
+
+class DependencyActionsTests(unittest.TestCase):
+    def setUp(self):
+        self.client = FakeClient()
+        self.source_store = {}
+        source = mock.patch.object(
+            dependency_actions.dependency_sources,
+            "read_text",
+            side_effect=self.read_text,
+        )
+        source.start()
+        self.addCleanup(source.stop)
+        self._add_tags(REPO, "v1.2.3", OLD)
+        self._add_tags(REPO, "v1.2.4", NEW)
+        self._add_tags(SUBPATH_REPO, "v2.0.0", OTHER_OLD)
+        self._add_tags(SUBPATH_REPO, "v2.0.1", OTHER_NEW)
+
+    def _add_tags(self, repo, version, commit):
+        page = self.client.tag_refs.setdefault(repo, {}).setdefault(1, [])
+        page.append({"name": version, "commit": {"sha": commit}})
+        self.client.tag_refs.setdefault(repo, {}).setdefault(2, [])
+
+    def read_text(self, client, repo, commit, path):
+        return self.source_store.get((repo, commit, path))
+
+    def set_workflow(self, path, old_text, new_text):
+        self.source_store[("owner/repo", "before", path)] = old_text
+        self.source_store[("owner/repo", "after", path)] = new_text
+
+    def set_metadata(self, action_repo, old_sha, new_sha, subpath="", text=None):
+        body = text or "name: action\nruns:\n  using: node20\n  main: dist/index.js\n"
+        prefix = f"{subpath}/" if subpath else ""
+        path = f"{prefix}action.yml"
+        self.source_store[(action_repo, old_sha, path)] = body
+        self.source_store[(action_repo, new_sha, path)] = body
+        self.source_store[(action_repo, old_sha, prefix + "dist/index.js")] = (
+            "module.exports = {};\n"
+        )
+        self.source_store[(action_repo, new_sha, prefix + "dist/index.js")] = (
+            "module.exports = {};\n"
+        )
+
+    def workflow_patch(self, path=".github/workflows/test.yml"):
+        return {"path": path, "previous_path": "", "patch": "@@ -1 +1 @@"}
+
+    def graph_row(self, manifest, repo, old_sha, new_sha, vulnerabilities=None):
+        source = f"https://github.com/{repo}"
+        old = {
+            "change_type": "removed",
+            "ecosystem": "actions",
+            "name": repo,
+            "manifest": manifest,
+            "version": old_sha,
+            "source_repository_url": source,
+            "vulnerabilities": [],
+        }
+        new = {
+            **old,
+            "change_type": "added",
+            "version": new_sha,
+            "vulnerabilities": vulnerabilities or [],
+        }
+        return [old, new]
+
+    def resolve(self, graph_changes, consumer):
+        return dependency_actions.resolve(
+            self.client,
+            "owner/repo",
+            "before",
+            "after",
+            graph_changes,
+            consumer,
+        )
+
+    def test_resolve_deduplicates_pair_and_preserves_subpath_provenance(self):
+        path_one = ".github/workflows/a.yml"
+        path_two = ".github/workflows/b.yml"
+        old_one = "jobs:\n" "  build:\n" "    steps:\n" f"      - uses: {REPO}@{OLD}\n"
+        new_one = "jobs:\n" "  build:\n" "    steps:\n" f"      - uses: {REPO}@{NEW}\n"
+        old_two = (
+            "jobs:\n"
+            "  test:\n"
+            "    steps:\n"
+            f"      - uses: {REPO}/sub/action@{OLD} # v1.2.3\n"
+        )
+        new_two = (
+            "jobs:\n"
+            "  test:\n"
+            "    steps:\n"
+            f"      - uses: {REPO}/sub/action@{NEW} # v1.2.4\n"
+        )
+        self.set_workflow(path_one, old_one, new_one)
+        self.set_workflow(path_two, old_two, new_two)
+        self.set_metadata(REPO, OLD, NEW)
+        self.set_metadata(REPO, OLD, NEW, subpath="sub/action")
+        graph = self.graph_row(path_one, REPO, OLD, NEW) + self.graph_row(
+            path_two, REPO, OLD, NEW
+        )
+        pairs, manifests = self.resolve(
+            graph, [self.workflow_patch(path_one), self.workflow_patch(path_two)]
+        )
+        self.assertEqual({path_one, path_two}, manifests)
+        self.assertEqual(1, len(pairs))
+        old, new = pairs[0]
+        self.assertEqual("v1.2.3", old["version"])
+        self.assertEqual("v1.2.4", new["version"])
+        self.assertEqual(["", "sub/action"], new["action_paths"])
+        self.assertEqual("complete", new["graph_coverage"])
+        self.assertEqual(2, len(new["references"]))
+
+    def test_resolve_accepts_graph_gaps_as_unknown_vulnerability_status(self):
+        path = ".github/workflows/test.yml"
+        old_text = (
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            f"      - uses: {SUBPATH_REPO}/nested/action@{OTHER_OLD}\n"
+        )
+        new_text = (
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            f"      - uses: {SUBPATH_REPO}/nested/action@{OTHER_NEW}\n"
+        )
+        self.set_workflow(path, old_text, new_text)
+        self.set_metadata(SUBPATH_REPO, OTHER_OLD, OTHER_NEW, subpath="nested/action")
+        pairs, _ = self.resolve([], [self.workflow_patch(path)])
+        old, new = pairs[0]
+        self.assertIsNone(old["vulnerabilities"])
+        self.assertIsNone(new["vulnerabilities"])
+        self.assertEqual("partial", new["graph_coverage"])
+
+    def test_blocks_comment_sha_mismatch(self):
+        path = ".github/workflows/test.yml"
+        old_text = (
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            f"      - uses: {REPO}@{OLD} # v1.2.3\n"
+        )
+        new_text = (
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            f"      - uses: {REPO}@{NEW} # v9.9.9\n"
+        )
+        self.set_workflow(path, old_text, new_text)
+        self.set_metadata(REPO, OLD, NEW)
+        with self.assertRaises(ReviewBlocked) as context:
+            self.resolve(
+                self.graph_row(path, REPO, OLD, NEW), [self.workflow_patch(path)]
+            )
+        self.assertEqual("identity_unresolved", context.exception.code)
+
+    def test_blocks_fake_uses_inside_block_scalars(self):
+        path = ".github/workflows/test.yml"
+        old_text = (
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - run: |\n"
+            f"          echo uses: {REPO}@{OLD}\n"
+        )
+        new_text = (
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - run: |\n"
+            f"          echo uses: {REPO}@{NEW}\n"
+        )
+        self.set_workflow(path, old_text, new_text)
+        with self.assertRaises(ReviewBlocked) as context:
+            self.resolve([], [self.workflow_patch(path)])
+        self.assertEqual("reference_unsupported", context.exception.code)
+
+    def test_blocks_workflow_reorders_and_extra_edits(self):
+        path = ".github/workflows/test.yml"
+        old_text = (
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            f"      - uses: {REPO}@{OLD}\n"
+            "      - name: lint\n"
+            "        run: make lint\n"
+        )
+        new_text = (
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - name: lint\n"
+            "        run: make lint\n"
+            f"      - uses: {REPO}@{NEW}\n"
+        )
+        self.set_workflow(path, old_text, new_text)
+        self.set_metadata(REPO, OLD, NEW)
+        with self.assertRaises(ReviewBlocked) as context:
+            self.resolve(
+                self.graph_row(path, REPO, OLD, NEW), [self.workflow_patch(path)]
+            )
+        self.assertEqual("reference_unsupported", context.exception.code)
+
+    def test_blocks_aliases_duplicate_keys_and_unknown_tags(self):
+        alias_path = ".github/workflows/alias.yml"
+        self.set_workflow(
+            alias_path,
+            (
+                "jobs:\n"
+                "  build: &job\n"
+                "    steps:\n"
+                f"      - uses: {REPO}@{OLD}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    steps:\n"
+                "      - <<: *job\n"
+                f"      - uses: {REPO}@{NEW}\n"
+            ),
+        )
+        self.set_metadata(REPO, OLD, NEW)
+        with self.assertRaises(ReviewBlocked) as alias_error:
+            self.resolve(
+                self.graph_row(alias_path, REPO, OLD, NEW),
+                [self.workflow_patch(alias_path)],
+            )
+        self.assertEqual("reference_unsupported", alias_error.exception.code)
+
+        duplicate_path = ".github/workflows/duplicate.yml"
+        self.set_workflow(
+            duplicate_path,
+            ("jobs:\n" "  build:\n" "    steps:\n" f"      - uses: {REPO}@{OLD}\n"),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    steps:\n"
+                f"      - uses: {REPO}@{NEW}\n"
+                f"      - uses: {REPO}@{NEW}\n"
+            ),
+        )
+        with self.assertRaises(ReviewBlocked) as duplicate_error:
+            self.resolve(
+                self.graph_row(duplicate_path, REPO, OLD, NEW),
+                [self.workflow_patch(duplicate_path)],
+            )
+        self.assertEqual("reference_unsupported", duplicate_error.exception.code)
+
+        tag_path = ".github/workflows/tag.yml"
+        self.set_workflow(
+            tag_path,
+            ("jobs:\n" "  build:\n" "    steps:\n" f"      - uses: {REPO}@{OLD}\n"),
+            ("jobs:\n" "  build:\n" "    steps:\n" f"      - uses: {REPO}@{NEW}\n"),
+        )
+        self.set_metadata(
+            REPO, OLD, NEW, text="name: action\nruns: !custom\n  using: node20\n"
+        )
+        with self.assertRaises(ReviewBlocked) as tag_error:
+            self.resolve(
+                self.graph_row(tag_path, REPO, OLD, NEW),
+                [self.workflow_patch(tag_path)],
+            )
+        self.assertEqual("reference_unsupported", tag_error.exception.code)
+
+    def test_blocks_graph_conflicts_unmatched_rows_and_duplicate_inconsistency(self):
+        path = ".github/workflows/test.yml"
+        old_text = "jobs:\n" "  build:\n" "    steps:\n" f"      - uses: {REPO}@{OLD}\n"
+        new_text = "jobs:\n" "  build:\n" "    steps:\n" f"      - uses: {REPO}@{NEW}\n"
+        self.set_workflow(path, old_text, new_text)
+        self.set_metadata(REPO, OLD, NEW)
+
+        conflict = self.graph_row(path, REPO, OLD, "e" * 40)
+        with self.assertRaises(ReviewBlocked) as conflict_error:
+            self.resolve(conflict, [self.workflow_patch(path)])
+        self.assertEqual("graph_conflict", conflict_error.exception.code)
+
+        unmatched = self.graph_row(path, REPO, OLD, NEW) + self.graph_row(
+            ".github/workflows/other.yml", REPO, OLD, NEW
+        )
+        with self.assertRaises(ReviewBlocked) as unmatched_error:
+            self.resolve(unmatched, [self.workflow_patch(path)])
+        self.assertEqual("graph_conflict", unmatched_error.exception.code)
+
+        inconsistent_dup = self.graph_row(path, REPO, OLD, NEW)
+        inconsistent_dup.append(
+            {
+                **inconsistent_dup[1],
+                "change_type": "added",
+                "source_repository_url": "https://github.com/example/other",
+            }
+        )
+        with self.assertRaises(ReviewBlocked) as duplicate_error:
+            self.resolve(inconsistent_dup, [self.workflow_patch(path)])
+        self.assertEqual("graph_conflict", duplicate_error.exception.code)
+
+    def test_blocks_target_vulnerability_flags_and_external_metadata_execution(self):
+        path = ".github/workflows/test.yml"
+        old_text = "jobs:\n" "  build:\n" "    steps:\n" f"      - uses: {REPO}@{OLD}\n"
+        new_text = "jobs:\n" "  build:\n" "    steps:\n" f"      - uses: {REPO}@{NEW}\n"
+        self.set_workflow(path, old_text, new_text)
+        self.set_metadata(REPO, OLD, NEW)
+        with self.assertRaises(ReviewBlocked) as advisory_error:
+            self.resolve(
+                self.graph_row(
+                    path, REPO, OLD, NEW, vulnerabilities=[{"ghsa_id": "GHSA-123"}]
+                ),
+                [self.workflow_patch(path)],
+            )
+        self.assertEqual("advisory_found", advisory_error.exception.code)
+
+        self.set_metadata(
+            REPO,
+            OLD,
+            NEW,
+            text="name: action\nruns:\n  using: docker\n  image: docker://ghcr.io/ossf/scorecard-action:v2.6.0\n",
+        )
+        with self.assertRaises(ReviewBlocked) as metadata_error:
+            self.resolve(
+                self.graph_row(path, REPO, OLD, NEW), [self.workflow_patch(path)]
+            )
+        self.assertEqual("external_execution", metadata_error.exception.code)
+
+    def test_metadata_ambiguity_and_missing_node_entrypoint_hold(self):
+        path = ".github/workflows/test.yml"
+        old = f"jobs:\n  build:\n    steps:\n      - uses: {REPO}@{OLD}\n"
+        self.set_workflow(path, old, old.replace(OLD, NEW))
+        self.set_metadata(REPO, OLD, NEW)
+        self.source_store[(REPO, NEW, "action.yaml")] = self.source_store[
+            (REPO, NEW, "action.yml")
+        ]
+        with self.assertRaises(ReviewBlocked) as caught:
+            self.resolve([], [self.workflow_patch(path)])
+        self.assertEqual("reference_unsupported", caught.exception.code)
+        del self.source_store[(REPO, NEW, "action.yaml")]
+        del self.source_store[(REPO, NEW, "dist/index.js")]
+        with self.assertRaises(ReviewBlocked) as caught:
+            self.resolve([], [self.workflow_patch(path)])
+        self.assertEqual("source_incomplete", caught.exception.code)
+
+    def test_parent_relative_entrypoints_stay_inside_the_repository(self):
+        path = ".github/workflows/test.yml"
+        old = f"jobs:\n  build:\n    steps:\n      - uses: {REPO}/init@{OLD} # v1.2.3\n"
+        self.set_workflow(path, old, old.replace(OLD, NEW).replace("v1.2.3", "v1.2.4"))
+        for sha in (OLD, NEW):
+            self.source_store[(REPO, sha, "init/action.yml")] = (
+                'runs:\n  using: node24\n  main: "../lib/init.js"\n'
+            )
+            self.source_store[(REPO, sha, "lib/init.js")] = "module.exports = {};\n"
+        pairs, _ = self.resolve([], [self.workflow_patch(path)])
+        self.assertEqual(["init"], pairs[0][1]["action_paths"])
+        self.source_store[(REPO, NEW, "init/action.yml")] = (
+            'runs:\n  using: node24\n  main: "../../outside.js"\n'
+        )
+        with self.assertRaises(ReviewBlocked) as caught:
+            self.resolve([], [self.workflow_patch(path)])
+        self.assertEqual("source_incomplete", caught.exception.code)
+
+    def test_target_flags_are_checked_before_duplicate_collapse_in_any_order(self):
+        path = ".github/workflows/test.yml"
+        old = f"jobs:\n  build:\n    steps:\n      - uses: {REPO}@{OLD}\n"
+        self.set_workflow(path, old, old.replace(OLD, NEW))
+        self.set_metadata(REPO, OLD, NEW)
+        clean = self.graph_row(path, REPO, OLD, NEW)
+        flagged = {**clean[1], "vulnerabilities": [{"ghsa_id": "GHSA-target"}]}
+        for graph in (clean + [flagged], [flagged] + clean):
+            with self.assertRaises(ReviewBlocked) as caught:
+                self.resolve(graph, [self.workflow_patch(path)])
+            self.assertEqual("advisory_found", caught.exception.code)
+        clean[0]["vulnerabilities"] = [{"ghsa_id": "GHSA-old-only"}]
+        pairs, _ = self.resolve(clean, [self.workflow_patch(path)])
+        self.assertEqual([], pairs[0][1]["vulnerabilities"])
+
+    def test_duplicate_mapping_keys_are_not_normalized_away(self):
+        path = ".github/workflows/test.yml"
+        old = f"jobs:\n  build:\n    steps:\n      - uses: {REPO}@{OLD}\n"
+        self.set_workflow(
+            path,
+            old,
+            old.replace(OLD, NEW) + "        uses: other/action@" + NEW + "\n",
+        )
+        with self.assertRaises(ReviewBlocked) as caught:
+            self.resolve([], [self.workflow_patch(path)])
+        self.assertEqual("reference_unsupported", caught.exception.code)
+
+
+if __name__ == "__main__":
+    unittest.main()

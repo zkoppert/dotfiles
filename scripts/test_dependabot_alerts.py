@@ -71,6 +71,66 @@ class AlertTests(unittest.TestCase):
         snapshots = (self.path.parent / "report-alerts").glob("*.json")
         return max(snapshots, key=lambda path: path.stat().st_mtime_ns).resolve()
 
+    def test_fixed_review_reasons_explain_each_stage_without_diagnostics(self):
+        for code, (stage, explanation, step) in alerts.REASONS.items():
+            with self.subTest(code=code):
+                payload = report()
+                payload["decisions"][0].update(
+                    reason="security review unavailable: PRIVATE-SOURCE-TOKEN",
+                    reason_code=code,
+                    review_stage="untrusted-stage",
+                    security_review={"summary": "PRIVATE-REVIEW-TOKEN"},
+                )
+                body = alerts.report_markdown(payload)
+                self.assertIn(explanation, body)
+                self.assertIn(step, body)
+                self.assertIn(f"Review stage: `{stage}`", body)
+                self.assertNotIn("PRIVATE-", body)
+                self.assertNotIn("untrusted-stage", body)
+                if code == "large_review_required":
+                    self.assertIn("not enabled", body)
+                    self.assertNotIn("pending automatic", body)
+
+    def test_legacy_reasons_remain_specific_without_publishing_source_paths(self):
+        cases = {
+            "workflow contains changes beyond pinned Action references": "identity",
+            "Action reference lacks matching dependency graph evidence": "graph",
+            "patch unavailable: PRIVATE-FILENAME": "source",
+            "complete change exceeds the automated review size limit": "size",
+        }
+        for reason, stage in cases.items():
+            with self.subTest(reason=reason):
+                payload = report()
+                payload["decisions"][0]["reason"] = (
+                    "security review unavailable: " + reason
+                )
+                body = alerts.report_markdown(payload)
+                self.assertIn(f"Review stage: `{stage}`", body)
+                self.assertNotIn(reason, body)
+
+    def test_unknown_reason_code_cannot_publish_injected_content(self):
+        for code in ("PRIVATE-CODE", {"source": "PRIVATE-CODE"}, None):
+            payload = report()
+            payload["decisions"][0].update(
+                reason="security review unavailable: PRIVATE-ERROR", reason_code=code
+            )
+            body = alerts.report_markdown(payload)
+            self.assertIn("could not finish", body)
+            self.assertNotIn("PRIVATE-", body)
+
+    def test_typed_hold_stays_quiet_until_its_reason_changes(self):
+        payload = report()
+        payload["decisions"][0].update(
+            reason="security review unavailable: same private diagnostic",
+            reason_code="source_unavailable",
+        )
+        alerts.publish(payload, self.path)
+        alerts.publish(payload, self.path)
+        self.assertEqual(1, self.run.call_count)
+        payload["decisions"][0]["reason_code"] = "large_review_required"
+        alerts.publish(payload, self.path)
+        self.assertEqual(2, self.run.call_count)
+
     def test_stdlib_bootstrap_helper_reports_failure_and_confirms_delivery(self):
         self.assertEqual(
             0, alerts.main(["--bootstrap-error", "42", "--report", str(self.path)])
@@ -375,9 +435,9 @@ class AlertTests(unittest.TestCase):
                 with self.subTest(action=action, reason=reason, delivered=delivered):
                     path = self.path.with_name(f"{action}-{delivered}.json")
                     legacy = report()
-                    legacy["decisions"][0]["reason"] = (
-                        "rebase already requested for this revision"
-                    )
+                    legacy["decisions"][0][
+                        "reason"
+                    ] = "rebase already requested for this revision"
                     self.run.side_effect = (
                         None
                         if delivered
@@ -431,9 +491,9 @@ class AlertTests(unittest.TestCase):
             with self.subTest(fail_delivery=fail_delivery):
                 path = self.path.with_name(f"recurrence-{fail_delivery}.json")
                 legacy = report()
-                legacy["decisions"][0]["reason"] = (
-                    "rebase already requested for this revision"
-                )
+                legacy["decisions"][0][
+                    "reason"
+                ] = "rebase already requested for this revision"
                 alerts.publish(copy.deepcopy(legacy), path)
                 before = self.run.call_count
                 waiting = copy.deepcopy(legacy)

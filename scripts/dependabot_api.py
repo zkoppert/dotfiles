@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import re
+import selectors
 import signal
 import subprocess
 import time
@@ -59,7 +60,65 @@ def classify_ci(
     return "passing" if "success" in conclusions else "absent"
 
 
-def run_command(command, *, input=None, timeout=90):
+def bounded_read(command, timeout, limit):
+    """Stop a read subprocess before its captured output exhausts memory."""
+    if type(limit) is not int or limit <= 0:
+        raise ValueError("output limit must be a positive byte count")
+    buffers = {"stdout": bytearray(), "stderr": bytearray()}
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    ) as process:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ, "stdout")
+                selector.register(process.stderr, selectors.EVENT_READ, "stderr")
+                size = 0
+                while selector.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    for key, _ in selector.select(remaining):
+                        chunk = os.read(
+                            key.fileobj.fileno(), min(65536, limit - size + 1)
+                        )
+                        if not chunk:
+                            selector.unregister(key.fileobj)
+                            continue
+                        size += len(chunk)
+                        if size > limit:
+                            raise AutomationError(
+                                "GitHub read response exceeds the transport byte limit"
+                            )
+                        buffers[key.data].extend(chunk)
+            result = process.wait(timeout=max(0.001, deadline - time.monotonic()))
+            return subprocess.CompletedProcess(
+                command,
+                result,
+                buffers["stdout"].decode("utf-8", errors="replace"),
+                buffers["stderr"].decode("utf-8", errors="replace"),
+            )
+        except BaseException as exc:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            if isinstance(exc, subprocess.TimeoutExpired):
+                exc.stdout = buffers["stdout"].decode("utf-8", errors="replace")
+                exc.stderr = buffers["stderr"].decode("utf-8", errors="replace")
+            raise
+
+
+def run_command(command, *, input=None, timeout=90, max_output_bytes=None):
+    if max_output_bytes is not None:
+        if input is not None:
+            raise AutomationError("bounded GitHub reads must not send a request body")
+        return bounded_read(command, timeout, max_output_bytes)
     with subprocess.Popen(
         command,
         stdin=subprocess.PIPE,
@@ -84,9 +143,14 @@ def run_command(command, *, input=None, timeout=90):
 class GitHub:
     """Preserve structured JSON responses through gh-axi's text renderer."""
 
+    def __init__(self, read_only=False):
+        self.read_only = read_only
+
     def request(
         self, method: str, path: str, payload: Any = None, expression: str = "."
     ) -> Any:
+        if self.read_only and method != "GET":
+            raise AutomationError("preview transport refuses GitHub writes")
         executable = (
             Path(__file__).resolve().parents[1]
             / ".dependabot-runtime/node/node_modules/.bin/gh-axi"
@@ -122,6 +186,7 @@ class GitHub:
                 result = run_command(
                     command,
                     input=json.dumps(payload) if payload is not None else None,
+                    max_output_bytes=8_000_000 if method == "GET" else None,
                 )
             except subprocess.TimeoutExpired as exc:
                 detail = (

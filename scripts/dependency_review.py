@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import ctypes
 import errno
 import hashlib
@@ -20,7 +21,10 @@ from typing import Any
 from urllib.parse import quote, urlparse
 from urllib.request import urlopen
 
+import dependency_actions
+import dependency_sources
 from dependency_context import collect_context
+from dependency_failures import ReviewBlocked
 
 CACHE = Path.home() / "Library/Caches/dependabot-automerge/reviews"
 MODEL = "gpt-5.3-codex"
@@ -62,10 +66,6 @@ Return only JSON with exactly these fields:
 Allow only when findings is empty and the complete supplied change is understood.
 Never quote credentials or secrets; report their locations without their values.
 """
-
-
-class ReviewBlocked(ValueError):
-    """The available evidence cannot authorize an automated approval."""
 
 
 def validate_hunks(patch: str) -> None:
@@ -110,7 +110,9 @@ def checked_patches(
     for item in files:
         patch = item.get("patch")
         if not isinstance(patch, str) or not patch:
-            raise ReviewBlocked(f"patch unavailable: {item['filename']}")
+            raise ReviewBlocked(
+                f"patch unavailable: {item['filename']}", "source_unavailable"
+            )
         validate_hunks(patch)
         lines = patch.split("\n")
         if (
@@ -248,89 +250,6 @@ def companion_manifests(pairs, consumer):
     return covered
 
 
-def action_versions(pairs, consumer):
-    pinned = [pair for pair in pairs if pair[1]["ecosystem"] == "actions"]
-    if not any(re.fullmatch(r"[a-f0-9]{40}", new["version"]) for _, new in pinned):
-        return pairs, set()
-    if len(pinned) != len(pairs):
-        raise ReviewBlocked(
-            "mixed pinned Action and package updates require manual review"
-        )
-    pattern = re.compile(
-        r"(\s*(?:-\s*)?uses:\s*)([\w.-]+/[\w.-]+)@([a-f0-9]{40})"
-        r"(\s+#\s*)(v?\d+\.\d+\.\d+)(\s*)"
-    )
-    versions = {}
-    manifests = set()
-    graph_manifests = {new["manifest"] for _, new in pairs}
-    observed = set()
-    for patch in consumer:
-        if (
-            not re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", patch["path"])
-            or patch["previous_path"]
-        ):
-            raise ReviewBlocked(
-                "pinned Action updates require unchanged workflow paths"
-            )
-        sides = []
-        for marker in ("-", "+"):
-            lines = [
-                line[1:]
-                for line in patch["patch"].split("\n")
-                if line.startswith(marker)
-            ]
-            matches = [pattern.fullmatch(line) for line in lines]
-            if not matches or not all(matches):
-                raise ReviewBlocked(
-                    "workflow contains changes beyond pinned Action references"
-                )
-            sides.append(matches)
-        if len(sides[0]) != len(sides[1]):
-            raise ReviewBlocked("Action references were added or removed")
-        for before, after in zip(*sides):
-            if any(before[i] != after[i] for i in (1, 2, 4, 6)):
-                raise ReviewBlocked("Action reference structure changed")
-            name = after[2]
-            matching = [
-                (old, new)
-                for old, new in pinned
-                if new["name"] == name
-                and (
-                    patch["path"] not in graph_manifests
-                    or new["manifest"] == patch["path"]
-                )
-                and source_repo(new["source_repository_url"]) == name
-                and old["version"] == before[3]
-                and new["version"] == after[3]
-            ]
-            if not matching:
-                raise ReviewBlocked(
-                    "Action reference lacks matching dependency graph evidence"
-                )
-            observed.add((patch["path"], name, before[3], after[3]))
-            versions.setdefault((name, before[3], after[3]), set()).add(
-                (before[5], after[5])
-            )
-        manifests.add(patch["path"])
-    resolved = []
-    for old, new in pairs:
-        candidates = versions.get((new["name"], old["version"], new["version"]), set())
-        if (
-            len(candidates) != 1
-            or (new["manifest"], new["name"], old["version"], new["version"])
-            not in observed
-        ):
-            raise ReviewBlocked("Action version comments are missing or inconsistent")
-        before, after = next(iter(candidates))
-        resolved.append(
-            tuple(
-                {**entry, "pinned_sha": entry["version"], "version": version}
-                for entry, version in ((old, before), (new, after))
-            )
-        )
-    return resolved, manifests
-
-
 def resolve_tag(client: Any, repo: str, version: str) -> str:
     # Matching refs avoids treating permission or network failures as a missing tag.
     candidates = {version, version.removeprefix("v"), "v" + version.removeprefix("v")}
@@ -400,6 +319,34 @@ def checked_modes(
     return result
 
 
+class ImmutableReads:
+    """Share immutable Git reads within one collection, never CI or advisories."""
+
+    def __init__(self, client):
+        self.client = client
+        self.cache = {}
+        self.bytes = 0
+
+    def request(self, method, path, *args, **kwargs):
+        immutable = (
+            method == "GET"
+            and re.fullmatch(
+                r"/repos/[^/]+/[^/]+/git/(?:commits|trees|blobs)/[a-f0-9]{40}", path
+            )
+            and not args
+            and not kwargs
+        )
+        if immutable and path in self.cache:
+            return copy.deepcopy(self.cache[path])
+        result = self.client.request(method, path, *args, **kwargs)
+        if immutable and len(self.cache) < 400:
+            size = len(json.dumps(result).encode())
+            if self.bytes + size <= 16_000_000:
+                self.cache[path] = copy.deepcopy(result)
+                self.bytes += size
+        return result
+
+
 def collect(client: Any, repo: str, pr: dict[str, Any]) -> dict[str, Any]:
     base, head = pr["base"]["sha"], pr["head"]["sha"]
     if pr["changed_files"] > 50:
@@ -410,17 +357,41 @@ def collect(client: Any, repo: str, pr: dict[str, Any]) -> dict[str, Any]:
         expression="{files, merge_base: .merge_base_commit.sha}",
     )
     consumer_base = comparison["merge_base"]
-    consumer = checked_modes(
-        client,
-        repo,
-        consumer_base,
-        head,
-        checked_patches(comparison["files"], pr["changed_files"]),
-    )
     changes = client.request(
         "GET", f"/repos/{repo}/dependency-graph/compare/{consumer_base}...{head}"
     )
-    pairs, action_manifests = action_versions(dependency_pairs(changes), consumer)
+    if not isinstance(changes, list) or any(
+        not isinstance(item, dict) for item in changes
+    ):
+        raise ReviewBlocked(
+            "dependency graph response is malformed", "graph_incomplete"
+        )
+    actions = any(item.get("ecosystem") == "actions" for item in changes) or all(
+        re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", item["filename"])
+        for item in comparison["files"]
+    )
+    immutable = ImmutableReads(client)
+    if actions:
+        consumer = dependency_sources.collect_patches(
+            immutable,
+            repo,
+            consumer_base,
+            head,
+            comparison["files"],
+            pr["changed_files"],
+        )
+        pairs, action_manifests = dependency_actions.resolve(
+            immutable, repo, consumer_base, head, changes, consumer
+        )
+    else:
+        consumer = checked_modes(
+            client,
+            repo,
+            consumer_base,
+            head,
+            checked_patches(comparison["files"], pr["changed_files"]),
+        )
+        pairs, action_manifests = dependency_pairs(changes), set()
     manifests = (
         {new["manifest"] for _, new in pairs}
         | action_manifests
@@ -438,22 +409,32 @@ def collect(client: Any, repo: str, pr: dict[str, Any]) -> dict[str, Any]:
         )
     dependencies = []
     for old, new in pairs:
-        query = quote(f"{new['name']}@{new['version'].removeprefix('v')}", safe="")
-        advisories = []
-        for kind in ("reviewed", "malware", "unreviewed"):
-            batch = client.request(
-                "GET",
-                f"/advisories?type={kind}&ecosystem={new['ecosystem']}&affects={query}&per_page=100",
+        names = {new["name"]}
+        if actions:
+            names.update(
+                new["name"] + "/" + path for path in new.get("action_paths", []) if path
             )
-            if not isinstance(batch, list) or len(batch) >= 100:
-                raise ReviewBlocked("advisory results are incomplete or too large")
-            advisories.extend(batch)
+        advisories = []
+        for name in sorted(names):
+            query = quote(f"{name}@{new['version'].removeprefix('v')}", safe="")
+            for kind in ("reviewed", "malware", "unreviewed"):
+                batch = client.request(
+                    "GET",
+                    f"/advisories?type={kind}&ecosystem={new['ecosystem']}&affects={query}&per_page=100",
+                )
+                if not isinstance(batch, list) or len(batch) >= 100:
+                    raise ReviewBlocked(
+                        "advisory results are incomplete or too large",
+                        "source_incomplete",
+                    )
+                advisories.extend(batch)
         active = sorted(
             {item["ghsa_id"] for item in advisories if not item.get("withdrawn_at")}
         )
         if active or new.get("vulnerabilities"):
             raise ReviewBlocked(
-                f"vulnerability advisory affects {new['name']}@{new['version']}: {active}"
+                f"vulnerability advisory affects {new['name']}@{new['version']}: {active}",
+                "advisory_found",
             )
         source = new.get("source_repository_url")
         if not source:
@@ -483,8 +464,14 @@ def collect(client: Any, repo: str, pr: dict[str, Any]) -> dict[str, Any]:
             )
         # GitHub returns up to 300 files on page one, regardless of commit page size.
         # https://docs.github.com/en/rest/commits/commits#compare-two-commits
-        patches = checked_modes(
-            client, upstream, before, after, checked_patches(comparison["files"])
+        patches = (
+            dependency_sources.collect_patches(
+                immutable, upstream, before, after, comparison["files"]
+            )
+            if actions
+            else checked_modes(
+                client, upstream, before, after, checked_patches(comparison["files"])
+            )
         )
         dependencies.append(
             {
@@ -498,6 +485,16 @@ def collect(client: Any, repo: str, pr: dict[str, Any]) -> dict[str, Any]:
                 "new_sha": after,
                 "advisories": active,
                 "patches": patches,
+                **(
+                    {
+                        "action_paths": new["action_paths"],
+                        "references": new["references"],
+                        "graph_coverage": new["graph_coverage"],
+                        "advisory_names": sorted(names),
+                    }
+                    if actions
+                    else {}
+                ),
             }
         )
     evidence = {
@@ -509,7 +506,10 @@ def collect(client: Any, repo: str, pr: dict[str, Any]) -> dict[str, Any]:
         "dependencies": dependencies,
     }
     if len(json.dumps(evidence).encode()) > MAX_PATCH_BYTES:
-        raise ReviewBlocked("complete change exceeds the automated review size limit")
+        raise ReviewBlocked(
+            "complete change exceeds the automated review size limit",
+            "large_review_required",
+        )
     return evidence
 
 
@@ -528,7 +528,9 @@ def validate_verdict(verdict: Any, digest: str) -> dict[str, Any]:
         )
         or (verdict["decision"] == "allow" and verdict["findings"])
     ):
-        raise ReviewBlocked("reviewer returned invalid or mismatched evidence")
+        raise ReviewBlocked(
+            "reviewer returned invalid or mismatched evidence", "reviewer_failed"
+        )
     return verdict
 
 
@@ -689,16 +691,21 @@ def review(
             for tool in ("shell", "write", "read", "memory", "url"):
                 command += ["--deny-tool", tool]
             # Keep source patches out of process arguments and local shell history.
-            result = subprocess.run(
-                command,
-                input=prompt,
-                cwd=directory,
-                env=review_environment(Path(directory)),
-                capture_output=True,
-                text=True,
-                timeout=300,
-                check=True,
-            )
-        verdict = validate_verdict(json.loads(result.stdout), digest)
+            try:
+                result = subprocess.run(
+                    command,
+                    input=prompt,
+                    cwd=directory,
+                    env=review_environment(Path(directory)),
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                    check=True,
+                )
+                verdict = validate_verdict(json.loads(result.stdout), digest)
+            except (subprocess.SubprocessError, OSError, json.JSONDecodeError) as exc:
+                raise ReviewBlocked(
+                    f"source reviewer failed: {exc}", "reviewer_failed"
+                ) from exc
         write_cached_verdict(cache, path.name, verdict)
     return {**verdict, "model": MODEL, "evidence": evidence}

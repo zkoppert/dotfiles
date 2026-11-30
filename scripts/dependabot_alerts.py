@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 
 from dependabot_api import AutomationError, GitHub
 from dependabot_scope import confirmed_scope, in_scope
+from dependency_failures import REASONS
 
 LOG = logging.getLogger("dependabot-automerge")
 GROUP = "dependabot-automerge-help"
@@ -60,15 +61,16 @@ def actionable(report: dict[str, Any]) -> dict[str, tuple[str, str]]:
     for decision in held_decisions(report):
         key = f"{decision['repo']}#{decision['number']}@{decision['sha']}"
         security = decision.get("security_review") or {}
-        fingerprint = json.dumps(
-            [
-                decision["sha"],
-                decision["reason"],
-                security.get("summary"),
-                security.get("findings"),
-            ],
-            sort_keys=True,
-        )
+        identity = [
+            decision["sha"],
+            decision["reason"],
+            security.get("summary"),
+            security.get("findings"),
+        ]
+        code = decision.get("reason_code")
+        if isinstance(code, str) and code in REASONS:
+            identity.append(code)
+        fingerprint = json.dumps(identity, sort_keys=True)
         url = decision.get("url", "")
         parsed = urlparse(url)
         if parsed.scheme != "https" or parsed.netloc != "github.com":
@@ -86,6 +88,28 @@ def incomplete_observation(key: str, report: dict[str, Any]) -> bool:
         identity in report.get("failed_prs", [])
         or identity.rsplit("#", 1)[0] not in report.get("completed_repositories", [])
     )
+
+
+def review_failure_details(item):
+    """Classify old reports without ever publishing their diagnostic text."""
+    code = item.get("reason_code")
+    if isinstance(code, str) and code in REASONS:
+        return REASONS[code]
+    reason = item.get("reason", "")
+    legacy = (
+        (
+            "workflow contains changes beyond pinned Action references",
+            "reference_unsupported",
+        ),
+        (
+            "Action reference lacks matching dependency graph evidence",
+            "graph_incomplete",
+        ),
+        ("patch unavailable:", "source_unavailable"),
+        ("exceeds the automated review size limit", "large_review_required"),
+        ("exceeds inline review limits", "large_review_required"),
+    )
+    return next((REASONS[code] for marker, code in legacy if marker in reason), None)
 
 
 def report_markdown(report: dict[str, Any]) -> str:
@@ -121,6 +145,7 @@ def report_markdown(report: dict[str, Any]) -> str:
         if type(number) is not int or number < 1:
             raise ValueError("Invalid report pull request")
         reason = item["reason"]
+        stage = None
         if reason.startswith("CI checks absent"):
             explanation = (
                 "No successful CI checks were reported for the current PR revision."
@@ -140,8 +165,14 @@ def report_markdown(report: dict[str, Any]) -> str:
             explanation = "Human activity or requested changes stopped automation."
             step = "Review the discussion and address the human feedback."
         elif reason.startswith("security review unavailable"):
-            explanation = "The dependency security review could not finish."
-            step = "Inspect the private diagnostics and complete the upstream review."
+            details = review_failure_details(item)
+            if details is None:
+                explanation = "The dependency security review could not finish."
+                step = (
+                    "Inspect the private diagnostics and complete the upstream review."
+                )
+            else:
+                stage, explanation, step = details
         elif reason.startswith("security review:"):
             explanation = "The dependency security review requires manual attention."
             step = "Inspect the recorded findings before approving the update."
@@ -163,7 +194,10 @@ def report_markdown(report: dict[str, Any]) -> str:
                 "Inspect the pull request and private diagnostics before taking action."
             )
         url = f"https://github.com/{repo}/pull/{number}"
-        lines += [f"### {index}. `{repo}` #{number}", "", explanation, "", step, ""]
+        lines += [f"### {index}. `{repo}` #{number}", "", explanation, ""]
+        if stage is not None:
+            lines += [f"Review stage: `{stage}`.", ""]
+        lines += [step, ""]
         if item.get("url") == url:
             lines += [f"[Open the pull request]({url})", ""]
     if not held:

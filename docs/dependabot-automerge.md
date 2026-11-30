@@ -62,9 +62,23 @@ The reviewer uses temporary configuration directories and an explicit environmen
 Missing source links, new or removed packages, unresolved tags, divergent histories, incomplete patches, and oversized changes require manual review.
 Every consumer file must have matching dependency evidence. Mixed or partially mapped updates require manual review.
 Exact dependency replacements in `pyproject.toml` can use the adjacent `uv.lock` graph entries.
-Commit-pinned Actions require exact version comments, matching upstream tags, and complete graph coverage.
-The runner checks each changed workflow reference, including repeated references across files.
-Other workflow edits and Action references missing from the graph still require manual review.
+Commit-pinned Actions use immutable workflow text and real step locations, including Action subdirectories.
+The collector reconstructs the new workflow from permitted reference edits; other workflow changes still require manual review.
+Version comments are verified tag hints. References without comments need a unique stable version from bounded canonical-repository tag lookup.
+Tag lookups verify only candidates for the evaluated commits, not every unrelated annotated tag.
+Every supplied graph row must match its own workflow evidence. Conflicts and target vulnerability flags still prevent approval.
+Missing graph rows can use verified workflow-derived identities, but their vulnerability state stays unknown until fresh advisory queries succeed.
+Repeated references share upstream collection while retaining their workflow and subpath coverage.
+Both Action metadata files and declared Node entrypoints are checked against immutable source.
+Opaque Docker execution and unsupported nested execution remain explicit manual-review holds.
+
+For Actions, the collector derives changed paths from verified immutable Git trees and reconciles them with the comparison inventory.
+It verifies blob identity and byte lengths, then checks that supplied or recovered patches rebuild the exact target bytes.
+This preserves CRLF, Unicode separators, and missing final newlines without executing dependency code.
+Truncated trees, missing objects, unaccounted paths, mode changes, symlinks, submodules, and binary changes still prevent approval.
+Source collection has finite tree, object, byte and diff-work budgets. A blob above 1 MB or complete patches above 100 KB require manual review.
+Automatic large-change review is not enabled. A checksum, filename or generated-file label never substitutes for source review.
+Other package ecosystems retain their existing collection path.
 The graph supplies dependency mappings; the model cross-checks the full covered manifest patch against that list.
 This is not an independent deterministic parser for every manifest format.
 Findings, invalid model responses, and reviewer failures also prevent approval.
@@ -72,6 +86,8 @@ Code verdicts use an evidence-bound cache; advisory queries still run before cac
 Cache directories and entries must belong to the current user and must not permit group or public writes.
 On macOS, extended ACLs on cache directories or entries require manual repair before reuse.
 Dry runs can query APIs, invoke Copilot, and populate this local cache, but cannot approve or merge.
+Their API transport rejects write methods before invoking the GitHub CLI.
+GitHub read subprocesses have an 8 MB combined output limit; exceeding it stops collection and kills the owned process group.
 
 The review adds evidence, not a security guarantee.
 It doesn't verify published package archives, signatures, or package-to-source provenance.
@@ -100,7 +116,9 @@ Write requests never retry, including approval, merge, rebase, and gist publicat
 A lost write response can leave the action completed on GitHub, so a retry could repeat that action.
 
 Exhausted requests retain attempt numbers, exit codes or timeouts, and both output streams in private diagnostics.
-Help gists continue to show generic failure summaries, not raw command output.
+Help gists show fixed review-stage explanations for unsupported references, conflicting graph evidence, missing source and oversized changes.
+Reviewer failures and target advisory flags have separate explanations. Raw command output and source stay in private diagnostics.
+Legacy reports still use safe fixed explanations, and unchanged holds remain silent.
 
 ## Receive help alerts
 Normal runs send one clickable macOS summary when new or changed holds or worker errors need attention.
