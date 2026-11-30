@@ -41,11 +41,11 @@ def atomic_json(path, value):
         Path(temporary).unlink(missing_ok=True)
 
 
-def identity(pid):
+def identity(pid, *, timeout=2):
     if type(pid) is not int or pid <= 0:
         raise ValueError("Invalid agent PID")
     result = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "stat=,lstart="],
-                            check=False, capture_output=True, text=True, timeout=2,
+                            check=False, capture_output=True, text=True, timeout=timeout,
                             env={**os.environ, "LC_ALL": "C"})
     if result.returncode == 1:
         return None
@@ -88,6 +88,7 @@ def active_prs(root, *, now=None):
     # A missing installation is not evidence that no agents own work.
     paths = list(directory.iterdir())
     active = set()
+    deadline = time.monotonic() + 2
     for path in paths:
         if path.suffix != ".json":
             continue
@@ -98,7 +99,10 @@ def active_prs(root, *, now=None):
             raise ValueError(f"Invalid ownership record: {path.name}")
         if record["state"] == "idle" or not record["prs"]:
             continue
-        started = identity(record.get("pid"))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Agent process lookup budget expired")
+        started = identity(record.get("pid"), timeout=remaining)
         if started is None or started != record.get("started"):
             continue
         stamp = record.get("updated_at")
@@ -109,8 +113,8 @@ def active_prs(root, *, now=None):
     return active
 
 
-def native(args):
-    return subprocess.run([NATIVE, *args], check=False, timeout=5).returncode
+def native(args, *, timeout=5):
+    return subprocess.run([NATIVE, *args], check=False, timeout=timeout).returncode
 
 
 def health(root, error):
@@ -122,7 +126,7 @@ def health(root, error):
         warned = previous.get("warned", False) if error else False
         if error and not warned:
             warned = native(["-title", "PR notification filter", "-message", WARNING,
-                             "-group", "agent-pr-notifications-health"]) == 0
+                             "-group", "agent-pr-notifications-health"], timeout=1) == 0
         atomic_json(path, {"error": error, "warned": warned, "checked_at": time.time()})
 
 
@@ -144,7 +148,7 @@ def check(root, url, *, report=True):
                 LOGGER.error("Health warning failed: %s", warning_error)
                 try:
                     native(["-title", "PR notification filter", "-message", WARNING,
-                            "-group", "agent-pr-notifications-health"])
+                            "-group", "agent-pr-notifications-health"], timeout=1)
                 except (OSError, subprocess.SubprocessError):
                     LOGGER.exception("Could not send ownership warning")
         return False

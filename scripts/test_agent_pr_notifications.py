@@ -81,6 +81,18 @@ class OwnershipTests(unittest.TestCase):
             self.assertFalse(gate.check(self.root / "missing", PR))
         self.assertEqual(notify.call_count, 1)
 
+    def test_process_lookup_budget_leaves_time_for_warning_and_original_alert(self):
+        self.claim()
+        gate.update(self.root, self.session + ".second", self.pid, "claim", PR)
+        started = gate.identity(self.pid)
+        with mock.patch.object(gate.time, "monotonic", side_effect=[0, 0, 3]), mock.patch.object(
+            gate, "identity", return_value=started,
+        ) as lookup, mock.patch.object(gate, "native", return_value=0) as notify:
+            self.assertFalse(gate.check(self.root, PR))
+        lookup.assert_called_once_with(self.pid, timeout=2)
+        self.assertIn(gate.WARNING, notify.call_args.args[0])
+        self.assertEqual(notify.call_args.kwargs["timeout"], 1)
+
     def test_warning_dedup_recovery_and_failed_warning_retry(self):
         bad = self.root / "claims/bad.json"
         bad.write_text("null")
