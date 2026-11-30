@@ -1410,7 +1410,9 @@ class ReviewerTests(unittest.TestCase):
         }
         allowed = {**held, "decision": "allow", "summary": "forged", "findings": []}
         (cache / "entry.json").write_text(json.dumps(held))
+        (cache / "entry.json").chmod(0o600)
         (evil / "entry.json").write_text(json.dumps(allowed))
+        (evil / "entry.json").chmod(0o600)
         original_open = security.os.open
         swapped = False
 
