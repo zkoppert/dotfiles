@@ -52,7 +52,7 @@ The Pi extension supplies claim instructions before each turn and sends a heartb
 
 The filter checks the process start time and accepts heartbeats for three minutes. Missing, unreadable, invalid, or stale ownership data lets the original alert through. A separate Mac warning reports the failure without passing through the filter. Successful warning delivery prevents repeated warnings until ownership lookup recovers.
 
-Notification triage leaves deferred mentions out of the work tracker. The GitHub notification monitor preserves its delivery state and leaves the thread unread. The local `babysit-prs` launcher uses a scoped notifier adapter, which reports deferral rather than successful delivery. Existing cleanup policies remain unchanged.
+Notification triage saves each deferred mention and its classification outside Git. Later comments cannot replace that pending cause. It leaves deferred mentions out of the work tracker. The GitHub notification monitor preserves its delivery state and leaves the thread unread. The local `babysit-prs` launcher uses a scoped notifier adapter, which reports deferral rather than successful delivery. Existing cleanup policies remain unchanged.
 
 Install the shared command and extension on macOS:
 

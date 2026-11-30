@@ -23,8 +23,9 @@ real_agent_owns_pr = triage.agent_owns_pr
 
 
 @pytest.fixture(autouse=True)
-def isolate_host_agent_registry(monkeypatch):
+def isolate_host_agent_registry(monkeypatch, tmp_path):
     monkeypatch.setattr(triage, "agent_owns_pr", lambda *args, **kwargs: False)
+    monkeypatch.setattr(triage, "DEFERRED_ROOT", tmp_path / "deferred")
 
 
 # ----------------------------------------------------------------------
@@ -1310,6 +1311,35 @@ def test_run_defers_owned_mention_without_consuming_it_then_retries(todo_file, m
         stats = triage.run(args)
         assert stats.added_q2 == 1
         notify.assert_called_once()
+
+
+def test_deferred_comment_survives_newer_comment_and_delivery_failure(todo_file, monkeypatch):
+    original = _notif("comment")
+    responses = {
+        "/user": json.dumps({"login": "zkoppert"}),
+        "/notifications?all=true": json.dumps([original]),
+        "/repos/zkoppert/example/pulls/42": json.dumps({"state": "open"}),
+        "/repos/zkoppert/example/issues/comments/9": json.dumps({"user": {"login": "alice"}, "body": "@zkoppert please check"}),
+    }
+    args = triage.parse_args(["--todo-file", str(todo_file), "--no-prune"])
+    with patch("triage.subprocess.run", side_effect=_gh_returns(responses)), patch("triage.macos_notify", return_value=False) as notify:
+        monkeypatch.setattr(triage, "agent_owns_pr", lambda *args, **kwargs: True)
+        triage.run(args)
+        assert "1001" in triage.load_deferred(todo_file)
+        newer = _notif("comment")
+        newer["subject"]["latest_comment_url"] = "https://api.github.com/repos/zkoppert/example/issues/comments/10"
+        responses["/notifications?all=true"] = json.dumps([newer])
+        responses["/repos/zkoppert/example/issues/comments/9"] = json.dumps({"body": "edited, no mention"})
+        monkeypatch.setattr(triage, "agent_owns_pr", lambda *args, **kwargs: False)
+        stats = triage.run(args)
+        assert stats.added_q2 == 1 and stats.dropped == 0
+        assert "1001" in triage.load_deferred(todo_file)
+        notify.return_value = True
+        responses["/notifications?all=true"] = "[]"
+        stats = triage.run(args)
+        assert stats.added_q2 == 0 and stats.dropped == 0
+        assert notify.call_count == 2
+        assert triage.load_deferred(todo_file) == {}
 
 
 @pytest.mark.parametrize("failure", [FileNotFoundError("missing"), subprocess.TimeoutExpired("filter", 10), 1])
