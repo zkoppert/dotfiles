@@ -61,15 +61,16 @@ def actionable(report: dict[str, Any]) -> dict[str, tuple[str, str]]:
     for decision in held_decisions(report):
         key = f"{decision['repo']}#{decision['number']}@{decision['sha']}"
         security = decision.get("security_review") or {}
+        code = decision.get("reason_code")
+        reason_identity = (
+            code if isinstance(code, str) and code in REASONS else decision["reason"]
+        )
         identity = [
             decision["sha"],
-            decision["reason"],
+            reason_identity,
             security.get("summary"),
             security.get("findings"),
         ]
-        code = decision.get("reason_code")
-        if isinstance(code, str) and code in REASONS:
-            identity.append(code)
         fingerprint = json.dumps(identity, sort_keys=True)
         url = decision.get("url", "")
         parsed = urlparse(url)

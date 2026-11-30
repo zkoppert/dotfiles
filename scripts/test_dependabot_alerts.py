@@ -125,6 +125,9 @@ class AlertTests(unittest.TestCase):
             reason_code="source_unavailable",
         )
         alerts.publish(payload, self.path)
+        payload["decisions"][0][
+            "reason"
+        ] = "security review unavailable: changed private timestamp and stderr"
         alerts.publish(payload, self.path)
         self.assertEqual(1, self.run.call_count)
         payload["decisions"][0]["reason_code"] = "large_review_required"

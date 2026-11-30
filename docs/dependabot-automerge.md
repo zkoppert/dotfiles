@@ -80,7 +80,8 @@ This preserves CRLF, Unicode separators, and missing final newlines without exec
 Truncated trees, missing objects, unaccounted paths, mode changes, symlinks, submodules, and binary changes still prevent approval.
 Each Action collection permits at most 400 uncached evidence requests and 200 changed references, with finite tree, object, byte and diff-work budgets. A blob above 1 MB or complete patches above 100 KB require manual review.
 Automatic large-change review is not enabled. A checksum, filename or generated-file label never substitutes for source review.
-Other package ecosystems retain their existing collection path.
+Stable tag-referenced Action updates and other package ecosystems retain their existing version-based collection path.
+The commit-pin recovery lane does not interpret mutable major aliases or reusable workflow updates as verified SHA replacements.
 The graph supplies dependency mappings; the model cross-checks the full covered manifest patch against that list.
 This is not an independent deterministic parser for every manifest format.
 Findings, invalid model responses, and reviewer failures also prevent approval.
@@ -89,7 +90,8 @@ Cache directories and entries must belong to the current user and must not permi
 On macOS, extended ACLs on cache directories or entries require manual repair before reuse.
 Dry runs can query APIs, invoke Copilot, and populate this local cache, but cannot approve or merge.
 Their API transport rejects write methods before invoking the GitHub CLI.
-GitHub read subprocesses have an 8 MB combined output limit; exceeding it stops collection and kills the owned process group.
+All GitHub GET subprocesses, in previews and normal runs, have an 8 MB combined output limit.
+Exceeding it stops collection and kills the owned process group.
 Oversized read responses do not retry.
 
 The review adds evidence, not a security guarantee.
@@ -121,7 +123,8 @@ A lost write response can leave the action completed on GitHub, so a retry could
 Exhausted requests retain attempt numbers, exit codes or timeouts, and both output streams in private diagnostics.
 Help gists show fixed review-stage explanations for unsupported references, conflicting graph evidence, missing source and oversized changes.
 Reviewer failures and target advisory flags have separate explanations. Raw command output and source stay in private diagnostics.
-Legacy reports still use safe fixed explanations, and unchanged holds remain silent.
+Legacy reports still use safe fixed explanations. Typed holds use their fixed reason code for alert identity, not variable private diagnostics.
+Activation can produce one changed-reason alert for an existing hold. Later diagnostic changes alone stay silent.
 
 ## Receive help alerts
 Normal runs send one clickable macOS summary when new or changed holds or worker errors need attention.

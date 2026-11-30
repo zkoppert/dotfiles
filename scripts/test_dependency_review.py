@@ -848,6 +848,20 @@ class ActionCollectionTests(unittest.TestCase):
             self.assertIn(message, str(raised.exception))
         self.assertEqual([], reviewer)
 
+    def test_stable_tag_action_updates_keep_the_existing_collection_path(self):
+        self.build({WORKFLOW: ROOT_STEP.replace("@{sha}", "@{version}")})
+        self.graph = self.graph_pair(WORKFLOW)
+        self.graph[0]["version"] = "v1.0.0"
+        self.graph[1]["version"] = "v1.0.1"
+        evidence = security.collect(self, CONSUMER, self.pr)
+        dependency = evidence["dependencies"][0]
+        self.assertEqual(
+            (self.before, self.after), (dependency["old_sha"], dependency["new_sha"])
+        )
+        self.assertEqual("v1.0.1", dependency["new_version"])
+        self.assertEqual(3, len(self.advisory_queries()))
+        self.assertIn("@v1.0.1", evidence["consumer_patches"][0]["patch"])
+
     def test_small_sha_bump_collects_stable_versions_and_verified_source_patches(self):
         self.build({WORKFLOW: ROOT_STEP})
         self.graph = self.graph_pair(WORKFLOW)

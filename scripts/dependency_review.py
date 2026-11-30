@@ -372,9 +372,23 @@ def collect(client: Any, repo: str, pr: dict[str, Any]) -> dict[str, Any]:
         raise ReviewBlocked(
             "dependency graph response is malformed", "graph_incomplete"
         )
-    actions = any(item.get("ecosystem") == "actions" for item in changes) or all(
-        re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", item["filename"])
-        for item in comparison["files"]
+    files = comparison.get("files")
+    if not isinstance(files, list) or any(
+        not isinstance(item, dict) or not isinstance(item.get("filename"), str)
+        for item in files
+    ):
+        raise ReviewBlocked("file comparison is malformed", "source_incomplete")
+    action_rows = [item for item in changes if item.get("ecosystem") == "actions"]
+    actions = any(
+        isinstance(item.get("version"), str)
+        and re.fullmatch(r"[a-f0-9]{40}", item["version"])
+        for item in action_rows
+    ) or (
+        not action_rows
+        and all(
+            re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", item["filename"])
+            for item in files
+        )
     )
     immutable = ImmutableReads(client)
     evidence_client = immutable if actions else client

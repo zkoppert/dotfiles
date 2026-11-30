@@ -339,6 +339,15 @@ class ApiTests(unittest.TestCase):
         self.assertIn("started", error.exception.stdout)
         self.assertLess(time.monotonic() - started, 10)
 
+    def test_oversized_api_read_does_not_retry(self):
+        with mock.patch.object(
+            api, "run_command", side_effect=api.AutomationError("response byte limit")
+        ) as run:
+            with self.assertRaisesRegex(api.AutomationError, "byte limit"):
+                api.GitHub().request("GET", "/repos/example/repo")
+        run.assert_called_once()
+        self.assertEqual(8_000_000, run.call_args.kwargs["max_output_bytes"])
+
     def test_api_module_supports_the_bootstrap_python_syntax(self):
         ast.parse(Path(api.__file__).read_text(), feature_version=(3, 8))
 
