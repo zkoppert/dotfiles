@@ -19,6 +19,14 @@ import yaml
 
 import triage
 
+real_agent_owns_pr = triage.agent_owns_pr
+
+
+@pytest.fixture(autouse=True)
+def isolate_host_agent_registry(monkeypatch):
+    monkeypatch.setattr(triage, "agent_owns_pr", lambda *args, **kwargs: False)
+
+
 # ----------------------------------------------------------------------
 # private config loader
 # ----------------------------------------------------------------------
@@ -1282,6 +1290,34 @@ def test_run_tracked_url_dedup_normalizes_artifact_url(todo_file):
     assert stats.added_inbox == 0
     assert any("/notifications/threads/2001" in " ".join(c) for c in delete_calls)
     assert data["inbox"] == []
+
+
+def test_run_defers_owned_mention_without_consuming_it_then_retries(todo_file, monkeypatch):
+    responses = {
+        "/user": json.dumps({"login": "zkoppert"}),
+        "/notifications?all=true": json.dumps([_notif("mention")]),
+    }
+    args = triage.parse_args(["--todo-file", str(todo_file), "--no-prune"])
+    before = todo_file.read_bytes()
+    with patch("triage.subprocess.run", side_effect=_gh_returns(responses)), patch("triage.macos_notify") as notify:
+        monkeypatch.setattr(triage, "agent_owns_pr", lambda *args, **kwargs: True)
+        stats = triage.run(args)
+        assert stats.added_q2 == 0
+        assert stats.dropped == 0
+        assert todo_file.read_bytes() == before
+        notify.assert_not_called()
+        monkeypatch.setattr(triage, "agent_owns_pr", lambda *args, **kwargs: False)
+        stats = triage.run(args)
+        assert stats.added_q2 == 1
+        notify.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", [FileNotFoundError("missing"), subprocess.TimeoutExpired("filter", 10), 1])
+def test_agent_filter_dependency_failures_warn_and_allow(failure):
+    kwargs = {"return_value": subprocess.CompletedProcess([], failure, "", "bad")} if isinstance(failure, int) else {"side_effect": failure}
+    with patch("triage.subprocess.run", **kwargs), patch("triage.macos_notify") as warn:
+        assert real_agent_owns_pr("https://github.com/acme/widgets/pull/7", dry_run=False) is False
+    assert "PR notifications remain enabled" in warn.call_args.args[1]
 
 
 def test_run_adds_q2_for_mention(todo_file):

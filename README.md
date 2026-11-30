@@ -44,6 +44,36 @@ node --test tests/pi_subagent_monitor.test.mjs
 
 The extension test requires a Node.js release with native TypeScript support. The installed extension uses Pi's normal TypeScript loader.
 
+## How do agent-owned PRs stay quiet?
+
+PR alerts can interrupt work that an agent already owns. The shared `agent-pr-notifications` filter defers an alert only for an explicit, fresh ownership record from a live process.
+
+The Pi extension supplies claim instructions before each turn and sends a heartbeat each minute. Agents claim only PRs assigned to their current task. They release claims before requesting human input. Final settlement, shutdown, or a session switch clears claims. A later turn must claim its PRs again.
+
+The filter checks the process start time and accepts heartbeats for three minutes. Missing, unreadable, invalid, or stale ownership data lets the original alert through. A separate Mac warning reports the failure without passing through the filter. Successful warning delivery prevents repeated warnings until ownership lookup recovers.
+
+Notification triage leaves deferred mentions out of the work tracker. The GitHub notification monitor preserves its delivery state and leaves the thread unread. The local `babysit-prs` launcher uses a scoped notifier adapter, which reports deferral rather than successful delivery. Existing cleanup policies remain unchanged.
+
+Install the shared command and extension on macOS:
+
+```bash
+# Install local runtime files without starting agents or clearing GitHub threads.
+python3 scripts/agent_pr_notifications.py install
+# Load the extension when an existing Pi session reaches an idle boundary.
+# Enter /reload in that session. New sessions load it automatically.
+```
+
+Ownership state lives in `~/.local/state/agent-pr-notifications`. Runtime files live in `~/.local/share/agent-pr-notifications`. The installer honors `PI_CODING_AGENT_DIR`. Existing sessions don't acquire ownership automatically before reloading. Other agent clients can use the same `claim`, `heartbeat`, and `release` commands.
+
+Run the focused checks:
+
+```bash
+# Check record expiry, process identity, warning recovery, and command installation.
+python3 -m unittest scripts.test_agent_pr_notifications
+# Check lifecycle heartbeats and explicit ownership instructions.
+node --test tests/agent_pr_notifications.test.mjs
+```
+
 ## How are global instructions organized?
 
 The global file keeps rules that apply to every session. Task-specific guidance lives in skills that load before the related action.

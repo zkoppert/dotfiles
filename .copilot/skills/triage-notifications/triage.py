@@ -1538,6 +1538,26 @@ def mark_thread_done(thread_id: str) -> None:
     run_gh(["api", "-X", "DELETE", f"/notifications/threads/{thread_id}"], timeout=20)
 
 
+def agent_owns_pr(url: str, *, dry_run: bool) -> bool:
+    command = Path.home() / ".local/bin/agent-pr-notifications"
+    try:
+        result = subprocess.run(
+            [str(command), "check", url, *(["--dry-run"] if dry_run else [])],
+            check=False, capture_output=True, text=True, timeout=10,
+        )
+        if result.returncode in {0, 75}:
+            if result.stderr:
+                logger.warning("PR ownership filter: %s", result.stderr.strip())
+            return result.returncode == 75
+        logger.error("PR ownership filter exited %s: %s", result.returncode, result.stderr)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.error("PR ownership filter unavailable: %s", exc)
+    if not dry_run:
+        macos_notify("PR notification filter", "Agent activity check failed. PR notifications remain enabled.",
+                     "https://github.com/notifications")
+    return False
+
+
 def macos_notify(title: str, message: str, url: str) -> None:
     """Send a clickable macOS notification through terminal-notifier."""
     if not url:
@@ -1980,6 +2000,11 @@ def run(args: argparse.Namespace) -> TriageStats:
                     stats.errors.append(
                         f"mark-done failed for thread {thread_id}: {exc}"
                     )
+            continue
+        if (classification.direct_mention and not args.no_notify
+                and str((notif.get("subject") or {}).get("type") or "").lower() == "pullrequest"
+                and agent_owns_pr(web_url(notif), dry_run=args.dry_run)):
+            logger.info("deferred agent-owned PR notification %s", thread_id)
             continue
         entry = build_todo_entry(notif, classification)
         if classification.direct_mention and thread_id:

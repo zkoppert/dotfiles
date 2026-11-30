@@ -54,6 +54,12 @@ if [ "$(uname)" = "Darwin" ] && [ -f "$DOTFILES_DIR/scripts/pi_subagent_monitor.
   fi
 fi
 
+if [ "$(uname)" = "Darwin" ] && [ -f "$DOTFILES_DIR/scripts/agent_pr_notifications.py" ]; then
+  if ! python3 "$DOTFILES_DIR/scripts/agent_pr_notifications.py" install; then
+    echo "⚠ PR ownership filter installation failed; PR alerts must remain enabled." >&2
+  fi
+fi
+
 # Install Linux-only dependencies for the remote Copilot environment.
 if [ "$(uname)" = "Linux" ]; then
   if ! node_version="$(node --version 2>/dev/null)" ||
