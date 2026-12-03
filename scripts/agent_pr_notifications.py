@@ -22,6 +22,7 @@ NATIVE = "/opt/homebrew/bin/terminal-notifier"
 DEFER = 75
 MAX_AGE = 180
 LOOKUP_BUDGET = 5
+NOTIFIER_LOOKUP_BUDGET = 2
 HEALTH_GROUP = 'agent-pr-notifications-health'
 WARNING = "Agent activity check failed. PR notifications remain enabled."
 LOGGER = logging.getLogger("agent-pr-notifications")
@@ -84,13 +85,13 @@ def update(root, session, pid, action, url=None, state="active"):
                            "state": state, "prs": prs, "updated_at": time.time()})
 
 
-def active_prs(root, *, now=None):
+def active_prs(root, *, now=None, budget=LOOKUP_BUDGET):
     now = time.time() if now is None else now
     directory = root / "claims"
     # A missing installation is not evidence that no agents own work.
     paths = list(directory.iterdir())
     active = set()
-    deadline = time.monotonic() + LOOKUP_BUDGET
+    deadline = time.monotonic() + budget
     processes = {}
     for path in paths:
         if time.monotonic() >= deadline:
@@ -150,12 +151,12 @@ def health(root, error):
                            'last_error': last_error, 'last_error_at': last_error_at})
 
 
-def check(root, url, *, report=True):
+def check(root, url, *, report=True, budget=LOOKUP_BUDGET):
     pr = canonical_pr(url)
     if pr is None:
         return False
     try:
-        owned = active_prs(root)
+        owned = active_prs(root, budget=budget)
         if report:
             health(root, "")
         return pr in owned
@@ -231,7 +232,7 @@ def main(argv=None):
         install(Path.home(), backend_only=args.backend_only)
     elif args.action == "notifier":
         url = next((value for value in args.args if canonical_pr(value)), "")
-        if "-list" not in args.args and "-remove" not in args.args and url and check(args.state_root, url):
+        if "-list" not in args.args and "-remove" not in args.args and url and check(args.state_root, url, budget=NOTIFIER_LOOKUP_BUDGET):
             return DEFER
         return native(args.args)
     else:

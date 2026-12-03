@@ -93,6 +93,24 @@ class OwnershipTests(unittest.TestCase):
         self.assertIn(gate.WARNING, notify.call_args.args[0])
         self.assertEqual(notify.call_args.kwargs["timeout"], 1)
 
+    def test_notifier_retains_delivery_time_after_a_lookup_timeout(self):
+        self.claim()
+        clock = [0.0]
+        deliveries = []
+        def identity(pid, *, timeout):
+            clock[0] += timeout
+            raise subprocess.TimeoutExpired('ps', timeout)
+        def native(args, *, timeout=5):
+            clock[0] += timeout
+            deliveries.append(args)
+            return 0
+        original = ['-title', 'Original PR alert', '-message', PR]
+        with mock.patch.object(gate, 'ROOT', self.root), mock.patch.object(gate.time, 'monotonic', side_effect=lambda: clock[0]), mock.patch.object(gate, 'identity', side_effect=identity), mock.patch.object(gate, 'native', side_effect=native):
+            self.assertEqual(gate.main(['notifier', *original]), 0)
+        self.assertIn(gate.WARNING, deliveries[0])
+        self.assertEqual(deliveries[-1], original)
+        self.assertLessEqual(clock[0], 8)
+
     def test_warning_dedup_recovery_and_failed_warning_retry(self):
         bad = self.root / "claims/bad.json"
         bad.write_text("null")
