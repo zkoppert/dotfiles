@@ -50,7 +50,9 @@ PR alerts can interrupt work that an agent already owns. The shared `agent-pr-no
 
 The Pi extension supplies claim instructions before each turn and sends a heartbeat each minute. Agents claim only PRs assigned to their current task. They release claims before requesting human input. Final settlement, shutdown, or a session switch clears claims. A later turn must claim its PRs again.
 
-The filter checks the process start time and accepts heartbeats for three minutes. Missing, unreadable, invalid, or stale ownership data lets the original alert through. A separate Mac warning reports the failure without passing through the filter. Successful warning delivery prevents repeated warnings until ownership lookup recovers.
+The filter checks the process start time and accepts heartbeats for three minutes. Missing, unreadable, invalid, or stale ownership data lets the original alert through. A separate Mac warning reports the failure without passing through the filter. Successful warning delivery prevents repeated warnings until ownership lookup recovers. Recovery removes the old warning while retaining the last error and its timestamp for diagnosis. Failed warning removal retries on the next successful check.
+
+Ownership lookup has a five-second budget within the producer's ten-second command deadline. Records for the same process share one live identity check. The three-minute heartbeat limit and process-start checks remain unchanged. Use `python3 scripts/agent_pr_notifications.py install --backend-only` to update the helper without replacing an active Pi extension.
 
 Notification triage saves each deferred mention and its classification outside Git. Later comments cannot replace that pending cause. It leaves deferred mentions out of the work tracker. The GitHub notification monitor preserves its delivery state and leaves the thread unread. The local `babysit-prs` launcher uses a scoped notifier adapter, which reports deferral rather than successful delivery. Existing cleanup policies remain unchanged.
 

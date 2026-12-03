@@ -85,27 +85,50 @@ class OwnershipTests(unittest.TestCase):
         self.claim()
         gate.update(self.root, self.session + ".second", self.pid, "claim", PR)
         started = gate.identity(self.pid)
-        with mock.patch.object(gate.time, "monotonic", side_effect=[0, 0, 3]), mock.patch.object(
+        with mock.patch.object(gate.time, "monotonic", side_effect=[0, 0, 0, gate.LOOKUP_BUDGET + 1]), mock.patch.object(
             gate, "identity", return_value=started,
         ) as lookup, mock.patch.object(gate, "native", return_value=0) as notify:
             self.assertFalse(gate.check(self.root, PR))
-        lookup.assert_called_once_with(self.pid, timeout=2)
+        lookup.assert_called_once_with(self.pid, timeout=gate.LOOKUP_BUDGET)
         self.assertIn(gate.WARNING, notify.call_args.args[0])
         self.assertEqual(notify.call_args.kwargs["timeout"], 1)
 
     def test_warning_dedup_recovery_and_failed_warning_retry(self):
         bad = self.root / "claims/bad.json"
         bad.write_text("null")
-        with mock.patch.object(gate, "native", side_effect=[1, 0, 0]) as notify:
+        with mock.patch.object(gate, "native", side_effect=[1, 0, 0, 0]) as notify:
             self.assertFalse(gate.check(self.root, PR))
             self.assertFalse(gate.check(self.root, PR))
             self.assertFalse(gate.check(self.root, PR))
             self.assertEqual(notify.call_count, 2)
             bad.unlink()
             self.assertFalse(gate.check(self.root, PR))
+            self.assertEqual(notify.call_args.args[0], ['-remove', gate.HEALTH_GROUP])
+            recovered = json.loads((self.root / 'health.json').read_text())
+            self.assertEqual(recovered['error'], '')
+            self.assertTrue(recovered['last_error'])
             bad.write_text("null")
             self.assertFalse(gate.check(self.root, PR))
-            self.assertEqual(notify.call_count, 3)
+            self.assertEqual(notify.call_count, 4)
+
+    def test_repeated_claims_for_one_process_share_a_live_identity_check(self):
+        self.claim()
+        gate.update(self.root, self.session + '.second', self.pid, 'claim', PR)
+        started = gate.identity(self.pid)
+        with mock.patch.object(gate, 'identity', return_value=started) as lookup:
+            self.assertEqual(gate.active_prs(self.root), {PR})
+        self.assertEqual(lookup.call_count, 1)
+
+    def test_failed_warning_removal_retries_without_erasing_the_diagnostic(self):
+        gate.atomic_json(self.root / 'health.json', {'warned': True, 'error': 'lookup timed out', 'checked_at': 1})
+        with mock.patch.object(gate, 'native', side_effect=[1, 0]) as notify:
+            gate.health(self.root, '')
+            self.assertTrue(json.loads((self.root / 'health.json').read_text())['warned'])
+            gate.health(self.root, '')
+        data = json.loads((self.root / 'health.json').read_text())
+        self.assertFalse(data['warned'])
+        self.assertEqual(data['last_error'], 'lookup timed out')
+        self.assertEqual(notify.call_count, 2)
 
     def test_broken_health_state_still_warns_and_allows(self):
         self.claim()
@@ -182,6 +205,15 @@ class OwnershipTests(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertIn(gate.WARNING, calls[0])
         self.assertEqual(calls[1:], [args[1:], args[1:]])
+
+    def test_backend_only_install_preserves_the_existing_extension(self):
+        extension = self.root / '.pi/agent/extensions/agent-pr-notifications.ts'
+        extension.parent.mkdir(parents=True)
+        extension.write_text('Existing session extension must remain unchanged')
+        with mock.patch.dict(os.environ, {}, clear=True):
+            gate.install(self.root, backend_only=True)
+        self.assertEqual(extension.read_text(), 'Existing session extension must remain unchanged')
+        self.assertTrue((self.root / '.local/share/agent-pr-notifications/agent_pr_notifications.py').is_file())
 
     def test_install_creates_executable_commands_and_preserves_claims(self):
         with mock.patch.dict(os.environ, {}, clear=True):
