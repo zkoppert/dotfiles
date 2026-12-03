@@ -142,13 +142,26 @@ def health(root, error):
         warned = previous.get('warned', False)
         last_error = error or previous.get('last_error') or previous.get('error', '')
         last_error_at = checked if error else previous.get('last_error_at', previous.get('checked_at'))
+        cleanup_pending = previous.get('cleanup_pending', False)
+        delivery_error = cleanup_error = ''
         if error and not warned:
-            warned = native(["-title", "PR notification filter", "-message", WARNING,
-                             "-group", HEALTH_GROUP], timeout=1) == 0
-        if not error and (warned or previous.get('error')):
-            warned = native(['-remove', HEALTH_GROUP], timeout=1) != 0
+            try:
+                warned = native(["-title", "PR notification filter", "-message", WARNING,
+                                 "-group", HEALTH_GROUP], timeout=1) == 0
+            except (OSError, subprocess.SubprocessError) as failure:
+                delivery_error = str(failure)
+        if not error and (warned or cleanup_pending or previous.get('error')):
+            try:
+                cleanup_pending = native(['-remove', HEALTH_GROUP], timeout=1) != 0
+            except (OSError, subprocess.SubprocessError) as failure:
+                cleanup_pending = True
+                cleanup_error = str(failure)
+            if not cleanup_pending:
+                warned = False
         atomic_json(path, {"error": error, "warned": warned, "checked_at": checked,
-                           'last_error': last_error, 'last_error_at': last_error_at})
+                           'last_error': last_error, 'last_error_at': last_error_at,
+                           'cleanup_pending': cleanup_pending, 'cleanup_error': cleanup_error,
+                           'delivery_error': delivery_error})
 
 
 def check(root, url, *, report=True, budget=LOOKUP_BUDGET):

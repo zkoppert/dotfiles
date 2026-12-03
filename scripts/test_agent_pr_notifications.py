@@ -148,6 +148,29 @@ class OwnershipTests(unittest.TestCase):
         self.assertEqual(data['last_error'], 'lookup timed out')
         self.assertEqual(notify.call_count, 2)
 
+    def test_warning_cleanup_timeout_preserves_valid_ownership_and_the_original_error(self):
+        self.claim()
+        gate.atomic_json(self.root / 'health.json', {'warned': True, 'error': 'previous lookup failed', 'checked_at': 1})
+        with mock.patch.object(gate, 'native', side_effect=subprocess.TimeoutExpired('terminal-notifier', 1)):
+            self.assertTrue(gate.check(self.root, PR))
+        result = json.loads((self.root / 'health.json').read_text())
+        self.assertEqual(result['error'], '')
+        self.assertEqual(result['last_error'], 'previous lookup failed')
+        self.assertTrue(result['cleanup_pending'])
+        self.assertIn('timed out', result['cleanup_error'])
+
+    def test_failed_cleanup_after_failed_delivery_does_not_suppress_a_new_warning(self):
+        with mock.patch.object(gate, 'native', side_effect=[1, 1, 0]) as notifier:
+            gate.health(self.root, 'first lookup failed')
+            gate.health(self.root, '')
+            pending = json.loads((self.root / 'health.json').read_text())
+            self.assertFalse(pending['warned'])
+            self.assertTrue(pending['cleanup_pending'])
+            gate.health(self.root, 'second lookup failed')
+        self.assertEqual(notifier.call_count, 3)
+        self.assertIn(gate.WARNING, notifier.call_args.args[0])
+        self.assertTrue(json.loads((self.root / 'health.json').read_text())['warned'])
+
     def test_broken_health_state_still_warns_and_allows(self):
         self.claim()
         (self.root / "health.json").write_text("null")
