@@ -21,6 +21,9 @@ ROOT = Path.home() / ".local/state/agent-pr-notifications"
 NATIVE = "/opt/homebrew/bin/terminal-notifier"
 DEFER = 75
 MAX_AGE = 180
+LOOKUP_BUDGET = 5
+NOTIFIER_LOOKUP_BUDGET = 2
+HEALTH_GROUP = 'agent-pr-notifications-health'
 WARNING = "Agent activity check failed. PR notifications remain enabled."
 LOGGER = logging.getLogger("agent-pr-notifications")
 
@@ -82,14 +85,17 @@ def update(root, session, pid, action, url=None, state="active"):
                            "state": state, "prs": prs, "updated_at": time.time()})
 
 
-def active_prs(root, *, now=None):
+def active_prs(root, *, now=None, budget=LOOKUP_BUDGET):
     now = time.time() if now is None else now
     directory = root / "claims"
     # A missing installation is not evidence that no agents own work.
     paths = list(directory.iterdir())
     active = set()
-    deadline = time.monotonic() + 2
+    deadline = time.monotonic() + budget
+    processes = {}
     for path in paths:
+        if time.monotonic() >= deadline:
+            raise TimeoutError('Agent ownership lookup budget expired')
         if path.suffix != ".json":
             continue
         record = json.loads(path.read_text())
@@ -102,7 +108,12 @@ def active_prs(root, *, now=None):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("Agent process lookup budget expired")
-        started = identity(record.get("pid"), timeout=remaining)
+        pid = record.get('pid')
+        if type(pid) is not int or pid <= 0:
+            raise ValueError('Invalid agent PID')
+        if pid not in processes:
+            processes[pid] = identity(pid, timeout=remaining)
+        started = processes[pid]
         if started is None or started != record.get("started"):
             continue
         stamp = record.get("updated_at")
@@ -127,19 +138,38 @@ def health(root, error):
         fcntl.flock(lock, fcntl.LOCK_EX)
         path = root / "health.json"
         previous = json.loads(path.read_text()) if path.exists() else {}
-        warned = previous.get("warned", False) if error else False
+        checked = time.time()
+        warned = previous.get('warned', False)
+        last_error = error or previous.get('last_error') or previous.get('error', '')
+        last_error_at = checked if error else previous.get('last_error_at', previous.get('checked_at'))
+        cleanup_pending = previous.get('cleanup_pending', False)
+        delivery_error = cleanup_error = ''
         if error and not warned:
-            warned = native(["-title", "PR notification filter", "-message", WARNING,
-                             "-group", "agent-pr-notifications-health"], timeout=1) == 0
-        atomic_json(path, {"error": error, "warned": warned, "checked_at": time.time()})
+            try:
+                warned = native(["-title", "PR notification filter", "-message", WARNING,
+                                 "-group", HEALTH_GROUP], timeout=1) == 0
+            except (OSError, subprocess.SubprocessError) as failure:
+                delivery_error = str(failure)
+        if not error and (warned or cleanup_pending or previous.get('error')):
+            try:
+                cleanup_pending = native(['-remove', HEALTH_GROUP], timeout=1) != 0
+            except (OSError, subprocess.SubprocessError) as failure:
+                cleanup_pending = True
+                cleanup_error = str(failure)
+            if not cleanup_pending:
+                warned = False
+        atomic_json(path, {"error": error, "warned": warned, "checked_at": checked,
+                           'last_error': last_error, 'last_error_at': last_error_at,
+                           'cleanup_pending': cleanup_pending, 'cleanup_error': cleanup_error,
+                           'delivery_error': delivery_error})
 
 
-def check(root, url, *, report=True):
+def check(root, url, *, report=True, budget=LOOKUP_BUDGET):
     pr = canonical_pr(url)
     if pr is None:
         return False
     try:
-        owned = active_prs(root)
+        owned = active_prs(root, budget=budget)
         if report:
             health(root, "")
         return pr in owned
@@ -158,16 +188,15 @@ def check(root, url, *, report=True):
         return False
 
 
-def install(home):
+def install(home, *, backend_only=False):
     source = Path(__file__).resolve().parents[1]
     runtime = home / ".local/share/agent-pr-notifications"
     agent_dir = Path(os.environ.get("PI_CODING_AGENT_DIR", str(home / ".pi/agent"))).expanduser()
     if not agent_dir.is_absolute():
         raise ValueError("PI_CODING_AGENT_DIR must be absolute")
-    targets = {
-        runtime / "agent_pr_notifications.py": Path(__file__),
-        agent_dir / "extensions/agent-pr-notifications.ts": source / ".pi/extensions/agent-pr-notifications.ts",
-    }
+    targets = {runtime / "agent_pr_notifications.py": Path(__file__)}
+    if not backend_only:
+        targets[agent_dir / "extensions/agent-pr-notifications.ts"] = source / ".pi/extensions/agent-pr-notifications.ts"
     for target, origin in targets.items():
         if target.exists() and "agent-pr-notifications" not in target.read_text():
             raise ValueError(f"Preserving unmanaged file: {target}")
@@ -199,7 +228,8 @@ def main(argv=None):
     command = commands.add_parser("check")
     command.add_argument("url")
     command.add_argument("--dry-run", action="store_true")
-    commands.add_parser("install")
+    command = commands.add_parser("install")
+    command.add_argument('--backend-only', action='store_true', help='Update the helper without replacing the Pi extension.')
     command = commands.add_parser("notifier")
     command.add_argument("args", nargs=argparse.REMAINDER)
     # terminal-notifier options belong to the native program, not argparse.
@@ -212,10 +242,10 @@ def main(argv=None):
     if args.action == "check":
         return DEFER if check(args.state_root, args.url, report=not args.dry_run) else 0
     if args.action == "install":
-        install(Path.home())
+        install(Path.home(), backend_only=args.backend_only)
     elif args.action == "notifier":
         url = next((value for value in args.args if canonical_pr(value)), "")
-        if "-list" not in args.args and "-remove" not in args.args and url and check(args.state_root, url):
+        if "-list" not in args.args and "-remove" not in args.args and url and check(args.state_root, url, budget=NOTIFIER_LOOKUP_BUDGET):
             return DEFER
         return native(args.args)
     else:
