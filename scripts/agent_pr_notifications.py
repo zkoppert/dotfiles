@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import plistlib
 import re
 import shlex
 import shutil
@@ -24,6 +25,8 @@ MAX_AGE = 180
 LOOKUP_BUDGET = 5
 NOTIFIER_LOOKUP_BUDGET = 2
 HEALTH_GROUP = 'agent-pr-notifications-health'
+HEALTH_LABEL = 'com.zkoppert.agent-activity-health'
+UNCONDITIONAL = object()
 WARNING = "Agent activity check failed. PR notifications remain enabled."
 LOGGER = logging.getLogger("agent-pr-notifications")
 
@@ -132,12 +135,15 @@ def native(args, *, timeout=5):
     raise FileNotFoundError("Native terminal-notifier is unavailable in either Homebrew location")
 
 
-def health(root, error):
+def health(root, error, *, expected=UNCONDITIONAL):
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (root / "health.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         path = root / "health.json"
-        previous = json.loads(path.read_text()) if path.exists() else {}
+        before = path.read_bytes() if path.exists() else None
+        if expected is not UNCONDITIONAL and before != expected:
+            return False
+        previous = json.loads(before) if before is not None else {}
         checked = time.time()
         warned = previous.get('warned', False)
         last_error = error or previous.get('last_error') or previous.get('error', '')
@@ -162,6 +168,99 @@ def health(root, error):
                            'last_error': last_error, 'last_error_at': last_error_at,
                            'cleanup_pending': cleanup_pending, 'cleanup_error': cleanup_error,
                            'delivery_error': delivery_error})
+        return True
+
+
+def recheck(root, *, scheduled=False):
+    path = root / 'health.json'
+    result = {'checked_at': time.time()}
+    try:
+        before = path.read_bytes() if path.exists() else None
+        previous = json.loads(before) if before is not None else {}
+        if scheduled and not any(previous.get(key) for key in ('error', 'warned', 'cleanup_pending')):
+            result['status'] = 'not_needed'
+            atomic_json(root / 'recheck.json', result)
+            return result
+        try:
+            active_prs(root)
+            error = ''
+        except (OSError, ValueError, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError) as failure:
+            error = str(failure)
+        if not health(root, error, expected=before):
+            result['status'] = 'superseded'
+        else:
+            current = json.loads(path.read_bytes())
+            current_error = current.get('error', '')
+            result['status'] = 'lookup_failed' if current_error else 'cleanup_pending' if current.get('cleanup_pending') else 'healthy'
+            if current_error:
+                result['error'] = current_error
+    except (OSError, ValueError, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError) as failure:
+        result.update(status='failed', error=str(failure))
+    atomic_json(root / 'recheck.json', result)
+    return result
+
+
+def health_job_configuration(home, python):
+    return {'Label': HEALTH_LABEL,
+            'ProgramArguments': [str(python), str(home / '.local/share/agent-pr-notifications/agent_pr_notifications.py'),
+                                 '--state-root', str(home / '.local/state/agent-pr-notifications'), 'recheck', '--scheduled'],
+            'StartInterval': 60, 'RunAtLoad': True, 'ProcessType': 'Standard',
+            'Umask': 0o077, 'ExitTimeOut': 10,
+            'StandardOutPath': '/dev/null',
+            'StandardErrorPath': str(home / '.local/state/agent-pr-notifications/health-job.log')}
+
+
+def install_health_job(home, *, replace=False):
+    if sys.platform != 'darwin':
+        raise ValueError('Health-check job installation requires macOS')
+    runtime = home / '.local/share/agent-pr-notifications/agent_pr_notifications.py'
+    if not runtime.is_file() or runtime.read_bytes() != Path(__file__).read_bytes():
+        raise ValueError('Install the matching backend before its health-check job')
+    destination = home / 'Library/LaunchAgents' / (HEALTH_LABEL + '.plist')
+    if any(path.is_symlink() for path in (destination, *destination.parents)):
+        raise ValueError('Health-check plist path cannot contain symbolic links')
+    domain = f'gui/{os.getuid()}'
+    service = domain + '/' + HEALTH_LABEL
+    observed = subprocess.run(['launchctl', 'print', service], capture_output=True, timeout=15)
+    if observed.returncode not in (0, 113):
+        raise ValueError('Existing health-check service state is unknown')
+    loaded = observed.returncode == 0
+    if (loaded or destination.exists()) and not replace:
+        raise ValueError('An existing health-check job requires --replace')
+    if loaded and not destination.is_file():
+        raise ValueError('Loaded health-check job has no readable plist')
+    previous = destination.read_bytes() if destination.exists() else None
+    if previous is not None and plistlib.loads(previous).get('Label') != HEALTH_LABEL:
+        raise ValueError('Existing health-check plist has another owner')
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(suffix='.plist', dir=destination.parent)
+    try:
+        with os.fdopen(descriptor, 'wb') as stream:
+            stream.write(plistlib.dumps(health_job_configuration(home, sys.executable)))
+            stream.flush()
+            os.fsync(stream.fileno())
+        subprocess.run(['plutil', '-lint', temporary], check=True, capture_output=True, timeout=15)
+        try:
+            if loaded:
+                subprocess.run(['launchctl', 'bootout', service], check=True, capture_output=True, timeout=15)
+            os.replace(temporary, destination)
+            subprocess.run(['launchctl', 'bootstrap', domain, str(destination)], check=True, capture_output=True, timeout=15)
+            subprocess.run(['launchctl', 'print', service], check=True, capture_output=True, timeout=15)
+        except (OSError, subprocess.SubprocessError) as failure:
+            stopped = subprocess.run(['launchctl', 'bootout', service], capture_output=True, timeout=15)
+            inspected = subprocess.run(['launchctl', 'print', service], capture_output=True, timeout=15)
+            if stopped.returncode not in (0, 3) or inspected.returncode != 113:
+                raise ValueError('Health-check replacement stop is unverified; inspect the retained plist') from failure
+            if previous is None:
+                destination.unlink(missing_ok=True)
+            else:
+                destination.write_bytes(previous)
+                if loaded:
+                    subprocess.run(['launchctl', 'bootstrap', domain, str(destination)], check=True, capture_output=True, timeout=15)
+            raise
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    return {'status': 'installed', 'plist': str(destination), 'interval_seconds': 60}
 
 
 def check(root, url, *, report=True, budget=LOOKUP_BUDGET):
@@ -230,6 +329,10 @@ def main(argv=None):
     command.add_argument("--dry-run", action="store_true")
     command = commands.add_parser("install")
     command.add_argument('--backend-only', action='store_true', help='Update the helper without replacing the Pi extension.')
+    command = commands.add_parser('recheck')
+    command.add_argument('--scheduled', action='store_true', help='Check only when a warning or cleanup is pending.')
+    command = commands.add_parser('install-health-job')
+    command.add_argument('--replace', action='store_true')
     command = commands.add_parser("notifier")
     command.add_argument("args", nargs=argparse.REMAINDER)
     # terminal-notifier options belong to the native program, not argparse.
@@ -241,6 +344,13 @@ def main(argv=None):
         args.args.pop(0)
     if args.action == "check":
         return DEFER if check(args.state_root, args.url, report=not args.dry_run) else 0
+    if args.action == 'recheck':
+        result = recheck(args.state_root, scheduled=args.scheduled)
+        print(json.dumps(result))
+        return 0 if result['status'] in {'healthy', 'not_needed', 'superseded'} else 1
+    if args.action == 'install-health-job':
+        print(json.dumps(install_health_job(Path.home(), replace=args.replace)))
+        return 0
     if args.action == "install":
         install(Path.home(), backend_only=args.backend_only)
     elif args.action == "notifier":
