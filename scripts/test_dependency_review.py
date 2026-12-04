@@ -16,7 +16,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import dependency_review as security
 import dependency_sources as sources
-from test_dependency_sources import ENV as GIT_ENV, GitAPI
+from test_dependency_sources import ENV as GIT_ENV
+from test_dependency_sources import GitAPI
 
 INTEGRATION = "--integration" in sys.argv
 if INTEGRATION:
@@ -385,18 +386,139 @@ class EvidenceTests(unittest.TestCase):
                 mock.patch.object(security, "urlopen", return_value=response),
                 self.assertRaises(security.ReviewBlocked),
             ):
-                security.pypi_source("requests", "2.32.4")
+                security.pypi_release("requests", "2.32.4")
         for entry in self.api.changes:
             entry["source_repository_url"] = None
         with (
             mock.patch.object(
                 security,
-                "pypi_source",
-                side_effect=["https://github.com/a/b", "https://github.com/c/d"],
+                "pypi_release",
+                side_effect=[
+                    ("https://github.com/a/b", None),
+                    ("https://github.com/c/d", None),
+                ],
             ),
             self.assertRaisesRegex(security.ReviewBlocked, "source changed"),
         ):
             security.collect(self.api, "example/repo", PR)
+
+    def test_typeshed_registry_revisions_bind_complete_source_without_version_tags(
+        self,
+    ):
+        versions = [item["version"] for item in self.api.changes]
+        for entry in self.api.changes:
+            entry["source_repository_url"] = None
+            entry["name"] = "types-pytz"
+        urls = []
+
+        def metadata(url, timeout):
+            urls.append(url)
+            version = url.split("/")[-2]
+            revision = OLD if version == versions[0] else NEW
+            response = io.BytesIO(
+                json.dumps(
+                    {
+                        "info": {
+                            "name": "types-pytz",
+                            "version": version,
+                            "project_urls": {
+                                "GitHub": "https://github.com/python/typeshed",
+                                "Homepage": "https://github.com/python/typeshed",
+                            },
+                            "description": "It was generated from typeshed commit\n"
+                            f"[`{revision}`](https://github.com/python/typeshed/commit/{revision}).\n",
+                        }
+                    }
+                ).encode()
+            )
+            response.geturl = lambda: url
+            return response
+
+        request = self.api.request
+        with (
+            mock.patch.object(security, "urlopen", side_effect=metadata),
+            mock.patch.object(
+                security, "resolve_tag", side_effect=AssertionError("no version tags")
+            ),
+            mock.patch.object(self.api, "request", side_effect=request) as calls,
+        ):
+            evidence = security.collect(self.api, "example/repo", PR)
+        dependency = evidence["dependencies"][0]
+        self.assertEqual(
+            (OLD, NEW, "python/typeshed"),
+            tuple(dependency[key] for key in ("old_sha", "new_sha", "repository")),
+        )
+        self.assertEqual(PATCH["patch"], dependency["patches"][0]["patch"])
+        self.assertEqual(2, len(urls))
+        self.assertIn(
+            mock.call(
+                "GET", f"/repos/python/typeshed/compare/{OLD}...{NEW}?per_page=100"
+            ),
+            calls.call_args_list,
+        )
+
+    def test_typeshed_registry_requires_one_matching_immutable_commit_link(self):
+        valid = f"It was generated from typeshed commit\n[`{NEW}`](https://github.com/python/typeshed/commit/{NEW})."
+        for description in (
+            "",
+            valid + "\n" + valid,
+            valid + "\n" + valid.replace(NEW + ").", OLD + ")."),
+            valid + "\n" + valid.replace("/commit/" + NEW, "/commit/main"),
+            valid + "\n" + valid.replace("It was generated", "IT WAS GENERATED"),
+            valid.replace(NEW + ").", OLD + ")."),
+            valid.replace("/commit/" + NEW, "/commit/main"),
+            valid.replace(
+                "github.com/python/typeshed/commit",
+                "evil.example/python/typeshed/commit",
+            ),
+        ):
+            response = io.BytesIO(
+                json.dumps(
+                    {
+                        "info": {
+                            "name": "types-pytz",
+                            "version": "2.32.4",
+                            "project_urls": {
+                                "GitHub": "https://github.com/python/typeshed"
+                            },
+                            "description": description,
+                        }
+                    }
+                ).encode()
+            )
+            response.geturl = lambda: "https://pypi.org/pypi/types-pytz/2.32.4/json"
+            with (
+                self.subTest(description=description),
+                mock.patch.object(security, "urlopen", return_value=response),
+                self.assertRaisesRegex(
+                    security.ReviewBlocked, "revision is missing or ambiguous"
+                ),
+            ):
+                security.pypi_release("types-pytz", "2.32.4")
+
+    def test_github_label_does_not_override_conflicting_explicit_sources(self):
+        response = io.BytesIO(
+            json.dumps(
+                {
+                    "info": {
+                        "name": "requests",
+                        "version": "2.32.4",
+                        "project_urls": {
+                            "Source": "https://github.com/a/b",
+                            "GitHub": "https://github.com/c/d",
+                        },
+                    }
+                }
+            ).encode()
+        )
+        response.geturl = lambda: "https://pypi.org/pypi/requests/2.32.4/json"
+        with (
+            mock.patch.object(security, "urlopen", return_value=response),
+            self.assertRaisesRegex(
+                security.ReviewBlocked, "source missing or ambiguous"
+            ),
+        ):
+            security.pypi_release("requests", "2.32.4")
 
     def test_companion_pyproject_only_covers_exact_lockfile_dependency_replacements(
         self,
@@ -436,14 +558,14 @@ class EvidenceTests(unittest.TestCase):
                 mock.patch.object(security, "urlopen", return_value=response),
                 self.assertRaises(security.ReviewBlocked),
             ):
-                security.pypi_source("requests", "2.32.4")
+                security.pypi_release("requests", "2.32.4")
         with (
             mock.patch.object(
                 security, "urlopen", side_effect=TimeoutError("lookup failed")
             ),
             self.assertRaises(TimeoutError),
         ):
-            security.pypi_source("requests", "2.32.4")
+            security.pypi_release("requests", "2.32.4")
 
     def test_graph_uses_the_same_immutable_merge_base_as_consumer_patches(self):
         self.api.consumer_base = "e" * 40
@@ -524,8 +646,9 @@ class EvidenceTests(unittest.TestCase):
 
     def test_comparison_file_cap_is_held_even_if_returned_patches_are_complete(self):
         self.assertEqual(299, len(security.checked_patches([PATCH] * 299, 299)))
-        with self.assertRaises(security.ReviewBlocked):
+        with self.assertRaises(security.ReviewBlocked) as caught:
             security.checked_patches([PATCH] * 300, 300)
+        self.assertEqual("large_review_required", caught.exception.code)
 
     def test_incomplete_or_missing_patches_block_instead_of_reviewing_a_summary(self):
         for patch in (None, "@@ -1 +1 @@\n+new()", ""):
@@ -588,6 +711,81 @@ class EvidenceTests(unittest.TestCase):
             api.comparison[field] = value
             with self.assertRaises(security.ReviewBlocked):
                 security.collect(api, "example/repo", PR)
+
+    def comparison_pages(self, total):
+        commits = [f"{index:040x}" for index in range(1, total)] + [NEW]
+        return [
+            {
+                "status": "ahead",
+                "merge_base_commit": {"sha": OLD},
+                "total_commits": total,
+                "commits": [{"sha": sha} for sha in commits[start : start + 100]],
+                **({"files": [copy.deepcopy(PATCH)]} if start == 0 else {}),
+            }
+            for start in range(0, total, 100)
+        ]
+
+    def test_upstream_history_pagination_preserves_first_page_patches(self):
+        for total in (100, 101, 111, 200, 201, 1000):
+            pages = self.comparison_pages(total)
+            api = mock.Mock()
+            api.request.side_effect = pages
+            result = security.upstream_comparison(api, "example/source", OLD, NEW)
+            self.assertEqual([PATCH], result["files"])
+            expected = [
+                mock.call(
+                    "GET",
+                    f"/repos/example/source/compare/{OLD}...{NEW}?per_page=100"
+                    + (f"&page={page}" if page > 1 else ""),
+                )
+                for page in range(1, len(pages) + 1)
+            ]
+            self.assertEqual(expected, api.request.call_args_list)
+
+    def test_collection_reviews_all_files_after_paginating_upstream_history(self):
+        pages = self.comparison_pages(111)
+        request = self.api.request
+
+        def paginated(method, path, expression="."):
+            if path.startswith(f"/repos/psf/requests/compare/{OLD}...{NEW}"):
+                return copy.deepcopy(pages[1 if "&page=2" in path else 0])
+            return request(method, path, expression=expression)
+
+        self.api.request = paginated
+        evidence = security.collect(self.api, "example/repo", PR)
+        self.assertEqual(
+            PATCH["patch"], evidence["dependencies"][0]["patches"][0]["patch"]
+        )
+        self.assertEqual(NEW, evidence["dependencies"][0]["new_sha"])
+
+    def test_incomplete_duplicate_or_changed_history_pages_block_review(self):
+        for field, value in (
+            ("commits", []),
+            ("commits", [{"sha": f"{1:040x}"}]),
+            ("commits", [{"sha": OLD}]),
+            ("commits", [{"sha": "wrong"}]),
+            ("total_commits", 102),
+            ("status", "diverged"),
+            ("merge_base_commit", {"sha": NEW}),
+        ):
+            pages = self.comparison_pages(101)
+            pages[1][field] = value
+            api = mock.Mock()
+            api.request.side_effect = pages
+            with (
+                self.subTest(field=field, value=value),
+                self.assertRaises(security.ReviewBlocked),
+            ):
+                security.upstream_comparison(api, "example/source", OLD, NEW)
+
+    def test_upstream_history_budget_blocks_without_fetching_later_pages(self):
+        pages = self.comparison_pages(1001)
+        api = mock.Mock()
+        api.request.return_value = pages[0]
+        with self.assertRaises(security.ReviewBlocked) as caught:
+            security.upstream_comparison(api, "example/source", OLD, NEW)
+        self.assertEqual("large_review_required", caught.exception.code)
+        self.assertEqual(1, api.request.call_count)
 
     def test_review_size_limit_accepts_boundary_and_blocks_one_byte_over(self):
         size = len(json.dumps(security.collect(self.api, "example/repo", PR)).encode())
