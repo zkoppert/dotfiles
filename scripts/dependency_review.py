@@ -100,12 +100,14 @@ def validate_hunks(patch: str) -> None:
 def checked_patches(
     files: list[dict[str, Any]], expected: int | None = None
 ) -> list[dict[str, str]]:
-    if (
-        not files
-        or (expected is not None and len(files) != expected)
-        or len(files) >= 300
-    ):
-        raise ReviewBlocked("file comparison is empty or incomplete")
+    if len(files) >= 300:
+        raise ReviewBlocked(
+            "file comparison reaches the API inventory limit", "large_review_required"
+        )
+    if not files or (expected is not None and len(files) != expected):
+        raise ReviewBlocked(
+            "file comparison is empty or incomplete", "source_incomplete"
+        )
     patches = []
     for item in files:
         patch = item.get("patch")
@@ -189,7 +191,7 @@ def source_repo(url: str) -> str:
     return name
 
 
-def pypi_source(name: str, version: str) -> str:
+def pypi_release(name: str, version: str) -> tuple[str, str | None]:
     url = f"https://pypi.org/pypi/{quote(name, safe='')}/{quote(version, safe='')}/json"
     with urlopen(url, timeout=30) as response:
         if response.geturl() != url:
@@ -204,11 +206,27 @@ def pypi_source(name: str, version: str) -> str:
     sources = {
         source_repo(url).lower()
         for label, url in (info.get("project_urls") or {}).items()
-        if label.lower() in {"source", "source code", "repository"}
+        if label.lower() in {"source", "source code", "repository", "github"}
     }
     if len(sources) != 1:
-        raise ReviewBlocked(f"PyPI source missing or ambiguous: {name}")
-    return "https://github.com/" + sources.pop()
+        raise ReviewBlocked(
+            f"PyPI source missing or ambiguous: {name}", "source_unavailable"
+        )
+    repository = sources.pop()
+    revision = None
+    if repository == "python/typeshed":
+        # Typeshed releases identify their source commit instead of version tags.
+        revisions = re.findall(
+            r"It was generated from typeshed commit\s+"
+            r"\[`([a-f0-9]{40})`\]\(https://github\.com/python/typeshed/commit/\1\)\.",
+            info.get("description") or "",
+        )
+        if not normalize(name).startswith("types-") or len(revisions) != 1:
+            raise ReviewBlocked(
+                "PyPI typeshed revision is missing or ambiguous", "source_unavailable"
+            )
+        revision = revisions[0]
+    return "https://github.com/" + repository, revision
 
 
 def companion_manifests(pairs, consumer):
@@ -276,6 +294,48 @@ def resolve_tag(client: Any, repo: str, version: str) -> str:
             f"missing or ambiguous upstream version tag: {repo}@{version}"
         )
     return resolved.pop()
+
+
+def upstream_comparison(
+    client: Any, repo: str, before: str, after: str
+) -> dict[str, Any]:
+    path = f"/repos/{repo}/compare/{before}...{after}?per_page=100"
+    comparison = client.request("GET", path)
+    total = comparison["total_commits"]
+    if type(total) is not int or total < 1:
+        raise ReviewBlocked(
+            "upstream comparison is empty or incomplete", "source_incomplete"
+        )
+    if total > 1000:
+        raise ReviewBlocked(
+            "upstream history exceeds its collection budget", "large_review_required"
+        )
+    commits = []
+    page = comparison
+    for number in range(1, (total + 99) // 100 + 1):
+        if number > 1:
+            page = client.request("GET", f"{path}&page={number}")
+        if (
+            page["status"] != "ahead"
+            or page["merge_base_commit"]["sha"] != before
+            or page["total_commits"] != total
+            or len(page["commits"]) != min(100, total - len(commits))
+        ):
+            raise ReviewBlocked(
+                "upstream comparison is divergent or incomplete", "source_incomplete"
+            )
+        commits.extend(item["sha"] for item in page["commits"])
+    if (
+        len(set(commits)) != total
+        or before in commits
+        or any(not re.fullmatch(r"[a-f0-9]{40}", sha) for sha in commits)
+        or commits[-1] != after
+    ):
+        raise ReviewBlocked(
+            "upstream commit inventory is incomplete", "source_incomplete"
+        )
+    # Only the first comparison page contains the complete API file inventory.
+    return comparison
 
 
 def checked_modes(
@@ -465,31 +525,21 @@ def collect(client: Any, repo: str, pr: dict[str, Any]) -> dict[str, Any]:
                 "advisory_found",
             )
         source = new.get("source_repository_url")
+        before = after = None
         if not source:
-            source = pypi_source(old["name"], old["version"])
-            if source != pypi_source(new["name"], new["version"]):
+            source, before = pypi_release(old["name"], old["version"])
+            target_source, after = pypi_release(new["name"], new["version"])
+            if source != target_source:
                 raise ReviewBlocked(f"PyPI upstream source changed: {new['name']}")
         upstream = source_repo(source)
-        before = resolve_tag(evidence_client, upstream, old["version"])
-        after = resolve_tag(evidence_client, upstream, new["version"])
+        before = before or resolve_tag(evidence_client, upstream, old["version"])
+        after = after or resolve_tag(evidence_client, upstream, new["version"])
         if any(
             entry.get("pinned_sha", sha) != sha
             for entry, sha in ((old, before), (new, after))
         ):
             raise ReviewBlocked("Action version tag does not match its pinned commit")
-        comparison = evidence_client.request(
-            "GET", f"/repos/{upstream}/compare/{before}...{after}?per_page=100"
-        )
-        if (
-            comparison["status"] != "ahead"
-            or comparison["merge_base_commit"]["sha"] != before
-            or comparison["total_commits"] != len(comparison["commits"])
-            or not comparison["commits"]
-            or comparison["commits"][-1]["sha"] != after
-        ):
-            raise ReviewBlocked(
-                "upstream comparison is divergent, empty, or incomplete"
-            )
+        comparison = upstream_comparison(evidence_client, upstream, before, after)
         # GitHub returns up to 300 files on page one, regardless of commit page size.
         # https://docs.github.com/en/rest/commits/commits#compare-two-commits
         patches = (
