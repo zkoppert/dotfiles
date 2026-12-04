@@ -216,12 +216,22 @@ def pypi_release(name: str, version: str) -> tuple[str, str | None]:
     revision = None
     if repository == "python/typeshed":
         # Typeshed releases identify their source commit instead of version tags.
+        description = info.get("description") or ""
+        declarations = re.findall(
+            r"It\s+was\s+generated\s+from\s+typeshed\s+commit\b",
+            description,
+            re.IGNORECASE,
+        )
         revisions = re.findall(
             r"It was generated from typeshed commit\s+"
             r"\[`([a-f0-9]{40})`\]\(https://github\.com/python/typeshed/commit/\1\)\.",
-            info.get("description") or "",
+            description,
         )
-        if not normalize(name).startswith("types-") or len(revisions) != 1:
+        if (
+            not normalize(name).startswith("types-")
+            or len(declarations) != 1
+            or len(revisions) != 1
+        ):
             raise ReviewBlocked(
                 "PyPI typeshed revision is missing or ambiguous", "source_unavailable"
             )

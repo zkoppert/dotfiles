@@ -462,6 +462,9 @@ class EvidenceTests(unittest.TestCase):
         for description in (
             "",
             valid + "\n" + valid,
+            valid + "\n" + valid.replace(NEW + ").", OLD + ")."),
+            valid + "\n" + valid.replace("/commit/" + NEW, "/commit/main"),
+            valid + "\n" + valid.replace("It was generated", "IT WAS GENERATED"),
             valid.replace(NEW + ").", OLD + ")."),
             valid.replace("/commit/" + NEW, "/commit/main"),
             valid.replace(
