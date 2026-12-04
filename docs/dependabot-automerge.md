@@ -39,7 +39,15 @@ Merge queues and unsupported merge policies remain exceptions; the runner doesn'
 The approval gate compares dependency graph snapshots and resolves old and new stable versions to upstream GitHub commits.
 When both graph entries omit a Python source URL, it checks version-specific PyPI metadata for both releases.
 Both releases must identify the same GitHub source repository and match the requested package and exact version.
+The collector accepts the `GitHub` source label and checks it against other declared source links.
+Typeshed packages use the exact source commit from each release's metadata instead of nonexistent version tags.
+Both commit links must use the canonical typeshed repository and match their displayed full commit identities.
 Missing, conflicting, redirected, oversized, or unavailable metadata still prevents approval.
+The collector reads up to ten upstream comparison pages, covering at most 1,000 commits.
+Every page must retain the same source history and supply the expected number of unique commits.
+Divergent history, missing pages, and a mismatched final commit still prevent approval.
+The first page supplies the file inventory. Reaching GitHub's 300-file limit requires manual review.
+Typeshed packages still require complete upstream changes, not only the package's stub directory.
 Consumer patches also come from an immutable base/head comparison, not the live PR-files endpoint.
 Immutable Git trees supply file modes. Mode changes, symlinks, submodules, and incomplete tree data require manual review.
 It checks reviewed, unreviewed, and malware advisories for each target version, independently of CI.

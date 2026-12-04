@@ -1,5 +1,6 @@
 import json
 import os
+import plistlib
 import subprocess
 import sys
 import tempfile
@@ -246,6 +247,153 @@ class OwnershipTests(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertIn(gate.WARNING, calls[0])
         self.assertEqual(calls[1:], [args[1:], args[1:]])
+
+    def test_scheduled_recheck_clears_a_recovered_warning_without_a_pr_url(self):
+        gate.atomic_json(self.root / 'health.json', {'error': 'lookup timed out', 'warned': True, 'checked_at': 1})
+        with mock.patch.object(gate, 'native', return_value=0) as notifier:
+            result = gate.recheck(self.root, scheduled=True)
+        self.assertEqual(result['status'], 'healthy')
+        notifier.assert_called_once_with(['-remove', gate.HEALTH_GROUP], timeout=1)
+        health = json.loads((self.root / 'health.json').read_text())
+        self.assertEqual(health['error'], '')
+        self.assertEqual(health['last_error'], 'lookup timed out')
+        self.assertFalse(health['warned'])
+        self.assertEqual(json.loads((self.root / 'recheck.json').read_text())['status'], 'healthy')
+
+    def test_scheduled_recheck_leaves_an_unresolved_warning_in_place(self):
+        gate.atomic_json(self.root / 'health.json', {'error': 'previous failure', 'warned': True})
+        with mock.patch.object(gate, 'active_prs', side_effect=TimeoutError('still timed out')), mock.patch.object(gate, 'native') as notifier:
+            result = gate.recheck(self.root, scheduled=True)
+        self.assertEqual(result['status'], 'lookup_failed')
+        notifier.assert_not_called()
+        self.assertEqual(json.loads((self.root / 'health.json').read_text())['error'], 'still timed out')
+
+    def test_healthy_scheduled_tick_does_not_scan_claims_or_mutate_health(self):
+        gate.atomic_json(self.root / 'health.json', {'error': '', 'warned': False})
+        before = (self.root / 'health.json').read_bytes()
+        with mock.patch.object(gate, 'active_prs') as lookup, mock.patch.object(gate, 'native') as notifier:
+            self.assertEqual(gate.recheck(self.root, scheduled=True)['status'], 'not_needed')
+        lookup.assert_not_called(); notifier.assert_not_called()
+        self.assertEqual((self.root / 'health.json').read_bytes(), before)
+        self.assertEqual(json.loads((self.root / 'recheck.json').read_text())['status'], 'not_needed')
+
+    def test_newer_error_during_recheck_cannot_be_cleared_by_an_older_success(self):
+        gate.atomic_json(self.root / 'health.json', {'error': 'first failure', 'warned': True})
+        newer = {'error': 'new failure', 'warned': True, 'checked_at': 2}
+        def concurrent_lookup(root):
+            gate.atomic_json(root / 'health.json', newer)
+            return set()
+        with mock.patch.object(gate, 'active_prs', side_effect=concurrent_lookup), mock.patch.object(gate, 'native') as notifier:
+            result = gate.recheck(self.root, scheduled=True)
+        self.assertEqual(result['status'], 'superseded')
+        notifier.assert_not_called()
+        self.assertEqual(json.loads((self.root / 'health.json').read_text()), newer)
+
+    def test_scheduled_recheck_retries_failed_warning_cleanup(self):
+        gate.atomic_json(self.root / 'health.json', {'error': '', 'warned': True, 'cleanup_pending': True})
+        with mock.patch.object(gate, 'native', side_effect=[1, 0]):
+            self.assertEqual(gate.recheck(self.root, scheduled=True)['status'], 'cleanup_pending')
+            self.assertEqual(gate.recheck(self.root, scheduled=True)['status'], 'healthy')
+        self.assertFalse(json.loads((self.root / 'health.json').read_text())['warned'])
+
+    def test_real_recheck_cli_does_not_require_a_pr_or_change_claims(self):
+        before = list((self.root / 'claims').iterdir())
+        result = subprocess.run([sys.executable, gate.__file__, '--state-root', str(self.root), 'recheck'], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['status'], 'healthy')
+        self.assertEqual(list((self.root / 'claims').iterdir()), before)
+
+    def test_scheduled_recheck_cli_failure_keeps_the_warning_and_exits_unsuccessfully(self):
+        gate.atomic_json(self.root / 'health.json', {'error': 'lookup failed', 'warned': True})
+        (self.root / 'claims/broken.json').write_text('{broken')
+        result = subprocess.run([sys.executable, gate.__file__, '--state-root', str(self.root), 'recheck', '--scheduled'], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['status'], 'lookup_failed')
+        self.assertTrue(json.loads((self.root / 'health.json').read_text())['warned'])
+
+    def test_health_job_configuration_uses_the_installed_backend_and_explicit_state(self):
+        config = plistlib.loads(plistlib.dumps(gate.health_job_configuration(self.root, Path(sys.executable))))
+        self.assertEqual(config['StartInterval'], 60)
+        self.assertEqual(config['ProgramArguments'], [sys.executable, str(self.root / '.local/share/agent-pr-notifications/agent_pr_notifications.py'), '--state-root', str(self.root / '.local/state/agent-pr-notifications'), 'recheck', '--scheduled'])
+        self.assertTrue(config['RunAtLoad'])
+        self.assertEqual(config['ProcessType'], 'Standard')
+
+    def test_health_job_installation_loads_a_valid_plist_outside_the_checkout(self):
+        home = self.root.resolve()
+        gate.install(home, backend_only=True)
+        loaded = [False]
+        observed = []
+        def launch(args, **kwargs):
+            if args[:2] == ['launchctl', 'print']:
+                return subprocess.CompletedProcess(args, 0 if loaded[0] else 113)
+            if args[:2] == ['plutil', '-lint']:
+                payload = plistlib.loads(Path(args[2]).read_bytes())
+                self.assertEqual(payload['Label'], gate.HEALTH_LABEL)
+            if args[:2] == ['launchctl', 'bootstrap']:
+                payload = plistlib.loads(Path(args[-1]).read_bytes())
+                observed.append(payload)
+                loaded[0] = True
+            return subprocess.CompletedProcess(args, 0)
+        with mock.patch.object(gate.sys, 'platform', 'darwin'), mock.patch.object(gate.subprocess, 'run', side_effect=launch):
+            result = gate.install_health_job(home)
+        self.assertEqual(result['status'], 'installed')
+        self.assertEqual(observed[0]['StartInterval'], 60)
+        self.assertEqual(observed[0]['ProgramArguments'][-2:], ['recheck', '--scheduled'])
+        self.assertTrue(Path(result['plist']).is_file())
+
+    def test_health_job_installation_rejects_an_uninstalled_or_mismatched_backend(self):
+        with mock.patch.object(gate.sys, 'platform', 'darwin'):
+            with self.assertRaisesRegex(ValueError, 'matching backend'):
+                gate.install_health_job(self.root.resolve())
+        self.assertFalse((self.root / 'Library/LaunchAgents').exists())
+
+    def test_health_job_bootstrap_failure_restores_the_previous_configuration(self):
+        home = self.root.resolve()
+        gate.install(home, backend_only=True)
+        path = home / 'Library/LaunchAgents' / (gate.HEALTH_LABEL + '.plist')
+        path.parent.mkdir(parents=True)
+        previous = plistlib.dumps({'Label': gate.HEALTH_LABEL, 'StartInterval': 300})
+        path.write_bytes(previous)
+        calls = []
+        def launch(args, **kwargs):
+            calls.append(args)
+            if args[:2] == ['launchctl', 'bootstrap'] and sum(cmd[:2] == ['launchctl', 'bootstrap'] for cmd in calls) == 1:
+                raise subprocess.CalledProcessError(1, args)
+            if args[:2] == ['launchctl', 'print'] and len(calls) > 3:
+                return subprocess.CompletedProcess(args, 113)
+            return subprocess.CompletedProcess(args, 0)
+        with mock.patch.object(gate.sys, 'platform', 'darwin'), mock.patch.object(gate.subprocess, 'run', side_effect=launch):
+            with self.assertRaises(subprocess.CalledProcessError):
+                gate.install_health_job(home, replace=True)
+        self.assertEqual(path.read_bytes(), previous)
+        self.assertEqual(sum(cmd[:2] == ['launchctl', 'bootstrap'] for cmd in calls), 2)
+
+    def test_health_job_initial_stop_timeout_restores_the_unloaded_service(self):
+        home = self.root.resolve()
+        gate.install(home, backend_only=True)
+        path = home / 'Library/LaunchAgents' / (gate.HEALTH_LABEL + '.plist')
+        path.parent.mkdir(parents=True)
+        previous = plistlib.dumps({'Label': gate.HEALTH_LABEL, 'StartInterval': 300})
+        path.write_bytes(previous)
+        loaded, stops = [True], []
+        def launch(args, **kwargs):
+            if args[:2] == ['launchctl', 'print']:
+                return subprocess.CompletedProcess(args, 0 if loaded[0] else 113)
+            if args[:2] == ['launchctl', 'bootout']:
+                loaded[0] = False
+                stops.append(True)
+                if len(stops) == 1:
+                    raise subprocess.TimeoutExpired(args, 15)
+                return subprocess.CompletedProcess(args, 3)
+            if args[:2] == ['launchctl', 'bootstrap']:
+                self.assertEqual(path.read_bytes(), previous)
+                loaded[0] = True
+            return subprocess.CompletedProcess(args, 0)
+        with mock.patch.object(gate.sys, 'platform', 'darwin'), mock.patch.object(gate.subprocess, 'run', side_effect=launch):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                gate.install_health_job(home, replace=True)
+        self.assertTrue(loaded[0])
+        self.assertEqual(path.read_bytes(), previous)
 
     def test_backend_only_install_preserves_the_existing_extension(self):
         extension = self.root / '.pi/agent/extensions/agent-pr-notifications.ts'
