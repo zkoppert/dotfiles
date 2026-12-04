@@ -368,6 +368,33 @@ class OwnershipTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), previous)
         self.assertEqual(sum(cmd[:2] == ['launchctl', 'bootstrap'] for cmd in calls), 2)
 
+    def test_health_job_initial_stop_timeout_restores_the_unloaded_service(self):
+        home = self.root.resolve()
+        gate.install(home, backend_only=True)
+        path = home / 'Library/LaunchAgents' / (gate.HEALTH_LABEL + '.plist')
+        path.parent.mkdir(parents=True)
+        previous = plistlib.dumps({'Label': gate.HEALTH_LABEL, 'StartInterval': 300})
+        path.write_bytes(previous)
+        loaded, stops = [True], []
+        def launch(args, **kwargs):
+            if args[:2] == ['launchctl', 'print']:
+                return subprocess.CompletedProcess(args, 0 if loaded[0] else 113)
+            if args[:2] == ['launchctl', 'bootout']:
+                loaded[0] = False
+                stops.append(True)
+                if len(stops) == 1:
+                    raise subprocess.TimeoutExpired(args, 15)
+                return subprocess.CompletedProcess(args, 3)
+            if args[:2] == ['launchctl', 'bootstrap']:
+                self.assertEqual(path.read_bytes(), previous)
+                loaded[0] = True
+            return subprocess.CompletedProcess(args, 0)
+        with mock.patch.object(gate.sys, 'platform', 'darwin'), mock.patch.object(gate.subprocess, 'run', side_effect=launch):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                gate.install_health_job(home, replace=True)
+        self.assertTrue(loaded[0])
+        self.assertEqual(path.read_bytes(), previous)
+
     def test_backend_only_install_preserves_the_existing_extension(self):
         extension = self.root / '.pi/agent/extensions/agent-pr-notifications.ts'
         extension.parent.mkdir(parents=True)

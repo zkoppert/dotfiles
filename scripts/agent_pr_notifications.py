@@ -240,9 +240,9 @@ def install_health_job(home, *, replace=False):
             stream.flush()
             os.fsync(stream.fileno())
         subprocess.run(['plutil', '-lint', temporary], check=True, capture_output=True, timeout=15)
-        if loaded:
-            subprocess.run(['launchctl', 'bootout', service], check=True, capture_output=True, timeout=15)
         try:
+            if loaded:
+                subprocess.run(['launchctl', 'bootout', service], check=True, capture_output=True, timeout=15)
             os.replace(temporary, destination)
             subprocess.run(['launchctl', 'bootstrap', domain, str(destination)], check=True, capture_output=True, timeout=15)
             subprocess.run(['launchctl', 'print', service], check=True, capture_output=True, timeout=15)

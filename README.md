@@ -76,10 +76,11 @@ Install the committed helper and periodic job without replacing an active Pi ext
 
 Use `install-health-job --replace` for an existing job. Installation validates the plist before replacing a service and restores the previous configuration after a verified replacement stop. The job runs from the installed backend, not a checkout. `recheck.json` records its latest result; `health-job.log` records unexpected command errors. `health.json` retains the last ownership error.
 
-Run `agent-pr-notifications recheck` for a manual check. Disable the periodic job before rolling the helper back to a version without `recheck`:
+Run `agent-pr-notifications recheck` for a manual check. Stop the job and remove its generated plist before restoring a helper without `recheck`. Removing the plist prevents launchd from loading it at the next login.
 
 ```sh
-launchctl bootout "gui/$(id -u)/com.zkoppert.agent-activity-health"
+launchctl bootout "gui/$(id -u)/com.zkoppert.agent-activity-health" &&
+  rm "$HOME/Library/LaunchAgents/com.zkoppert.agent-activity-health.plist"
 ```
 
 Ownership state lives in `~/.local/state/agent-pr-notifications`. Runtime files live in `~/.local/share/agent-pr-notifications`. The installer honors `PI_CODING_AGENT_DIR`. Existing sessions don't acquire ownership automatically before reloading. Other agent clients can use the same `claim`, `heartbeat`, and `release` commands.
