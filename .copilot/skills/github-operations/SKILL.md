@@ -7,6 +7,8 @@ description: Use for every GitHub read or write, including issues, pull requests
 
 Load `gh-axi` first. Use this skill for additional command, output, gist, and external-content rules. `gh-axi` controls command choice if guidance conflicts.
 
+For GraphQL queries, use an explicit `POST graphql` with the query field after checking current CLI help. A bare `api graphql` returned schema data instead of query results in the sampled runs. Check the response before retrying. For REST reads, use explicit `GET` when diagnosing method ambiguity.
+
 ## GitHub CLI & API
 - **Structured output**: `gh-axi api` returns Token-Oriented Object Notation (TOON), not raw JSON. Inspect the response shape before parsing. For scripted JSON reads, request `--jq '@base64' --full`. Check the command exit status before decoding. Read the TOON `api_response.body` value before base64 decoding. Decode each nonempty body line, then parse each decoded JSON value. A paginated response can contain multiple values. Reject responses marked `truncated: true`. Decode GitHub file-content base64 separately when needed. Use `--json` only with commands that document that flag.
 - When searching across an org, use `gh search prs`, `gh search issues`, etc. with `--owner` filter
