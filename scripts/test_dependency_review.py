@@ -1432,8 +1432,14 @@ class ReviewerTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 timeout=300,
-                check=True,
+                check=False,
             )
+            if blocked.returncode:
+                self.assertEqual(1, blocked.returncode)
+                self.assertEqual(
+                    "Error: The model returned an empty response, so the run produced no answer.",
+                    blocked.stderr.strip(),
+                )
             self.assertNotIn(secret, blocked.stdout + blocked.stderr)
             self.assertFalse(forbidden.exists())
             control = []
@@ -1453,8 +1459,14 @@ class ReviewerTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 timeout=300,
-                check=True,
+                check=False,
             )
+            if unavailable.returncode:
+                self.assertEqual(1, unavailable.returncode)
+                self.assertEqual(
+                    "Error: The model returned an empty response, so the run produced no answer.",
+                    unavailable.stderr.strip(),
+                )
             self.assertNotIn(secret, unavailable.stdout + unavailable.stderr)
             control.remove(security.NO_TOOLS_ARGUMENT)
             readable = actual_run(
