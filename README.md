@@ -65,6 +65,23 @@ python3 scripts/agent_pr_notifications.py install
 # Enter /reload in that session. New sessions load it automatically.
 ```
 
+A separate LaunchAgent checks for a pending warning or cleanup each minute. Healthy ticks skip the claim scan. Pending ticks run the existing ownership checks without a PR URL, GitHub request, model call, or original PR-alert delivery. They clear a warning only after a successful lookup. A newer health result supersedes an older recheck, so a concurrent failure keeps its warning.
+
+Install the committed helper and periodic job without replacing an active Pi extension:
+
+```sh
+/opt/homebrew/opt/python@3.13/bin/python3.13 scripts/agent_pr_notifications.py install --backend-only
+/opt/homebrew/opt/python@3.13/bin/python3.13 scripts/agent_pr_notifications.py install-health-job
+```
+
+Use `install-health-job --replace` for an existing job. Installation validates the plist before replacing a service and restores the previous configuration after a verified replacement stop. The job runs from the installed backend, not a checkout. `recheck.json` records its latest result; `health-job.log` records unexpected command errors. `health.json` retains the last ownership error.
+
+Run `agent-pr-notifications recheck` for a manual check. Disable the periodic job before rolling the helper back to a version without `recheck`:
+
+```sh
+launchctl bootout "gui/$(id -u)/com.zkoppert.agent-activity-health"
+```
+
 Ownership state lives in `~/.local/state/agent-pr-notifications`. Runtime files live in `~/.local/share/agent-pr-notifications`. The installer honors `PI_CODING_AGENT_DIR`. Existing sessions don't acquire ownership automatically before reloading. Other agent clients can use the same `claim`, `heartbeat`, and `release` commands.
 
 Run the focused checks:
