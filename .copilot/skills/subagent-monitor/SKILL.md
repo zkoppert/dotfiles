@@ -101,7 +101,7 @@ For the legacy publication supervisor, the watcher also reads `publication-conti
 - `needs_review`: a human decision or investigation review is required.
 - `monitor_error`: monitoring couldn't classify the task safely.
 
-On an alert, inspect the task evidence and report the next action. Never equate a successful process exit with successful delivery.
+On an alert, inspect the task evidence and report the next action. Never equate a successful process exit with successful delivery. Check the observation timestamp; queued observations aren't live verification. Don't repeat states or results already covered in the conversation.
 
 Monitoring doesn't authorize agent restarts, Codespace deletion, pushes, PR creation, readiness changes, merges, or deployments.
 
@@ -120,6 +120,6 @@ State lives in `~/.local/state/pi-subagent-monitor`. Logs live in `~/Library/Log
 
 The watcher never sends desktop notifications. Session inbox files persist while Pi is closed and across watcher restarts.
 
-Identical observations don't create new alerts. Delivery can repeat after a crash between sending a message and recording delivery.
+Identical observations don't create new alerts. The extension keeps only the newest queued observation for each artifact directory and suppresses older or unchanged delivered states. It preserves deferred task updates when a backlog exceeds 20 tasks. Delivery can repeat after a crash between sending a message and recording delivery.
 
 No network service, paid model call, or Pi cron job runs during the periodic check. Parent-session responses can use the configured model.

@@ -12,7 +12,7 @@ function fixture(t) {
   const session = join(root, 'parent.jsonl')
   const inbox = join(root, 'inbox', createHash('sha256').update(session).digest('hex'))
   mkdirSync(inbox, {recursive: true})
-  const event = {parent_session: session, updates: [{id: 'task', state: 'blocked', summary: 'Validation unavailable', artifacts: root, pr_url: ''}]}
+  const event = {parent_session: session, observed_at: 100, updates: [{id: 'task', state: 'blocked', summary: 'Validation unavailable', artifacts: root, pr_url: ''}]}
   writeFileSync(join(inbox, 'a'.repeat(32) + '.json'), JSON.stringify(event))
   const messages = []
   const pi = {sendMessage: (...args) => messages.push(args)}
@@ -59,6 +59,108 @@ test('send failures preserve the event for retry', t => {
   const f = fixture(t)
   assert.throws(() => deliverPending({sendMessage() { throw new Error('fixture send failure') }}, f.ctx, f.root), /fixture send failure/)
   assert.equal(deliverPending(f.pi, f.ctx, f.root), 1)
+})
+
+function queue(f, name, observedAt, updates, directory = f.inbox) {
+  mkdirSync(directory, {recursive: true})
+  writeFileSync(join(directory, name.repeat(32) + '.json'), JSON.stringify({
+    parent_session: f.session, observed_at: observedAt, updates,
+  }))
+}
+
+function received(f) {
+  return f.messages.flatMap(([message]) => JSON.parse(message.content.split('\n\n')[1]))
+}
+
+test('newest observation wins over UUID order and superseded states never reach the parent', t => {
+  const f = fixture(t)
+  const task = f.event.updates[0]
+  queue(f, 'f', 90, [{...task, state: 'running', summary: 'Work in progress'}])
+  queue(f, '1', 110, [{...task, state: 'needs_review', summary: 'Checks passed, inspect evidence'}])
+  assert.equal(deliverPending(f.pi, f.ctx, f.root), 3)
+  assert.deepEqual(received(f), [{...task, state: 'needs_review', summary: 'Checks passed, inspect evidence', observed_at: 110}])
+  assert.match(f.messages[0][0].content, /Do not repeat states or results already covered/)
+  assert.equal(deliverPending(f.pi, f.ctx, f.root), 0)
+})
+
+test('coalescing covers the whole backlog rather than the first twenty UUIDs', t => {
+  const f = fixture(t)
+  const task = f.event.updates[0]
+  for (let i = 1; i <= 25; i++) {
+    const name = i.toString(16).padStart(32, '0')
+    writeFileSync(join(f.inbox, name + '.json'), JSON.stringify({
+      ...f.event, observed_at: 100 - i, updates: [{...task, state: 'running', summary: 'Old progress'}],
+    }))
+  }
+  assert.equal(deliverPending(f.pi, f.ctx, f.root), 26)
+  assert.deepEqual(received(f), [{...task, observed_at: 100}])
+})
+
+test('historical delivered events prevent older and identical observations from triggering turns', t => {
+  const f = fixture(t)
+  const task = f.event.updates[0]
+  queue(f, 'f', 120, [{...task, state: 'needs_review', summary: 'Newer result'}], join(f.inbox, 'delivered'))
+  assert.equal(deliverPending(f.pi, f.ctx, f.root), 1)
+  assert.equal(f.messages.length, 0)
+  queue(f, 'b', 130, [{...task, id: 'renamed-in-another-manifest', state: 'needs_review', summary: 'Newer result'}])
+  assert.equal(deliverPending(f.pi, f.ctx, f.root), 1)
+  assert.equal(f.messages.length, 0)
+  // The repeated state must still advance the watermark, so older blockers cannot replay.
+  queue(f, 'c', 125, [{...task, summary: 'Delayed blocker'}])
+  deliverPending(f.pi, f.ctx, f.root)
+  assert.equal(f.messages.length, 0)
+})
+
+test('a real recovery and a subsequent new blocker both reach the parent', t => {
+  const f = fixture(t)
+  const task = f.event.updates[0]
+  deliverPending(f.pi, f.ctx, f.root)
+  queue(f, 'b', 110, [{...task, state: 'running', summary: 'Resumed'}])
+  deliverPending(f.pi, f.ctx, f.root)
+  queue(f, 'c', 120, [task])
+  deliverPending(f.pi, f.ctx, f.root)
+  assert.deepEqual(received(f).map(item => item.state), ['blocked', 'running', 'blocked'])
+})
+
+test('task identity keeps separate artifacts distinct even when IDs match', t => {
+  const f = fixture(t)
+  queue(f, 'b', 110, [{...f.event.updates[0], artifacts: join(f.root, 'other')}])
+  deliverPending(f.pi, f.ctx, f.root)
+  assert.deepEqual(new Set(received(f).map(item => item.artifacts)), new Set([f.root, join(f.root, 'other')]))
+})
+
+test('bounded delivery preserves deferred tasks without repeating tasks in mixed events', t => {
+  const f = fixture(t)
+  const tasks = Array.from({length: 25}, (_, i) => ({...f.event.updates[0], artifacts: join(f.root, `task-${i}`)}))
+  queue(f, 'a', 100, tasks.map(item => ({...item, state: 'running', summary: 'Working'})))
+  queue(f, 'b', 110, tasks)
+  assert.equal(deliverPending(f.pi, f.ctx, f.root), 0)
+  assert.equal(received(f).length, 20)
+  assert.ok(f.messages.every(([, options]) => options.triggerTurn))
+  assert.equal(deliverPending(f.pi, f.ctx, f.root), 2)
+  assert.equal(received(f).length, 25)
+  assert.equal(new Set(received(f).map(item => item.artifacts)).size, 25)
+  assert.ok(received(f).every(item => item.state === 'blocked' && item.observed_at === 110))
+  assert.equal(deliverPending(f.pi, f.ctx, f.root), 0)
+})
+
+test('partial delivery retries only the unsent tasks after a send failure', t => {
+  const f = fixture(t)
+  const tasks = Array.from({length: 25}, (_, i) => ({...f.event.updates[0], artifacts: join(f.root, `task-${i}`)}))
+  queue(f, 'a', 100, tasks)
+  deliverPending(f.pi, f.ctx, f.root)
+  assert.throws(() => deliverPending({sendMessage() { throw new Error('retry later') }}, f.ctx, f.root), /retry later/)
+  deliverPending(f.pi, f.ctx, f.root)
+  assert.equal(received(f).length, 25)
+  assert.equal(new Set(received(f).map(item => item.artifacts)).size, 25)
+})
+
+test('missing timestamps fail visibly without sending or consuming pending updates', t => {
+  const f = fixture(t)
+  queue(f, 'a', undefined, f.event.updates)
+  assert.throws(() => deliverPending(f.pi, f.ctx, f.root), /invalid observation time/)
+  assert.equal(f.messages.length, 0)
+  assert.deepEqual(readdirSync(f.inbox), ['a'.repeat(32) + '.json'])
 })
 
 function monitorRenderer() {

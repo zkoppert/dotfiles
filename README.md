@@ -25,6 +25,8 @@ On macOS, `install.sh` installs `pi-subagent-monitor` and a user LaunchAgent. Th
 
 The monitor never sends macOS desktop notifications. A Pi extension delivers pending updates into the registered parent conversation when that conversation is idle. Existing sessions need `/reload` once after installation. Future sessions load the extension automatically.
 
+The extension keeps the newest queued observation for each task, based on observation time rather than random event filenames. It records delivery state so older or unchanged observations don't start another turn, including after reload. Each turn receives at most 20 task updates; remaining updates stay queued. Observations include timestamps, and the parent must not repeat results already covered in the conversation.
+
 The installer keeps one skill file under `~/.copilot/skills/subagent-monitor`. The `~/.agents/skills` entry links to that file, which prevents duplicate-name warnings in Pi.
 
 The watcher distinguishes blocked agents, inactive processes, stale activity, PR creation, and reported completion. It never treats process exit or PR creation as successful validation. Completion reports include an evidence path; the parent must verify that evidence.
