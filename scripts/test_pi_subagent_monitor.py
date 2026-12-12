@@ -93,6 +93,9 @@ class MonitorTests(unittest.TestCase):
         (self.artifacts / "agent-status.json").write_text("{")
         self.assertEqual(self.poll()[0]["state"], "monitor_error")
         self.assertEqual(len(self.events()), 1)
+        activity = monitor.load(self.state / "activity" / (monitor.digest(str(self.parent)) + ".json"))
+        self.assertEqual(activity["active_count"], 0)
+        self.assertEqual(activity["unknown_count"], 1)
 
     def test_real_process_becomes_stalled_then_stopped(self):
         process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", str(self.session)])
@@ -106,6 +109,53 @@ class MonitorTests(unittest.TestCase):
         process.terminate()
         process.wait(timeout=10)
         self.assertEqual(self.poll()[0]["state"], "stopped")
+
+    def test_activity_tracks_real_child_until_it_finishes_without_claiming_success(self):
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", str(self.session)])
+        self.addCleanup(self.stop_process, process)
+        items = json.loads(self.manifest.read_text())
+        items[0]["pid"] = process.pid
+        self.manifest.write_text(json.dumps(items))
+        self.register()
+        self.poll()
+        path = self.state / "activity" / (monitor.digest(str(self.parent)) + ".json")
+        self.assertEqual(monitor.load(path)["active_count"], 1)
+        self.assertEqual(monitor.load(path)["parent_session"], str(self.parent))
+        process.terminate()
+        process.wait(timeout=10)
+        self.poll()
+        activity = monitor.load(path)
+        self.assertEqual(activity["active_count"], 0)
+        self.assertNotIn("passed", activity)
+        self.assertNotIn("summary", activity)
+
+    def test_activity_deduplicates_task_artifacts_across_batches(self):
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", str(self.session)])
+        self.addCleanup(self.stop_process, process)
+        items = json.loads(self.manifest.read_text())
+        items[0]["pid"] = process.pid
+        self.manifest.write_text(json.dumps(items))
+        self.register()
+        other = self.root / "another-manifest.json"
+        other.write_text(self.manifest.read_text())
+        monitor.register(self.state, other, self.parent)
+        self.poll()
+        path = self.state / "activity" / (monitor.digest(str(self.parent)) + ".json")
+        self.assertEqual(monitor.load(path)["active_count"], 1)
+        monitor.report(self.artifacts, "needs_review", "Returned draft, not verified")
+        self.poll()
+        self.assertEqual(monitor.load(path)["active_count"], 0)
+
+    def test_activity_is_scoped_to_the_registered_parent(self):
+        self.register()
+        other = self.root / "other-parent.jsonl"
+        other.touch()
+        monitor.register(self.state, self.root / "launches.json", other)
+        self.poll()
+        self.assertFalse((self.state / "activity" / (monitor.digest(str(self.parent)) + ".json")).exists())
+        path = self.state / "activity" / (monitor.digest(str(other)) + ".json")
+        self.assertEqual(monitor.load(path)["parent_session"], str(other))
+        self.assertEqual(monitor.load(path)["active_count"], 0)
 
     def test_reused_process_identity_is_rejected(self):
         identity = {"pid": 12, "started": "old", "command": "original"}

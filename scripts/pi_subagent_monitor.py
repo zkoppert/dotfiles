@@ -198,7 +198,9 @@ def poll(root, *, now=None):
         store = load(root / "registry.json", {"batches": {}, "outbox": {}})
         registry, outbox = store["batches"], store["outbox"]
         all_items = []
+        activity = {}
         for batch_id, batch in registry.items():
+            counts = activity.setdefault(batch["parent_session"], {"active": set(), "unknown": set()})
             updates = []
             for task in batch["tasks"]:
                 try:
@@ -208,6 +210,10 @@ def poll(root, *, now=None):
                 item = {**observation, "id": task["id"], "name": task["name"],
                         "artifacts": task["artifacts"], "batch": batch_id}
                 all_items.append(item)
+                if observation["state"] in {"running", "stalled", "continuation_pending"}:
+                    counts["active"].add(task["artifacts"])
+                elif observation["state"] == "monitor_error":
+                    counts["unknown"].add(task["artifacts"])
                 if batch["snapshots"].get(task["id"]) != observation:
                     updates.append(item)
                     batch["snapshots"][task["id"]] = observation
@@ -218,6 +224,11 @@ def poll(root, *, now=None):
         # Persist pending updates before attempting inbox delivery.
         atomic_json(root / "registry.json", store)
         atomic_json(root / "status.json", all_items)
+        for parent, counts in activity.items():
+            atomic_json(root / "activity" / (digest(parent) + ".json"), {
+                "parent_session": parent, "observed_at": now, "active_count": len(counts["active"]),
+                "unknown_count": len(counts["unknown"]),
+            })
         for event_id, event in list(outbox.items()):
             if not event["inbox_delivered"]:
                 inbox = root / "inbox" / digest(event["parent_session"]) / f"{event_id}.json"
@@ -324,6 +335,7 @@ def main():
         elif args.command == "report":
             result = report(args.artifacts, args.state, args.summary, pr_url=args.pr_url, evidence=args.evidence,
                             validation=args.validation, ci=args.ci)
+            poll(root)
         else:
             result = install(args.home.expanduser().resolve(), root, bootstrap=not args.no_bootstrap)
         print(json.dumps(result, indent=2))

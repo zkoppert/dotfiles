@@ -32,7 +32,7 @@ The installer keeps one skill file in `~/.copilot/skills/subagent-monitor`. The 
 
 Do not create separate skill copies in these search paths.
 
-New sessions load the extension automatically. Existing sessions need `/reload` once after installation. Never claim chat delivery before verifying extension loading.
+New sessions load the extension automatically. Existing sessions need `/reload` once after installation. Never claim chat delivery before verifying extension loading. The extension also keeps Herdr working while the idle parent has active delegated work. Existing sessions need `/reload` to load an updated extension; external subagents keep running during that reload.
 
 Do not edit an active session file or open a second writer to deliver messages. Do not inject terminal keystrokes.
 
@@ -117,6 +117,8 @@ launchctl print "gui/$(id -u)/com.zkoppert.pi-subagent-monitor"
 ```
 
 State lives in `~/.local/state/pi-subagent-monitor`. Logs live in `~/Library/Logs/pi-subagent-monitor`.
+
+The watcher writes a small activity snapshot for each parent session. Herdr status uses those counts, not queued notification text or claimed task success. An idle indicator after delegated processes finish doesn't certify their output. Stale activity stays unknown. Parent turns and approval dialogs retain their own status.
 
 The watcher never sends desktop notifications. Session inbox files persist while Pi is closed and across watcher restarts.
 

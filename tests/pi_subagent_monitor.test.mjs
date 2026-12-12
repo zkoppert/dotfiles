@@ -4,7 +4,8 @@ import {mkdtempSync, mkdirSync, writeFileSync, readdirSync, rmSync} from 'node:f
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import test from 'node:test'
-import extension, {deliverPending} from '../.pi/extensions/subagent-monitor.ts'
+import {createServer} from 'node:net'
+import extension, {backgroundActivity, reportHerdrActivity, deliverPending} from '../.pi/extensions/subagent-monitor.ts'
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'subagent-extension-'))
@@ -228,10 +229,84 @@ test('unrecognized historical content uses Pi default rendering rather than disa
   }
 })
 
+function activity(f, count, observedAt = 100) {
+  const directory = join(f.root, 'activity')
+  mkdirSync(directory, {recursive: true})
+  const file = join(directory, createHash('sha256').update(f.session).digest('hex') + '.json')
+  writeFileSync(file, JSON.stringify({parent_session: f.session, observed_at: observedAt, active_count: count}))
+  return file
+}
+
+test('Herdr background state stays working until all tracked children finish', t => {
+  const f = fixture(t)
+  assert.equal(backgroundActivity(f.ctx, f.root, 100000), undefined)
+  activity(f, 2)
+  assert.deepEqual(backgroundActivity(f.ctx, f.root, 100000), {state: 'working', message: '2 subagents active'})
+  activity(f, 1)
+  assert.deepEqual(backgroundActivity(f.ctx, f.root, 100000), {state: 'working', message: '1 subagent active'})
+  activity(f, 0)
+  const finished = backgroundActivity(f.ctx, f.root, 100000)
+  assert.equal(finished.state, 'idle')
+  assert.match(finished.message, /results may need review/)
+  assert.doesNotMatch(finished.message, /success|passed|validated/)
+})
+
+test('stale or wrongly routed background state never becomes finished', t => {
+  const f = fixture(t)
+  const file = activity(f, 1)
+  assert.equal(backgroundActivity(f.ctx, f.root, 221000).state, 'unknown')
+  assert.equal(backgroundActivity(f.ctx, f.root, 1).state, 'unknown')
+  assert.equal(backgroundActivity({...f.ctx, mode: 'json'}, f.root, 100000), undefined)
+  writeFileSync(file, JSON.stringify({parent_session: '/other/session', observed_at: 100, active_count: 0}))
+  assert.throws(() => backgroundActivity(f.ctx, f.root, 100000), /Invalid subagent activity/)
+  activity(f, -1)
+  assert.throws(() => backgroundActivity(f.ctx, f.root, 100000), /Invalid subagent activity/)
+  writeFileSync(file, JSON.stringify({parent_session: f.session, observed_at: 100, active_count: 0, unknown_count: 1}))
+  assert.equal(backgroundActivity(f.ctx, f.root, 100000).state, 'unknown')
+})
+
+test('the Herdr bridge sends a session-bound request through a real Unix socket', async t => {
+  const f = fixture(t)
+  const socketPath = join(f.root, 'herdr.sock')
+  const requests = []
+  const server = createServer(socket => {
+    socket.once('data', data => {
+      requests.push(JSON.parse(String(data)))
+      socket.write('{"result":')
+      setImmediate(() => socket.end('{"type":"ok"}}\n'))
+    })
+  })
+  await new Promise(resolve => server.listen(socketPath, resolve))
+  t.after(() => new Promise(resolve => server.close(resolve)))
+  const env = {HERDR_ENV: '1', HERDR_SOCKET_PATH: socketPath, HERDR_PANE_ID: 'fixture-pane'}
+  assert.equal(await reportHerdrActivity(f.ctx, 'working', '1 subagent active', env), true)
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].method, 'pane.report_agent')
+  assert.deepEqual(requests[0].params, {
+    pane_id: 'fixture-pane', source: 'herdr:pi', agent: 'pi', agent_session_path: f.session,
+    state: 'working', message: '1 subagent active',
+  })
+  assert.equal(await reportHerdrActivity(f.ctx, 'idle', 'No running subagents; results may need review', env), true)
+  assert.equal(requests[1].params.state, 'idle')
+  assert.match(requests[1].params.message, /may need review/)
+  for (const ctx of [{...f.ctx, isIdle: () => false}, {...f.ctx, mode: 'json'}]) {
+    assert.equal(await reportHerdrActivity(ctx, 'idle', 'not sent', env), false)
+  }
+  assert.equal(await reportHerdrActivity(f.ctx, 'working', 'not sent', env, () => false), false)
+  assert.equal(requests.length, 2)
+})
+
+test('unavailable Herdr sockets fail without affecting delegated work', async t => {
+  const f = fixture(t)
+  assert.equal(await reportHerdrActivity(f.ctx, 'working', '1 subagent active', {
+    HERDR_ENV: '1', HERDR_SOCKET_PATH: join(f.root, 'missing.sock'), HERDR_PANE_ID: 'fixture-pane',
+  }), false)
+})
+
 test('the extension creates no timers until a TUI session starts and cleans up on shutdown', () => {
   const events = new Map()
   extension({on: (name, handler) => events.set(name, handler), registerMessageRenderer() {}})
-  assert.deepEqual([...events.keys()], ['session_start', 'session_shutdown'])
+  assert.deepEqual([...events.keys()], ['session_start', 'agent_settled', 'session_shutdown'])
   events.get('session_start')({}, {mode: 'json'})
   events.get('session_shutdown')()
 })

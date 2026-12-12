@@ -4,6 +4,7 @@ import {createHash} from 'node:crypto'
 import {existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync} from 'node:fs'
 import {homedir} from 'node:os'
 import {join} from 'node:path'
+import {createConnection} from 'node:net'
 
 const states = new Set(['running', 'blocked', 'needs_review', 'pr_opened', 'complete_reported', 'stalled', 'stopped', 'continuation_pending', 'monitor_error'])
 
@@ -89,6 +90,68 @@ export function deliverPending(pi: ExtensionAPI, ctx: ExtensionContext, root: st
   return consumed.length
 }
 
+export function backgroundActivity(ctx: ExtensionContext, root: string, now = Date.now()) {
+  const session = ctx.sessionManager.getSessionFile()
+  if (ctx.mode !== 'tui' || !session) return undefined
+  const file = join(root, 'activity', createHash('sha256').update(session).digest('hex') + '.json')
+  if (!existsSync(file)) return undefined
+  if (statSync(file).size > 65536) throw new Error('Subagent activity exceeds the size limit')
+  const value = JSON.parse(readFileSync(file, 'utf8'))
+  const unknown = value.unknown_count ?? 0
+  if (value.parent_session !== session || !Number.isInteger(value.active_count) || value.active_count < 0
+      || !Number.isInteger(unknown) || unknown < 0
+      || !Number.isFinite(value.observed_at)) throw new Error('Invalid subagent activity routing or counts')
+  if (now - value.observed_at * 1000 > 120_000 || value.observed_at * 1000 > now + 30_000) {
+    return {state: 'unknown', message: 'Subagent status needs refreshing'}
+  }
+  if (value.active_count > 0) {
+    return {state: 'working', message: `${value.active_count} subagent${value.active_count === 1 ? '' : 's'} active`}
+  }
+  return unknown > 0 ? {state: 'unknown', message: 'Subagent status unavailable'}
+    : {state: 'idle', message: 'No running subagents; results may need review'}
+}
+
+export function reportHerdrActivity(ctx: ExtensionContext, state: string, message: string,
+  env = process.env, mayReport = () => true): Promise<boolean> {
+  const session = ctx.sessionManager.getSessionFile()
+  if (env.HERDR_ENV !== '1' || !env.HERDR_SOCKET_PATH || !env.HERDR_PANE_ID
+      || ctx.mode !== 'tui' || !ctx.isIdle() || !session || !mayReport()) return Promise.resolve(false)
+  return new Promise(resolve => {
+    let done = false
+    let response = ''
+    const socket = createConnection(env.HERDR_SOCKET_PATH!)
+    const timer = setTimeout(() => finish(false), 1500)
+    timer.unref()
+    function finish(delivered: boolean) {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      socket.destroy()
+      resolve(delivered)
+    }
+    socket.on('error', () => finish(false))
+    socket.on('end', () => finish(false))
+    socket.on('connect', () => {
+      if (!ctx.isIdle() || ctx.sessionManager.getSessionFile() !== session || !mayReport()) return finish(false)
+      // Herdr's managed integration owns its sequence counter; this idle-only overlay doesn't advance it.
+      socket.write(JSON.stringify({id: `pi-subagents:${Date.now()}`, method: 'pane.report_agent', params: {
+        pane_id: env.HERDR_PANE_ID, source: 'herdr:pi', agent: 'pi', agent_session_path: session, state, message,
+      }}) + '\n')
+    })
+    socket.on('data', data => {
+      response += String(data)
+      if (response.length > 65536) return finish(false)
+      if (!response.includes('\n')) return
+      try {
+        const reply = JSON.parse(response.split('\n')[0])
+        finish(!reply.error && reply.result?.type === 'ok')
+      } catch {
+        finish(false)
+      }
+    })
+  })
+}
+
 export default function(pi: ExtensionAPI) {
   pi.registerMessageRenderer('subagent-monitor', (message, {expanded}, theme) => {
     if (expanded || typeof message.content !== 'string') return
@@ -119,27 +182,59 @@ export default function(pi: ExtensionAPI) {
   })
   let timer: ReturnType<typeof setInterval> | undefined
   let lastError = ''
+  let overlay = false
+  let reporting = false
+  let blocked = 0
+  let unsubscribe: (() => void) | undefined
+  let sync: (() => Promise<void>) | undefined
   const stop = () => {
     if (timer) clearInterval(timer)
     timer = undefined
+    unsubscribe?.()
+    unsubscribe = undefined
+    sync = undefined
+    overlay = false
+    blocked = 0
   }
   pi.on('session_start', (_event, ctx) => {
     stop()
     if (ctx.mode !== 'tui') return
     const root = join(homedir(), '.local/state/pi-subagent-monitor')
-    const poll = () => {
+    sync = async () => {
+      if (reporting || !ctx.isIdle() || blocked > 0) return
+      reporting = true
       try {
-        deliverPending(pi, ctx, root)
-        lastError = ''
-      } catch (error) {
-        const message = String(error)
-        if (message !== lastError) ctx.ui.notify(message, 'error')
-        lastError = message
+        const activity = backgroundActivity(ctx, root)
+        if (!activity && !overlay) return
+        const next = activity ?? {state: 'unknown', message: 'Subagent status unavailable'}
+        if (next.state !== 'idle' || overlay) {
+          if (await reportHerdrActivity(ctx, next.state, next.message, process.env,
+            () => blocked === 0 && sync !== undefined)) overlay = next.state !== 'idle'
+        }
+      } finally {
+        reporting = false
       }
+    }
+    unsubscribe = pi.events?.on('herdr:blocked', (data: any) => {
+      blocked = data?.active ? blocked + 1 : Math.max(0, blocked - 1)
+    })
+    const poll = () => {
+      void (async () => {
+        try {
+          await sync?.()
+          deliverPending(pi, ctx, root)
+          lastError = ''
+        } catch (error) {
+          const message = String(error)
+          if (message !== lastError) ctx.ui.notify(message, 'error')
+          lastError = message
+        }
+      })()
     }
     timer = setInterval(poll, 5000)
     timer.unref()
     poll()
   })
+  pi.on('agent_settled', async () => { await sync?.() })
   pi.on('session_shutdown', stop)
 }
