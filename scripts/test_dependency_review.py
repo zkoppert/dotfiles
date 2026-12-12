@@ -295,6 +295,44 @@ class EvidenceTests(unittest.TestCase):
             security.collect(self.api, "example/repo", pr)
         self.assertEqual(0, self.api.advisory_reads)
 
+    def test_only_an_exact_head_repair_receipt_maps_repaired_source_files(self):
+        self.api.files.append({**PATCH, "filename": "app.py"})
+        pr = {**PR, "changed_files": 2}
+        receipt = {
+            "head_sha": PR["head"]["sha"],
+            "base_sha": PR["base"]["sha"],
+            "original_head_sha": "e" * 40,
+            "paths": ["app.py"],
+        }
+        evidence = security.collect(self.api, "example/repo", pr, receipt)
+        self.assertEqual(["app.py"], evidence["repair"]["paths"])
+        self.assertEqual(
+            ["app.py", "uv.lock"],
+            sorted(item["path"] for item in evidence["consumer_patches"]),
+        )
+        self.assertGreater(self.api.advisory_reads, 0)
+        self.assertEqual(1, len(evidence["dependencies"][0]["patches"]))
+        with self.assertRaisesRegex(security.ReviewBlocked, "app.py"):
+            security.collect(self.api, "example/repo", pr)
+        for name, forged in (
+            ("other head", {**receipt, "head_sha": "f" * 40}),
+            ("other base", {**receipt, "base_sha": "f" * 40}),
+            ("manifest", {**receipt, "paths": ["app.py", "uv.lock"]}),
+            ("absent path", {**receipt, "paths": ["app.py", "x.py"]}),
+            ("empty", {**receipt, "paths": []}),
+        ):
+            with (
+                self.subTest(name),
+                self.assertRaises(security.ReviewBlocked) as caught,
+            ):
+                security.collect(self.api, "example/repo", pr, forged)
+            self.assertEqual("repair_unverified", caught.exception.code)
+        self.api.files.append({**PATCH, "filename": "Dockerfile"})
+        with self.assertRaisesRegex(security.ReviewBlocked, "Dockerfile"):
+            security.collect(
+                self.api, "example/repo", {**PR, "changed_files": 3}, receipt
+            )
+
     def test_exact_versions_and_commits_bind_complete_upstream_and_consumer_patches(
         self,
     ):

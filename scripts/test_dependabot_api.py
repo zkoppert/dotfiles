@@ -5,6 +5,7 @@ import base64
 import json
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -18,6 +19,47 @@ class ApiTests(unittest.TestCase):
         patcher = mock.patch.object(api.Path, "is_file", return_value=False)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def test_failed_job_log_parses_gh_axi_output_and_removes_the_saved_full_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            saved = Path(directory) / "gh-axi-logs-abc" / "run-1-job-9.log"
+            saved.parent.mkdir()
+            saved.write_text("full")
+            quoted = (
+                'run_log:\n  run: "9"\n  mode: log-failed\n'
+                '  output: "test\\tStep\\nAttributeError: old"\n'
+                f"  truncated: true\n  full_log: {saved}\n"
+            )
+            with mock.patch.object(
+                api,
+                "run_command",
+                return_value=subprocess.CompletedProcess([], 0, quoted, ""),
+            ) as run:
+                log = api.GitHub().failed_job_log("example/repo", 9)
+            self.assertEqual("test\tStep\nAttributeError: old", log)
+            self.assertFalse(saved.parent.exists())
+            self.assertEqual(
+                ["run", "view", "--job", "9", "--log-failed", "--repo", "example/repo"],
+                run.call_args.args[0][-7:],
+            )
+        plain = 'run_log:\n  run: "9"\n  output: short failure\n  truncated: false\n'
+        with mock.patch.object(
+            api,
+            "run_command",
+            return_value=subprocess.CompletedProcess([], 0, plain, ""),
+        ):
+            self.assertEqual("short failure", api.GitHub().failed_job_log("o/r", 9))
+        for result in (
+            subprocess.CompletedProcess([], 1, "", "HTTP 404"),
+            subprocess.CompletedProcess([], 0, "error: nope\n", ""),
+        ):
+            with (
+                mock.patch.object(api, "run_command", return_value=result),
+                self.assertRaises(api.AutomationError),
+            ):
+                api.GitHub().failed_job_log("o/r", 9)
+        with self.assertRaises(api.AutomationError):
+            api.GitHub().failed_job_log("o/r", "9; rm")
 
     def test_newest_first_statuses_preserve_current_failures_and_drop_old_results(self):
         statuses = [

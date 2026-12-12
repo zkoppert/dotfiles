@@ -32,7 +32,8 @@ Missing, invalid, or empty scope stops processing.
 - Only a successful merge response counts as a completed merge.
 
 Passing checks cannot prove compatibility that the tests don't cover.
-The runner doesn't edit code, close PRs, change release labels, or modify GitHub notifications or the todo repository.
+The runner doesn't close PRs, change release labels, or modify GitHub notifications or the todo repository.
+It edits code only through the optional repair lane below, which is off by default.
 Merge queues and unsupported merge policies remain exceptions; the runner doesn't bypass them.
 
 ## Review dependency security
@@ -117,6 +118,83 @@ Preparation installs Python dependencies and the GitHub CLI into the ignored `.d
 Scheduled runs use those installed executables without package resolution or CFS authentication.
 A missing runtime stops the worker and requests help. Preparation does not approve or merge updates.
 The standalone alert helper retains CFS-based CLI resolution when no prepared CLI exists.
+
+## Repair failed CI (optional)
+Some updates hold because the new dependency version breaks a test or a call site.
+The optional repair lane can fix that kind of failure, including a production compatibility change.
+It never approves or merges the repaired commit in the same scan.
+The repaired commit must get its own passing CI and a fresh full security review on a later scan.
+
+The lane is off by default. Add a `repair` section to the private configuration to opt in:
+
+```yaml
+repair:
+  enabled: false        # Set true only after a reviewed dry run.
+  max_attempts: 1       # Repairs for each PR, lifetime (1-2).
+  max_per_scan: 1       # Repairs that start in one scan (1-3).
+  repositories:         # Only these repositories are eligible; each must be in scope.
+    example-org/tools:
+      machine: basicLinux32gb
+      # Trusted commands. Include dependency installation, tests, lint, type checks, and build.
+      commands:
+        - python -m pip install -r requirements.txt
+        - python -m pytest
+        - python -m ruff check .
+      # devcontainer_path: .devcontainer/devcontainer.json  # Optional; read from the base branch.
+```
+
+### When does a PR enter the lane?
+A PR enters the lane only when the runner would otherwise hold it with `CI checks failing`.
+All earlier gates still apply first: identity, scope, human activity, prereleases, and the stale-base rebase.
+Pending, absent, or inconsistent checks don't enter the lane.
+The lane then requires all of these:
+- Every failed check is a completed GitHub Actions job on the current head, with no more than three failed jobs.
+- No commit status is failing or pending, and every other check passed or was neutral or skipped.
+- Every commit on the branch is from Dependabot or is an earlier repair with a valid receipt.
+- The update isn't a GitHub Actions update.
+- The PR has no unresolved attempt, no earlier attempt for this head, and attempts left.
+
+### How does a repair work?
+1. The lane records the attempt in an owner-only file under `~/Library/Application Support/dependabot-automerge/repairs` before any model, cloud, or write work.
+2. It collects fresh dependency evidence and advisories and the failed-step log tails, limited to 20,000 characters for each job.
+   It also reads up to eight source files that the logs name from the exact head.
+3. A tool-free author model proposes complete file contents. It gets no credentials, tools, or repository access.
+4. Deterministic rules reject the proposal unless it changes production code and adds a regression test. Existing test files must be append-only. Edits to workflows, dev containers, manifests, lockfiles, lint, test, or coverage configuration, and dotfiles are rejected. Added lines must not skip tests or suppress checks.
+5. Three fresh, tool-free reviewers on distinct non-Gemini models must each approve the cause, the regression test, and unchanged safeguards. The author model is not one of them. A failure or disagreement holds.
+6. The lane creates unreferenced Git blob, tree, and commit objects through the API. The branch doesn't change yet.
+7. A new Codespace starts from the base branch configuration, not from the PR. It fetches the exact head, writes the edits, and requires the same tree as the candidate commit. It runs each configured command without the Codespace's `GITHUB_TOKEN`. The lane deletes the Codespace afterward.
+8. The lane fetches the PR again. The head, base, open state, failed-check evidence, custody, and human-activity checks must not change.
+9. The lane saves the receipt, then updates the branch with a non-forced reference update. It never retries this write.
+
+The receipt binds the candidate commit, tree, base, original head, paths, reviewers, review hash, checks, and dependency evidence hash.
+On later scans, the runner trusts a receipt only when GitHub's head commit matches it.
+The tree must be the same, and the original head must be the only parent.
+Only then can the repaired paths enter the consumer diff for the full security review.
+The review still requires complete upstream evidence and fresh advisories, and the receipt is not a security verdict.
+Ordinary PRs, forged receipts, and stale receipts get no exemption.
+
+### What makes the lane hold?
+Unsupported CI, custody problems, missing evidence, and an exhausted budget hold the PR.
+An author decline, an edit-policy violation, a reviewer hold, a failed check, and a PR change also hold it.
+Help alerts use fixed text. Model output and logs stay in the private local report and repair records.
+A crash or a lost branch-update response leaves the attempt unresolved, and later scans hold instead of repeating work.
+To recover, inspect the branch. Then remove that PR's record in the repairs directory only after you confirm the outcome.
+A repaired branch that falls behind its base holds for a manual rebase, because a Dependabot rebase would discard the repair.
+
+### Profiles and limitations
+The lane always uses the strict safeguards: three independent reviewers and change-relevant checks before the branch changes.
+It applies them to every target, so no repository profile can lower them.
+The Codespace isn't a sandbox. Repository and dependency code can reach the Codespace's repository-scoped Git credentials and the network.
+Configure only repositories where that exposure is acceptable, and keep `--default-permissions`.
+The lane doesn't add a `Signed-off-by` trailer. Repositories that require one hold after the repair.
+Large or cross-cutting changes, Action updates, generated code, and failures outside Actions jobs aren't supported.
+
+### Activate and roll back
+1. Grant the Codespace scope with `gh auth refresh -s codespace` for the account that runs the job.
+2. Add the `repair` section with `enabled: false`, then run `bin/triage-dependabot --dry-run`.
+3. With repair enabled, a dry run reports eligible PRs as `repair.eligible`. It doesn't call models, create Codespaces, write to GitHub, or spend attempts.
+4. After approval, set `repair.enabled: true` for one repository.
+5. Set `repair.enabled: false` to roll back. Repaired heads then hold at the security review, because their extra files are unmapped.
 
 ## Recover failed lookups
 A failed API command or timeout gets up to three attempts for `GET` requests only.

@@ -142,6 +142,28 @@ class ConfigTests(unittest.TestCase):
             with self.subTest(content=content), self.assertRaises(bot.AutomationError):
                 self.load(content)
 
+    def test_repair_settings_are_optional_off_and_inside_scan_scope(self):
+        config = self.load("enabled: true\norganizations: [example]\n")
+        self.assertFalse(config["repair"]["enabled"])
+        config = self.load(
+            "enabled: true\norganizations: [example]\nrepair:\n  enabled: true\n"
+            "  repositories:\n    Example/Tools:\n      machine: basicLinux32gb\n"
+            "      commands: [make test]\n"
+        )
+        self.assertEqual(
+            ["make test"], config["repair"]["repositories"][REPO]["commands"]
+        )
+        for content in (
+            "enabled: true\norganizations: [example]\nrepair:\n  enabled: 1\n",
+            (
+                "enabled: true\norganizations: [example]\n"
+                "exclude_repositories: [example/tools]\n"
+                "repair:\n  repositories:\n    example/tools: {machine: m, commands: [t]}\n"
+            ),
+        ):
+            with self.subTest(content=content), self.assertRaises(bot.AutomationError):
+                self.load(content)
+
     def test_discovery_includes_exact_repos_and_filters_archived_and_foreign(self):
         client = mock.Mock()
         client.pages.return_value = [
@@ -839,6 +861,117 @@ class SafetyTests(unittest.TestCase):
         with self.assertRaises(bot.AutomationError):
             bot.handle(self.client, CONFIG, "other/unlisted", 7, "operator", False)
         self.assertEqual([], self.client.writes)
+
+
+class FakeLane:
+    """Match dependabot_repair.Lane's worker-facing methods."""
+
+    def __init__(self, update=None, receipt=None, repaired=False):
+        self.update = update
+        self.receipt_value = receipt
+        self.repaired_value = repaired
+        self.attempts = []
+
+    def attempt(self, client, repo, pr, recheck):
+        self.attempts.append((pr["head"]["sha"], recheck(copy.deepcopy(pr))))
+        return copy.deepcopy(self.update)
+
+    def receipt(self, client, repo, pr):
+        return self.receipt_value
+
+    def repaired(self, repo, pr):
+        return self.repaired_value
+
+
+class RepairRoutingTests(unittest.TestCase):
+    def setUp(self):
+        self.client = FakeGitHub()
+        self.client.checks[0]["conclusion"] = "failure"
+        self.calls = []
+
+        def review(client, repo, pr, **kwargs):
+            self.calls.append(kwargs)
+            context = bot.collect_ci_context(client, repo, pr["head"]["sha"])
+            return {
+                "decision": "allow",
+                "summary": "Reviewed",
+                "evidence": {"consumer_context": context, "dependencies": []},
+            }
+
+        patcher = mock.patch.object(bot, "review", side_effect=review)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def handle(self, lane, dry_run=False):
+        return bot.handle(self.client, CONFIG, REPO, 7, "operator", dry_run, lane)
+
+    def test_failed_ci_enters_repair_only_after_existing_gates(self):
+        held = {"action": "hold", "reason": "automatic repair held: x"}
+        lane = FakeLane(held)
+        result = self.handle(lane)
+        self.assertEqual(
+            ("hold", "automatic repair held: x"), (result["action"], result["reason"])
+        )
+        self.assertEqual([("abc123", True)], lane.attempts)
+        self.assertEqual([], self.client.writes)
+        self.assertEqual([], self.calls)
+        for change in (
+            lambda: self.client.checks[0].update(conclusion=None, status="in_progress"),
+            lambda: self.client.comments.append(
+                {"user": {"login": "reviewer", "type": "User"}, "body": "wait"}
+            ),
+            lambda: setattr(self.client, "comparison_base", "older-base"),
+        ):
+            self.setUp()
+            change()
+            lane = FakeLane(held)
+            self.assertNotEqual("automatic repair held: x", self.handle(lane)["reason"])
+            self.assertEqual([], lane.attempts)
+
+    def test_unconfigured_repair_keeps_the_existing_failed_ci_hold(self):
+        result = self.handle(FakeLane(None))
+        self.assertEqual(
+            ("hold", "CI checks failing"), (result["action"], result["reason"])
+        )
+
+    def test_published_repair_is_never_approved_or_merged_in_the_same_pass(self):
+        lane = FakeLane({"action": "repaired", "reason": "repair published"})
+        self.assertEqual("repaired", self.handle(lane)["action"])
+        self.assertEqual([], self.client.writes)
+        self.assertEqual([], self.calls)
+
+    def test_repaired_head_needs_fresh_full_review_and_its_own_passing_ci(self):
+        receipt = {"head_sha": "abc123", "paths": ["src/app.py"]}
+        lane = FakeLane(receipt=receipt, repaired=True)
+        self.assertEqual("CI checks failing", self.handle(lane)["reason"])
+        self.client.checks[0]["conclusion"] = "success"
+        result = self.handle(lane)
+        self.assertEqual("merged", result["action"])
+        self.assertEqual([{"repair": receipt}], self.calls)
+        self.calls.clear()
+        self.handle(FakeLane())
+        self.assertEqual([{}], self.calls)
+
+    def test_repaired_branch_on_an_old_base_is_not_handed_back_to_dependabot(self):
+        self.client.comparison_base = "older-base"
+        result = self.handle(FakeLane(repaired=True))
+        self.assertEqual(
+            ("hold", "repaired branch needs a manual rebase"),
+            (result["action"], result["reason"]),
+        )
+        self.assertEqual([], self.client.writes)
+        self.assertEqual("rebase", self.handle(FakeLane())["action"])
+
+    def test_scan_creates_the_repair_lane_only_when_enabled(self):
+        self.client.pages = mock.Mock(side_effect=[[], []])
+        self.client.request = mock.Mock(return_value={"login": "operator"})
+        config = {**CONFIG, "repair": bot.dependabot_repair.parse_settings(None)}
+        with mock.patch.object(bot.dependabot_repair, "Lane") as lane:
+            bot.scan(self.client, {**config, "organizations": []}, False)
+            lane.assert_not_called()
+            config["repair"]["enabled"] = True
+            bot.scan(self.client, {**config, "organizations": []}, True)
+        lane.assert_called_once_with(config["repair"], True)
 
 
 class ClientTests(unittest.TestCase):

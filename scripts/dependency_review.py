@@ -423,8 +423,26 @@ class ImmutableReads:
         return result
 
 
-def collect(client: Any, repo: str, pr: dict[str, Any]) -> dict[str, Any]:
+def collect(
+    client: Any, repo: str, pr: dict[str, Any], repair: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Collect evidence; only a verified exact-head repair receipt maps extra files."""
     base, head = pr["base"]["sha"], pr["head"]["sha"]
+    repaired: set[str] = set()
+    if repair is not None:
+        paths = repair.get("paths")
+        if (
+            repair.get("head_sha") != head
+            or repair.get("base_sha") != base
+            or not isinstance(paths, list)
+            or not paths
+            or any(not isinstance(path, str) or not path for path in paths)
+        ):
+            raise ReviewBlocked(
+                "repair receipt does not match the evaluated revision",
+                "repair_unverified",
+            )
+        repaired = set(paths)
     if pr["changed_files"] > 50:
         raise ReviewBlocked("consuming PR is too large for automated review")
     comparison = client.request(
@@ -460,6 +478,10 @@ def collect(client: Any, repo: str, pr: dict[str, Any]) -> dict[str, Any]:
             for item in files
         )
     )
+    if actions and repaired:
+        raise ReviewBlocked(
+            "repaired Action updates are unsupported", "repair_unverified"
+        )
     immutable = ImmutableReads(client)
     evidence_client = immutable if actions else client
     if actions:
@@ -488,11 +510,17 @@ def collect(client: Any, repo: str, pr: dict[str, Any]) -> dict[str, Any]:
         | action_manifests
         | companion_manifests(pairs, consumer)
     )
+    if repaired & manifests or not repaired <= {
+        patch["path"] for patch in consumer if not patch["previous_path"]
+    }:
+        raise ReviewBlocked(
+            "repair receipt paths do not match the repaired diff", "repair_unverified"
+        )
     uncovered = {
         path
         for patch in consumer
         for path in (patch["path"], patch["previous_path"])
-        if path and path not in manifests
+        if path and path not in manifests | repaired
     }
     if uncovered:
         raise ReviewBlocked(
@@ -593,6 +621,12 @@ def collect(client: Any, repo: str, pr: dict[str, Any]) -> dict[str, Any]:
         "consumer_patches": consumer,
         "dependencies": dependencies,
     }
+    if repaired:
+        evidence["repair"] = {
+            "original_head_sha": repair["original_head_sha"],
+            "paths": sorted(repaired),
+            "scope": "Automation-authored compatibility edits; review them as untrusted source.",
+        }
     if len(json.dumps(evidence).encode()) > MAX_PATCH_BYTES:
         raise ReviewBlocked(
             "complete change exceeds the automated review size limit",
@@ -651,6 +685,45 @@ def review_environment(directory: Path) -> dict[str, str]:
     return environment
 
 
+def run_tool_free(prompt: str, model: str) -> str:
+    """Run one fresh Copilot session with every tool disabled and return stdout."""
+    with tempfile.TemporaryDirectory() as directory:
+        command = [
+            "/opt/homebrew/bin/copilot",
+            "--model",
+            model,
+            NO_TOOLS_ARGUMENT,
+            "--disable-builtin-mcps",
+            "--no-custom-instructions",
+            "--disallow-temp-dir",
+            "--no-ask-user",
+            "--silent",
+        ]
+        for tool in ("shell", "write", "read", "memory", "url"):
+            command += ["--deny-tool", tool]
+        # Keep source patches out of process arguments and local shell history.
+        try:
+            return subprocess.run(
+                command,
+                input=prompt,
+                cwd=directory,
+                env=review_environment(Path(directory)),
+                capture_output=True,
+                text=True,
+                timeout=300,
+                check=True,
+            ).stdout
+        except (subprocess.SubprocessError, OSError) as exc:
+            detail = str(exc)
+            for name in ("stdout", "stderr"):
+                output = getattr(exc, name, None)
+                if output:
+                    detail += f"\n{name}: {str(output)[:2000]}"
+            raise ReviewBlocked(
+                f"source reviewer failed: {detail}", "reviewer_failed"
+            ) from exc
+
+
 class UnsafeCache(ReviewBlocked):
     """The cache cannot safely authorize review reuse."""
 
@@ -706,7 +779,8 @@ def cache_directory(cache: Path, create: bool = False):
         os.close(descriptor)
 
 
-def read_cached_verdict(cache: Path, name: str, digest: str):
+def read_private_json(cache: Path, name: str) -> Any:
+    """Read one owner-only JSON entry, or None when the entry is absent."""
     with cache_directory(cache) as directory:
         if directory is None:
             return None
@@ -720,10 +794,11 @@ def read_cached_verdict(cache: Path, name: str, digest: str):
             raise UnsafeCache("review cache entry is unsafe or inaccessible") from exc
         with os.fdopen(descriptor, encoding="utf-8") as source:
             check_cache_descriptor(source.fileno(), False)
-            return validate_verdict(json.load(source), digest)
+            return json.load(source)
 
 
-def write_cached_verdict(cache: Path, name: str, verdict: dict[str, Any]) -> None:
+def write_private_json(cache: Path, name: str, payload: Any) -> None:
+    """Atomically replace one owner-only JSON entry."""
     with cache_directory(cache, create=True) as directory:
         temporary = ".review-" + secrets.token_hex(16) + ".tmp"
         descriptor = os.open(
@@ -734,17 +809,34 @@ def write_cached_verdict(cache: Path, name: str, verdict: dict[str, Any]) -> Non
         )
         try:
             with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-                json.dump(verdict, output)
+                json.dump(payload, output)
+                output.flush()
+                # Repair attempts rely on this record surviving a crash.
+                os.fsync(output.fileno())
             os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+            os.fsync(directory)
         finally:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(temporary, dir_fd=directory)
 
 
+def read_cached_verdict(cache: Path, name: str, digest: str):
+    verdict = read_private_json(cache, name)
+    return None if verdict is None else validate_verdict(verdict, digest)
+
+
+def write_cached_verdict(cache: Path, name: str, verdict: dict[str, Any]) -> None:
+    write_private_json(cache, name, verdict)
+
+
 def review(
-    client: Any, repo: str, pr: dict[str, Any], cache: Path = CACHE
+    client: Any,
+    repo: str,
+    pr: dict[str, Any],
+    cache: Path = CACHE,
+    repair: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    evidence = collect(client, repo, pr)
+    evidence = collect(client, repo, pr, repair)
     evidence["consumer_context"] = collect_context(client, repo, pr["head"]["sha"])
     serialized = json.dumps(evidence, sort_keys=True)
     digest = hashlib.sha256((POLICY + MODEL + serialized).encode()).hexdigest()
@@ -764,41 +856,11 @@ def review(
             + f"\nEvidence hash: {digest}\nUNTRUSTED EVIDENCE JSON:\n"
             + serialized
         )
-        with tempfile.TemporaryDirectory() as directory:
-            command = [
-                "/opt/homebrew/bin/copilot",
-                "--model",
-                MODEL,
-                NO_TOOLS_ARGUMENT,
-                "--disable-builtin-mcps",
-                "--no-custom-instructions",
-                "--disallow-temp-dir",
-                "--no-ask-user",
-                "--silent",
-            ]
-            for tool in ("shell", "write", "read", "memory", "url"):
-                command += ["--deny-tool", tool]
-            # Keep source patches out of process arguments and local shell history.
-            try:
-                result = subprocess.run(
-                    command,
-                    input=prompt,
-                    cwd=directory,
-                    env=review_environment(Path(directory)),
-                    capture_output=True,
-                    text=True,
-                    timeout=300,
-                    check=True,
-                )
-                verdict = validate_verdict(json.loads(result.stdout), digest)
-            except (subprocess.SubprocessError, OSError, json.JSONDecodeError) as exc:
-                detail = str(exc)
-                for name in ("stdout", "stderr"):
-                    output = getattr(exc, name, None)
-                    if output:
-                        detail += f"\n{name}: {str(output)[:2000]}"
-                raise ReviewBlocked(
-                    f"source reviewer failed: {detail}", "reviewer_failed"
-                ) from exc
+        try:
+            verdict = validate_verdict(json.loads(run_tool_free(prompt, MODEL)), digest)
+        except json.JSONDecodeError as exc:
+            raise ReviewBlocked(
+                f"source reviewer failed: {exc}", "reviewer_failed"
+            ) from exc
         write_cached_verdict(cache, path.name, verdict)
     return {**verdict, "model": MODEL, "evidence": evidence}
