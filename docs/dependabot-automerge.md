@@ -32,7 +32,8 @@ Missing, invalid, or empty scope stops processing.
 - Only a successful merge response counts as a completed merge.
 
 Passing checks cannot prove compatibility that the tests don't cover.
-The runner doesn't edit code, close PRs, change release labels, or modify GitHub notifications or the todo repository.
+The runner doesn't close PRs, change release labels, or modify GitHub notifications or the todo repository.
+It edits code only through the optional repair lane below, which is off by default.
 Merge queues and unsupported merge policies remain exceptions; the runner doesn't bypass them.
 
 ## Review dependency security
@@ -117,6 +118,250 @@ Preparation installs Python dependencies and the GitHub CLI into the ignored `.d
 Scheduled runs use those installed executables without package resolution or CFS authentication.
 A missing runtime stops the worker and requests help. Preparation does not approve or merge updates.
 The standalone alert helper retains CFS-based CLI resolution when no prepared CLI exists.
+
+## Repair failed CI (optional)
+Some updates hold because the new dependency version breaks a test or a call site.
+The optional repair lane can fix that kind of failure, including a production compatibility change.
+Every repair goes through the strict change workflow: plan review, code review, tests, demo, and PR-description review.
+It never approves or merges the repaired commit in the same scan.
+The repaired commit must get its own passing CI and a fresh full security review on a later scan.
+
+The lane is off by default. Add a `repair` section to the private configuration to opt in:
+
+```yaml
+repair:
+  enabled: false        # Set true only after a reviewed dry run.
+  max_per_scan: 1       # Repairs that start in one scan (1-3). Each PR gets one attempt.
+  repositories:         # Only these repositories are eligible; each must be in scope.
+    example-org/tools:
+      machine: basicLinux32gb
+      # Required. An operator-owned local clone. Publication leases a Treehouse slot from it.
+      checkout: /Users/example/repos/tools
+      # Trusted, operator-built image. The digest pin is required. Without
+      # `packages`, it must already contain the updated dependency.
+      image: ghcr.io/example-org/ci-python@sha256:<64 hex characters>
+      # Required (1-8). Runs offline against read-only source. Cover tests, lint, type checks, and build.
+      commands:
+        - python -m pytest -p no:cacheprovider
+        - python -m ruff check --no-cache .
+      # Required. {tests} becomes the new regression test files and {report} the JUnit XML path.
+      regression: python -m pytest -p no:cacheprovider --junitxml={report} {tests}
+      # Optional. Supplies the updated Python packages as an offline bundle.
+      packages:
+        format: pip-requirements-hashes
+        lock: requirements.txt   # Hash-pinned lock at the PR head.
+        python: "3.13"           # The image's Python version.
+```
+
+Validation never uses the network.
+Without `packages`, build and push the image yourself, then update its digest when Dependabot proposes a new version.
+The lane has no `setup` or `devcontainer_path` settings, and it rejects them.
+
+### Supply updated Python packages (optional)
+Rebuilding the image for every update is slow. With `packages`, the image needs only Python, pip, and the test tools.
+The lane then gives every container the exact upgraded packages from the PR's lock, without network access.
+
+The lock must be a complete, hash-pinned pip requirements file:
+
+```text
+demo-lib==2.0 \
+    --hash=sha256:<64 hex characters>
+helper==1.0 \
+    --hash=sha256:<64 hex characters>
+```
+
+1. The lane reads the lock at the exact PR head. Every line must be `name==version` with at least one `--hash=sha256:`.
+   It rejects options such as `--index-url`, URLs, `@` references, paths, extras, environment markers, and duplicates.
+   The lane makes no attempt and downloads nothing for a lock that it rejects.
+2. After the execution gate allows the update, every dependency in the evidence must be a pip package that the lock pins at its new version.
+3. The worker runs `gh cfs -- pip download` against the fixed GitHub Central Feed Services (CFS) Python feed.
+   It uses `--only-binary=:all:`, `--no-deps`, `--require-hashes`, and the `any` platform. It never installs, builds, or imports a package.
+   pip gets a minimal environment with no GitHub token and no pip configuration. The lock file itself never reaches pip; the lane writes a sanitized copy.
+4. The worker inspects each wheel without extracting it. The file must be a pure `py3-none-any` or `py2.py3-none-any` wheel.
+   The name, version, SHA-256, `WHEEL` tags, `Root-Is-Purelib`, and `METADATA` must match the lock, and every member path must be safe.
+5. The bundle manifest records the lock blob, Python version, feed, every wheel hash and size, and the install command. Its SHA-256 digest binds the attempt.
+   The plan and code reviewers see the manifest. The bundle reaches the Codespace as data, and the supervisor checks every file hash there before use.
+6. Every container mounts the bundle read-only, installs it with `pip install --no-index --require-hashes` into its own temporary directory, and checks each version.
+   This happens in the baseline, check, regression, and probe phases, and again in the `pr-marker run-tests` session. A failed install exits with status 125, which can never pass as the probe's expected failure.
+   Commands must use the image's `python3` without `-I` or `-E`, because the bundle reaches them through `PYTHONPATH`.
+
+Limits: 200 requirements, 16 MiB for each wheel, 32 MiB for the bundle, and a 600-second download.
+Each wheel can have 5,000 archive members and 512 MiB of unpacked content.
+The worker needs `gh` with the CFS extension and an authenticated Azure CLI session, plus `/opt/homebrew/bin/pip` or another `pip` on the fixed tool path.
+A missing tool, an unavailable feed, or a missing wheel holds with `packages_unavailable`. A hash mismatch holds with `packages_rejected`.
+An update that isn't in the lock, or a lock that's absent, holds with `packages_unsupported`. A failed offline install holds with `packages_failed`.
+Remove the `packages` key to roll back to the image-only mode.
+
+### Supply packages from a uv lock (optional)
+Projects that lock with uv can use `format: uv-lock`. The lane lets uv itself project the lock, so it never guesses marker or group rules.
+Name the exact Linux target of the validation image, because the wheels are chosen for that target and not for the worker's Mac:
+
+```yaml
+      packages:
+        format: uv-lock
+        lock: uv.lock          # pyproject.toml must sit in the same directory.
+        python: "3.13.18"      # The image's full Python version.
+        machine: x86_64        # x86_64 or aarch64, matching the Codespace architecture.
+        glibc: "2.41"          # The image's glibc version.
+        groups: [dev]          # Dependency groups that the commands need. Use [] for none.
+```
+
+Read the target from the image itself: `docker run --rm --network none --entrypoint python3 IMAGE -c "import platform; print(platform.python_version(), platform.machine(), platform.libc_ver())"`.
+
+1. The lane reads `uv.lock` and `pyproject.toml` at the exact PR head. Before uv runs, it rejects a project with `build-system`, any `tool.uv` table, dynamic metadata, or an undeclared group.
+   The lock must have one virtual project root, and every other package must come from the PyPI registry. Git, URL, path, directory, and editable sources, other indexes, workspace manifests, and lock options hold.
+2. The worker copies only those two files into a fresh private directory. It runs `uv export --locked --offline --no-config --no-python-downloads --format pylock.toml --no-default-groups` with the configured groups.
+   uv gets an empty environment with no network, no configuration, and no credentials, and runs no build. A lock that doesn't match the project holds. The lock must not change.
+3. The lane evaluates each exported marker against the configured target, with every marker value fixed. Markers on the kernel release, kernel version, or extras hold, and two entries for one package hold.
+4. For each selected package, the lane chooses the most specific wheel whose tags the target supports. The tag list matches the pinned image's `sys_tags()` for that Python, architecture, and glibc.
+   The wheel needs a SHA-256 and a size, a `files.pythonhosted.org` URL, and a name and version that match the entry. A package with only a source distribution holds with `packages_unsupported`.
+5. The worker downloads each chosen wheel through `gh cfs -- pip download` with `--no-deps`, `--require-hashes`, and only that wheel's own ABI and platform. It then checks the exact file name, size, hash, and `WHEEL` tags.
+6. The manifest also binds the project blob, the lock blob, the groups, the full target, the uv version, the export digest, and every chosen file.
+   After the offline install and before any command, each container checks its Python version, architecture, and glibc against the target.
+   It also checks that the image supports a tag of every wheel and that its own markers select the same packages. A mismatch exits with status 125.
+
+Limits: 32 MiB for each wheel, 96 MiB for the bundle, a 120-second export, and a 900-second download.
+Each wheel can have 20,000 archive members and 512 MiB of unpacked content.
+The lane uses `/opt/homebrew/bin/uv` or another `uv` on the fixed tool path, and the `packaging` library from the job's runtime. Without them it holds with `packages_unavailable`.
+The lane also blocks repairs that edit `pyproject.toml` or the lock.
+
+### When does a PR enter the lane?
+A PR enters the lane only when the runner would otherwise hold it with `CI checks failing`.
+All earlier gates still apply first: identity, scope, human activity, prereleases, and the stale-base rebase.
+Pending, absent, or inconsistent checks don't enter the lane.
+The lane then requires all of these:
+- Each failed check is a completed GitHub Actions job on the current head. No more than three jobs fail.
+- The PR head branch is in the target repository, not a fork.
+- Every commit status passed, and every other check passed or was neutral or skipped.
+- Every commit on the branch is from Dependabot.
+- The repository has no `.no-mistakes.yaml` file and no local native pipeline gate. Native pipelines keep custody, so the lane holds.
+- The PR has never had a repair attempt. The lane makes at most one attempt for each PR.
+- The operator checkout's `origin` has exactly one fetch URL and one push URL, both for the target repository.
+- The operator checkout has no repository-local hooks, filters, or includes.
+- The base branch defines no dev container (`.devcontainer.json` or `.devcontainer/**/devcontainer.json`).
+
+The last two checks run before the lane spends the attempt, so a configuration problem holds without using it.
+
+The lane records the repository quality profile but doesn't relax anything for it.
+A `relaxed`, `standard`, missing, or unknown profile gets the same strict gates.
+
+### How does a repair work?
+1. The lane takes an owner-only lock for the PR and records the attempt before any model, cloud, or write work.
+   Two workers with different report paths share the same lock and the same attempt record.
+2. It saves the failed jobs (check-run ID, name, suite, and workflow file path) and the full expected CI inventory.
+   The inventory binds each check run to its name, app, and workflow file path, and each status context to the account that created it.
+3. A tool-free **execution gate** reviews the complete dependency evidence: upstream patches, consumer patches, and fresh advisories.
+   It decides only whether the update may run in a disposable container. Its verdict word is `execute`, and it uses its own policy and cache namespace.
+   It can't serve as a merge approval. Incomplete evidence or any decision other than `execute` holds.
+4. It collects failed-step log tails, limited to 20,000 characters for each job, and up to eight source files that the logs name.
+5. A tool-free author model proposes complete file contents. It gets no credentials, tools, or repository access.
+6. Deterministic rules check the proposal:
+   - Production edits must change supplied files with a supported source extension.
+   - The proposal must add at least one new test file with a name that a test runner discovers, in an existing directory.
+   - Existing test files, including `tests.py`, can't change.
+   - Hidden paths, build and CI files, manifests, lockfiles, test helpers such as `conftest.py`, and configuration files are rejected.
+   - New lines can't skip tests or suppress checks.
+7. Three fresh, tool-free reviewers on distinct non-Gemini models review the plan: the cause, the regression test, the validation commands, and unchanged safeguards.
+   The author model isn't one of them. A failure or disagreement holds.
+8. A new Codespace starts from the base branch, not from the PR, with `--default-permissions`.
+   Before the lane relies on it, `gh codespace view` must report the target repository, no prebuild, and an empty dev container path.
+   The base branch tip must also be unchanged since the pre-attempt check.
+   The lane copies the release's own `bin/pr-marker`, `scripts/repo_guards.py`, test-quality checker, and demo scaffold into a separate directory. It never runs a candidate copy of them.
+9. A trusted supervisor script fetches the exact head and builds the candidate tree from the reviewed edits. It runs each phase in a disposable Docker container.
+   Containers use `--read-only`, `--cap-drop ALL`, `no-new-privileges`, a nobody user, and `--pull never` after one pull of the pinned image.
+   They get no Codespace environment, home directory, Git credentials, or Docker socket.
+   Every container runs with `--network none` and a read-only `/src`.
+   - Each configured command first runs on the original head plus only the production edits. All must pass there, so a new test file can't hide a failure by patching code at import time.
+   - Each command then runs on the full candidate, and the regression command runs on it with a writable `/report`.
+   - A probe runs the regression command against the original head plus only the new tests. It must exit with a status from 1 to 124.
+   - The release's own JUnit judge reads both reports outside the container. The same testcases must all pass on the candidate. On the probe, at least one must fail and none may error or skip.
+     A probe failure that names an import, name, syntax, or collection error doesn't count, because it doesn't show that the test exercised the production change.
+   - Reviewers and holds see the bounded regression output, with the judgement last.
+   - After each phase the supervisor hashes the exported source again. Any change holds with `candidate_changed`.
+10. Only after the checks pass does the supervisor create the commit. It has the authenticated account as author and committer, an attempt marker, a `Signed-off-by` trailer, and the Copilot `Co-authored-by` trailer.
+    The supervisor checks the commit out on a new local branch and runs the real test-quality checker against the original head.
+11. Three fresh code reviewers judge the committed diff with the test-quality result. Three more judge whether the unchanged PR title and description stay accurate.
+    The lane never rewrites the description. An inaccurate description holds.
+12. The supervisor writes the five strict markers with the real `pr-marker` tool:
+    - `plan` and `code-review` hold the review syntheses. The code review is pinned to the candidate commit.
+    - `tests` comes from `pr-marker run-tests`, which runs test-quality and the same container checks again on the committed candidate.
+    - `demo` is a non-visual `N/A` marker from the real demo scaffold. The alternative aid is the captured original-versus-fixed regression output.
+    - `pr-review` binds the reviewed title and description hash.
+    Then `scaffold.py check` and `pr-marker check` must pass. The candidate must stay clean with the exact commit and tree after every gate.
+13. The lane deletes the Codespace and parses only a complete gate sequence with a successful SSH exit status.
+14. The lane leases a Treehouse slot from the operator checkout, rebuilds the same commit locally, and requires the same SHA and tree.
+15. The lane fetches the PR again. The head, base, open state, description, failed jobs, expected CI inventory, custody, and human-activity checks must not change.
+    It checks the push destination again before it saves the intent and again in the lease just before the push.
+16. The lane saves a durable `publishing` intent. Then it runs one `git push` from the lease with `--force-with-lease=<branch>:<original head>`.
+    The commit's only parent is the original head, so the push is a fast-forward. The lease makes the server reject it if the branch moved.
+    The operator's global pre-push hooks run with the real destination and candidate SHA. The lane never retries the push.
+    A lost or failed result leaves the intent, and a later scan resolves it from the branch head.
+
+The receipt binds the candidate commit, tree, base, original head, changed blobs, reviewers, review hashes, gate markers, checks, and dependency evidence hash.
+On later scans, the runner trusts a receipt only when GitHub's head commit matches it.
+The tree must be the same, and the original head must be the only parent.
+The security review then collects the complete original dependency evidence and fresh advisories.
+It also derives the original-to-repaired file changes from immutable Git trees.
+Those changes must equal the receipt's blobs exactly. Only then can the repaired files enter the full security review.
+The receipt isn't a security verdict. Ordinary PRs, forged receipts, and stale receipts get no exemption.
+
+### When can a repaired head merge?
+The repaired head waits until every check name, app, and status context from the original inventory passes on the new head.
+An early green check from another workflow doesn't count. A check with the same name from a different workflow file or app doesn't count either.
+The runner checks the inventory and native pipeline custody again before approval and before merge.
+If the repository gained a native pipeline, the repaired head holds.
+A preview reports the next gate without calling models or priming the review cache.
+If repair is later turned off or the repository leaves the repair list, the repaired head holds for manual review.
+A repaired branch that falls behind its base holds for a manual rebase, because a Dependabot rebase would discard the repair.
+
+### What makes the lane hold?
+Unsupported CI, custody problems, native pipeline conflicts, and missing evidence hold the PR.
+An execution-gate hold, an author decline, an edit-policy violation, and any reviewer hold also hold it.
+So do a failed check, an unproven regression test, a test-quality failure, a missing marker, and a PR change.
+Repository-level hooks, a different checkout origin, an unavailable Treehouse, or a rebuilt commit that differs hold before the push.
+Help alerts use fixed text. Model output and logs stay in the private local report and repair records under `~/Library/Application Support/dependabot-automerge/repairs`.
+A Codespace that can't be deleted stays in the record as `leftover`. Later non-preview scans try again to delete only that exact Codespace and report a failure without the repository name.
+If a create response is lost and no Codespace with the recorded display name is listed, the record stays `unconfirmed`. It becomes `absent` only after three empty listings.
+A failed delete followed by an empty listing counts as deleted.
+A Treehouse lease that can't be returned stays as `leftover` too. Later scans return only that exact lease, without `--force`.
+
+### Limitations
+- Repositories with a native pipeline always hold. The lane doesn't produce native pipeline proof.
+- The strict gates use real tools and three-model reviews, but the lane doesn't claim formal strict-profile compliance.
+  No person reviews a repaired head before it merges. A later scan approves and merges it after the expected CI passes and the fresh full security review allows it.
+- Without `packages`, the image must already contain the updated dependency. Without the dependency, the checks or the JUnit judge hold.
+- The pip requirements route supports only pure universal wheels without markers or extras. The uv route supports PyPI wheels for one Linux glibc target. Poetry, other ecosystems, musl, Windows, macOS, extras, and source distributions hold.
+  The lane doesn't confirm that a particular pilot repository uses a supported format.
+- The uv route trusts the worker's `uv` executable, which isn't pinned. The manifest records its version. Configured commands must not call uv, because the bundle reaches them only through `PYTHONPATH`.
+- The configured `machine` must match the Codespace's architecture. A mismatch fails the in-image check and holds with `packages_failed`.
+- CFS availability was confirmed for one native Linux wheel. A wheel missing from CFS holds with `packages_unavailable`.
+- Wheel bytes are verified against the lock hashes in the reviewed PR, not rebuilt from upstream source. The execution gate still reviews the upstream source changes.
+- `gh cfs` uses the worker's Azure CLI session, which can do more than download. The lane passes no GitHub token, but it can't narrow that session.
+- The worker's `pip` and `gh` executables are trusted and aren't pinned. The download size limit is checked while pip runs, so a download can briefly exceed it.
+- A genuine `ImportError` caused by the update holds too, because the judge can't tell it from a test that never reached the production code.
+- The lane can't run the regression against the pre-update dependency offline. Reviewers see only the original-versus-fixed output on the updated dependency.
+- The default Codespace image, your Codespaces dotfiles setting, and the login profile that `bash -l` reads remain trusted. The lane doesn't verify them.
+- The empty `devcontainerPath` and the status `creator.id` contracts come from documentation, not a live check. Verify both before activation.
+- The default Codespace image must provide Docker and Python 3. Without them the lane holds.
+- Checks must work with a read-only source directory and no network.
+- Only one repair attempt is made for each PR. Action updates, deleted files, generated code, and failures outside Actions jobs aren't supported.
+- Repository-local hooks, `core.hooksPath`, filters, or includes in the operator checkout hold publication. Only global hooks are supported.
+- A required check that never reports again on the repaired head keeps the PR waiting.
+- Rulesets that require signed commits reject the push, and the PR holds.
+- The local rebuild must produce the same commit SHA as the Codespace. A different Git configuration that changes the commit holds safely.
+- No live trial has used the package bundle. Local tests download from a synthetic feed and install offline in the pinned test image, including a native wheel chosen from a uv lock.
+- One supervised synthetic trial in a default-image Codespace created, reached, and deleted its Codespace. It fetched a head that isn't on the default branch and built the candidate tree. That trial used the earlier networked setup route, which the lane no longer has. The offline gates, the bootstrap checks, and Treehouse publication aren't proven live.
+
+### Activate and roll back
+1. Install a release that includes `scripts/dependabot_repair.py`, `scripts/dependabot_strict.py`, `scripts/repo_guards.py`, `bin/pr-marker`, and the test-quality and record-demo skills.
+2. Grant the Codespace scope with `gh auth refresh -s codespace` for the account that runs the job.
+3. Make sure `treehouse` is on the job's `PATH`. The `checkout` clone must have no repository-local hooks, and `origin` must fetch from and push to only the target repository.
+4. Build the digest-pinned validation image. Install every dependency, or only Python, pip, and the test tools when you use `packages`.
+   For `packages`, confirm that `gh cfs -- /opt/homebrew/bin/pip --version` works for the job's account. For `uv-lock`, also confirm `/opt/homebrew/bin/uv --version`, and set `python`, `machine`, and `glibc` from the image. Confirm that `gh codespace view --json devcontainerPath,prebuild,repository` reports an empty dev container path for a default Codespace in that repository.
+5. Add the `repair` section with `enabled: false`, then run `bin/triage-dependabot --dry-run`.
+6. With repair enabled, a dry run reports eligible PRs as `repair.eligible`. It doesn't call models, create Codespaces, write to GitHub, or spend attempts.
+7. After approval, set `repair.enabled: true` for one repository.
+8. Set `repair.enabled: false` to roll back. Repaired heads then hold for manual review.
 
 ## Recover failed lookups
 A failed API command or timeout gets up to three attempts for `GET` requests only.

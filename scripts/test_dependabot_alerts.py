@@ -1288,6 +1288,27 @@ class GistTests(unittest.TestCase):
             payload["decisions"][0]["reason"] = reason
             self.assertIn(expected, alerts.report_markdown(payload))
 
+    def test_repair_holds_publish_fixed_text_without_model_or_log_content(self):
+        for reason, expected in (
+            (
+                "automatic repair held: configured checks failed on the repair candidate",
+                "Automatic CI repair stopped",
+            ),
+            ("repaired branch needs a manual rebase", "Rebase the branch manually"),
+            (
+                "repair disabled; repaired head needs manual review",
+                "Review the repair commit manually",
+            ),
+        ):
+            payload = report()
+            payload["decisions"][0].update(
+                reason=reason,
+                repair={"code": "checks_failed", "detail": "PRIVATE-LOG-TAIL"},
+            )
+            body = alerts.report_markdown(payload)
+            self.assertIn(expected, body)
+            self.assertNotIn("PRIVATE-", body)
+
     def test_cached_identity_cannot_resolve_to_another_owned_managed_gist(self):
         alerts.publish_gist(report(), self.path)
         self.client.gists["a" * 32].update(

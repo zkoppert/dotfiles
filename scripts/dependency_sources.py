@@ -388,6 +388,27 @@ def collect_patches(
     return patches
 
 
+def tree_patches(
+    client: Any, repo: str, before: str, after: str
+) -> list[dict[str, Any]]:
+    """Return verified patches for every file that differs between two commits."""
+    objects = _Objects(client, repo)
+    changes: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] = {}
+    _changed_files(
+        objects, objects.root_tree(before), objects.root_tree(after), "", changes
+    )
+    files = [
+        {
+            "filename": path,
+            "status": (
+                "added" if old is None else "removed" if new is None else "modified"
+            ),
+        }
+        for path, (old, new) in sorted(changes.items())
+    ]
+    return collect_patches(client, repo, before, after, files)
+
+
 def _split_lines(data: bytes) -> list[bytes]:
     # Split only on LF so CR, form feeds and Unicode separators stay in line bytes.
     lines = data.split(b"\n")

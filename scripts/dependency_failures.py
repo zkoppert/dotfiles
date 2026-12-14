@@ -51,6 +51,11 @@ REASONS = {
         "Target dependency evidence reports a vulnerability.",
         "Inspect the private advisory findings before approving the update.",
     ),
+    "repair_unverified": (
+        "repair",
+        "Automatic repair evidence does not match the evaluated revision.",
+        "Review the repaired commit manually before approval.",
+    ),
     "reviewer_failed": (
         "review",
         "The source reviewer could not return a valid evidence-bound result.",

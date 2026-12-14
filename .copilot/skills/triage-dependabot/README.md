@@ -33,7 +33,7 @@ From the source checkout:
 
 ```bash
 gh cfs -- uv run --no-project --python /opt/homebrew/bin/python3 \
-  --with PyYAML==6.0.3 --with ruamel.yaml==0.18.16 --with pytest -- \
+  --with PyYAML==6.0.3 --with ruamel.yaml==0.18.16 --with packaging==26.4 --with pytest -- \
   python -m pytest scripts/test_dependabot_automerge.py \
   scripts/test_dependency_review.py scripts/test_dependabot_alerts.py \
   scripts/test_dependabot_api.py scripts/test_dependabot_scope.py \

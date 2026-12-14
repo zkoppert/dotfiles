@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import dependabot_repair
 import yaml
 from dependabot_alerts import publish
 from dependabot_api import AutomationError, GitHub, classify_ci
@@ -37,6 +38,10 @@ DEFAULT_CONFIG = Path.home() / ".config/dependabot-automerge/config.yml"
 DEFAULT_REPORT = Path.home() / "Library/Logs/dependabot-automerge.json"
 BOT = "dependabot[bot]"
 NAME = r"[a-z0-9][a-z0-9_.-]*"
+CI_FAILING = ("hold", "CI checks failing")
+REPAIR_DISABLED = "repair disabled; repaired head needs manual review"
+REPAIR_CI_PENDING = "waiting for the original CI checks on the repaired head"
+REPAIR_NATIVE = "repaired head is under native pipeline custody"
 
 
 API_ERRORS = (
@@ -52,10 +57,11 @@ API_ERRORS = (
 def load_config(path: Path) -> dict[str, Any]:
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     keys = {"enabled", "organizations", "repositories", "exclude_repositories"}
-    if not isinstance(data, dict) or set(data) - keys:
+    if not isinstance(data, dict) or set(data) - keys - {"repair"}:
         raise AutomationError("config must be a mapping with supported keys only")
     if type(data.get("enabled")) is not bool:
         raise AutomationError("enabled must be true or false")
+    data["repair"] = dependabot_repair.parse_settings(data.get("repair"))
     for key in keys - {"enabled"}:
         values = data.get(key, [])
         pattern = NAME if key == "organizations" else rf"{NAME}/\.?{NAME}"
@@ -67,6 +73,8 @@ def load_config(path: Path) -> dict[str, Any]:
         data[key] = sorted({value.lower() for value in values})
     if not data["organizations"] and not data["repositories"]:
         raise AutomationError("repository scope must not be empty")
+    if any(not in_scope(repo, data) for repo in data["repair"]["repositories"]):
+        raise AutomationError("repair repositories must be inside the scan scope")
     return data
 
 
@@ -189,6 +197,7 @@ def handle(
     number: int,
     login: str,
     dry_run: bool,
+    lane: dependabot_repair.Lane | None = None,
 ) -> dict[str, Any]:
     if not in_scope(repo, config):
         raise AutomationError(f"repository outside policy: {repo}")
@@ -206,9 +215,52 @@ def handle(
         "bump": detect_bump(pr),
         "dry_run": dry_run,
     }
+    if (action, reason) == CI_FAILING and lane is not None:
+        update = lane.attempt(
+            client,
+            repo,
+            pr,
+            lambda current: evaluate(client, repo, current, login) == CI_FAILING,
+        )
+        result.update(update or {})
+        return result
+    repaired = lane.history(repo, pr) if lane is not None else None
+    if repaired is not None and action == "rebase":
+        # A Dependabot rebase would silently discard the reviewed repair commit.
+        result.update(action="hold", reason="repaired branch needs a manual rebase")
+        return result
+    if repaired is not None and action == "merge":
+        if lane.target(repo) is None:
+            result.update(action="hold", reason=REPAIR_DISABLED)
+            return result
+        if not lane.expected_ci_passing(client, repo, pr, repaired):
+            result.update(action="wait", reason=REPAIR_CI_PENDING)
+            return result
+        if dry_run:
+            result.update(
+                action="wait",
+                reason="repaired head passed its expected CI",
+                repair={
+                    "next_gate": "full evidence-bound security review, then "
+                    "approval and merge on a later non-preview scan"
+                },
+            )
+            return result
     if action == "merge":
         try:
-            security = review(client, repo, pr)
+            receipt = None
+            if repaired is not None:
+                receipt = lane.receipt(client, repo, pr)
+                if receipt is None:
+                    raise ReviewBlocked(
+                        "repair receipt does not match the evaluated revision",
+                        "repair_unverified",
+                    )
+            security = (
+                review(client, repo, pr, repair=receipt)
+                if receipt is not None
+                else review(client, repo, pr)
+            )
             result["security_review"] = {
                 key: value for key, value in security.items() if key != "evidence"
             }
@@ -257,8 +309,14 @@ def handle(
         and review.get("state") != "COMMENTED"
     ]
     if not own or own[-1].get("state") != "APPROVED" or own[-1].get("commit_id") != sha:
-        if not reviewed_ci_matches(client, repo, sha, security):
+        if not reviewed_ci_matches(client, repo, sha, security) or (
+            repaired is not None
+            and not lane.expected_ci_passing(client, repo, pr, repaired)
+        ):
             result.update(action="wait", reason="CI evidence changed or is not passing")
+            return result
+        if repaired is not None and (native := lane.native(client, repo, sha)):
+            result.update(action="hold", reason=f"{REPAIR_NATIVE}: {native}")
             return result
         client.request(
             "POST",
@@ -289,8 +347,14 @@ def handle(
     if ready.get("mergeable_state") != "clean":
         result.update(action="hold", reason="waiting for branch policy after approval")
         return result
-    if not reviewed_ci_matches(client, repo, sha, security):
+    if not reviewed_ci_matches(client, repo, sha, security) or (
+        repaired is not None
+        and not lane.expected_ci_passing(client, repo, pr, repaired)
+    ):
         result.update(action="wait", reason="CI evidence changed or is not passing")
+        return result
+    if repaired is not None and (native := lane.native(client, repo, sha)):
+        result.update(action="hold", reason=f"{REPAIR_NATIVE}: {native}")
         return result
     response = client.request(
         "PUT", f"{path}/merge", {"sha": sha, "merge_method": "squash"}
@@ -329,6 +393,14 @@ def scan(
         }
     )
     login = client.request("GET", "/user")["login"]
+    repair = config.get("repair") or dependabot_repair.parse_settings(None)
+    # The lane always exists so repair history keeps its guards after opt-out.
+    lane = dependabot_repair.Lane(repair, dry_run)
+    if not dry_run:
+        try:
+            lane.reconcile(report)
+        except API_ERRORS as exc:
+            report["errors"].append(f"repair Codespace reconciliation failed: {exc}")
     for repo in discover(client, config):
         try:
             metadata = client.request(
@@ -347,7 +419,7 @@ def scan(
                     continue
                 try:
                     decision = handle(
-                        client, config, repo, pr["number"], login, dry_run
+                        client, config, repo, pr["number"], login, dry_run, lane
                     )
                     report["decisions"].append(decision)
                     LOG.info(

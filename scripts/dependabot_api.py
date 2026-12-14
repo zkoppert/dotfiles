@@ -146,28 +146,57 @@ class GitHub:
     def __init__(self, read_only=False):
         self.read_only = read_only
 
+    @staticmethod
+    def launcher() -> list[str]:
+        executable = (
+            Path(__file__).resolve().parents[1]
+            / ".dependabot-runtime/node/node_modules/.bin/gh-axi"
+        )
+        if executable.is_file():
+            return [str(executable)]
+        return ["gh", "cfs", "--", "npx", "-y", "gh-axi@0.1.35"]
+
+    def failed_job_log(self, repo: str, job: int) -> str:
+        """Return gh-axi's bounded failed-step log tail for one Actions job."""
+        if type(job) is not int or job < 1:
+            raise AutomationError("Actions job ID is invalid")
+        command = self.launcher() + [
+            "run",
+            "view",
+            "--job",
+            str(job),
+            "--log-failed",
+            "--repo",
+            repo,
+        ]
+        result = run_command(command, max_output_bytes=1_000_000)
+        if result.returncode != 0:
+            raise AutomationError(
+                f"failed job log unavailable: {repo} job {job}\n"
+                + _diagnostics(result.stdout, result.stderr)
+            )
+        saved = re.search(r"^  full_log: (\S+)$", result.stdout, re.MULTILINE)
+        if saved:
+            # gh-axi saves an untruncated copy; the bounded tail is enough here.
+            path = Path(saved.group(1))
+            if path.parent.name.startswith("gh-axi-logs-"):
+                path.unlink(missing_ok=True)
+                try:
+                    path.parent.rmdir()
+                except OSError:
+                    pass
+        match = re.search(r"^  output: (.*)$", result.stdout, re.MULTILINE)
+        if not match or not result.stdout.startswith("run_log:"):
+            raise AutomationError(f"failed job log response is malformed: job {job}")
+        value = match.group(1)
+        return json.loads(value) if value.startswith('"') else value
+
     def request(
         self, method: str, path: str, payload: Any = None, expression: str = "."
     ) -> Any:
         if self.read_only and method != "GET":
             raise AutomationError("preview transport refuses GitHub writes")
-        executable = (
-            Path(__file__).resolve().parents[1]
-            / ".dependabot-runtime/node/node_modules/.bin/gh-axi"
-        )
-        launcher = (
-            [str(executable)]
-            if executable.is_file()
-            else [
-                "gh",
-                "cfs",
-                "--",
-                "npx",
-                "-y",
-                "gh-axi@0.1.35",
-            ]
-        )
-        command = launcher + [
+        command = self.launcher() + [
             "api",
             "--hostname",
             "github.com",

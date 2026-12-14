@@ -147,7 +147,21 @@ def report_markdown(report: dict[str, Any]) -> str:
             raise ValueError("Invalid report pull request")
         reason = item["reason"]
         stage = None
-        if reason.startswith("CI checks absent"):
+        if reason.startswith("automatic repair held:"):
+            explanation = "Automatic CI repair stopped before it could fix the failure."
+            step = (
+                "Inspect the failed checks and the private repair record, "
+                "then fix the PR manually."
+            )
+        elif reason == "repaired branch needs a manual rebase":
+            explanation = "The branch contains a repair commit and its base changed."
+            step = "Rebase the branch manually and keep the repair commit."
+        elif reason == "repair disabled; repaired head needs manual review":
+            explanation = (
+                "The branch contains a repair commit, but repair is now off for it."
+            )
+            step = "Review the repair commit manually, or re-enable repair for the repository."
+        elif reason.startswith("CI checks absent"):
             explanation = (
                 "No successful CI checks were reported for the current PR revision."
             )
