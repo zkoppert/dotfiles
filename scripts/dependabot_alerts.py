@@ -156,6 +156,11 @@ def report_markdown(report: dict[str, Any]) -> str:
         elif reason == "repaired branch needs a manual rebase":
             explanation = "The branch contains a repair commit and its base changed."
             step = "Rebase the branch manually and keep the repair commit."
+        elif reason == "repair disabled; repaired head needs manual review":
+            explanation = (
+                "The branch contains a repair commit, but repair is now off for it."
+            )
+            step = "Review the repair commit manually, or re-enable repair for the repository."
         elif reason.startswith("CI checks absent"):
             explanation = (
                 "No successful CI checks were reported for the current PR revision."

@@ -598,6 +598,38 @@ class CollectPatchesTests(SourceTestCase):
             [row("a.js")],
         )
 
+    def test_tree_patches_derive_every_change_from_immutable_trees(self):
+        before, after = self.states(
+            {"src/app.py": b"old()\n", "gone.py": b"x\n", "same.py": b"s\n"},
+            {"src/app.py": b"new()\n", "tests/test_new.py": b"t\n", "same.py": b"s\n"},
+        )
+
+        patches = {
+            p["path"]: p for p in sources.tree_patches(self.api, REPO, before, after)
+        }
+
+        self.assertEqual(
+            {
+                "src/app.py": "modified",
+                "tests/test_new.py": "added",
+                "gone.py": "removed",
+            },
+            {path: p["status"] for path, p in patches.items()},
+        )
+        self.assertEqual(
+            self.api.blob_sha(after, "src/app.py"), patches["src/app.py"]["new_blob"]
+        )
+        self.assertEqual(
+            "@@ -1,1 +1,1 @@\n-old()\n+new()", patches["src/app.py"]["patch"]
+        )
+        self.api.edits[self.api.blob_sha(after, "src/app.py")] = lambda value: {
+            **value,
+            "content": base64.b64encode(b"tampered()\n").decode(),
+        }
+        self.assertBlocked(
+            "source_unavailable", sources.tree_patches, self.api, REPO, before, after
+        )
+
 
 class PatchRepresentationTests(unittest.TestCase):
     def test_round_trip_matches_git_for_line_ending_and_newline_edges(self):

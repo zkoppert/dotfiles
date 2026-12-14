@@ -28,7 +28,7 @@ if [ "${1:-}" = "--prepare-runtime" ]; then
   umask 077
   /opt/homebrew/bin/uv venv --python /opt/homebrew/bin/python3 "$RUNTIME/python"
   "$GH" cfs -- /opt/homebrew/bin/uv pip install --python "$RUNTIME/python/bin/python" \
-    'PyYAML==6.0.3' 'ruamel.yaml==0.18.16'
+    'PyYAML==6.0.3' 'ruamel.yaml==0.18.16' 'packaging==26.4'
   "$GH" cfs -- /opt/homebrew/bin/npm install --prefix "$RUNTIME/node" \
     --no-save --ignore-scripts --no-audit --no-fund 'gh-axi@0.1.35'
   exit 0

@@ -19,7 +19,7 @@ jobs:
         with:
           python-version: '3.13'
       - name: Install Dependabot test dependencies
-        run: python3 -m pip install PyYAML==6.0.3 ruamel.yaml==0.18.16
+        run: python3 -m pip install PyYAML==6.0.3 ruamel.yaml==0.18.16 packaging==26.4
       - name: Test Dependabot evidence and safety gates
         run: |
           python3 -m unittest discover -s scripts -p 'test_depend*.py'
@@ -70,7 +70,7 @@ jobs:
       - name: Run accessibility picker wrapper tests
         run: python3 test_accessibility_issue_picker_wrapper.py
       - name: Install accessibility and notification test dependencies
-        run: python3 -m pip install pytest==8.4.2 PyYAML==6.0.3 ruamel.yaml==0.18.16
+        run: python3 -m pip install pytest==8.4.2 PyYAML==6.0.3 ruamel.yaml==0.18.16 packaging==26.4
       - name: Run notification triage tests
         working-directory: .copilot/skills/triage-notifications
         run: python3 -m pytest -q tests.py

@@ -295,43 +295,78 @@ class EvidenceTests(unittest.TestCase):
             security.collect(self.api, "example/repo", pr)
         self.assertEqual(0, self.api.advisory_reads)
 
-    def test_only_an_exact_head_repair_receipt_maps_repaired_source_files(self):
-        self.api.files.append({**PATCH, "filename": "app.py"})
-        pr = {**PR, "changed_files": 2}
+    def test_repair_receipt_reviews_original_evidence_plus_exact_repaired_files(self):
+        original = "e" * 40
         receipt = {
             "head_sha": PR["head"]["sha"],
             "base_sha": PR["base"]["sha"],
-            "original_head_sha": "e" * 40,
-            "paths": ["app.py"],
+            "original_head_sha": original,
+            "blobs": {"src/app.py": "1" * 40},
         }
-        evidence = security.collect(self.api, "example/repo", pr, receipt)
-        self.assertEqual(["app.py"], evidence["repair"]["paths"])
-        self.assertEqual(
-            ["app.py", "uv.lock"],
-            sorted(item["path"] for item in evidence["consumer_patches"]),
+        repaired = [{"path": "src/app.py", "status": "modified", "new_blob": "1" * 40}]
+        pr = {**PR, "changed_files": 2}
+        paths = []
+        request = self.api.request
+
+        def record(method, path, expression="."):
+            paths.append(path)
+            return request(method, path, expression)
+
+        self.api.request = record
+        with mock.patch.object(
+            security.dependency_sources, "tree_patches", return_value=repaired
+        ) as derived:
+            evidence = security.collect(self.api, "example/repo", pr, receipt)
+        derived.assert_called_once_with(
+            mock.ANY, "example/repo", original, PR["head"]["sha"]
         )
+        # Dependency evidence comes from the original Dependabot head, and stays fresh.
+        self.assertIn(
+            f"/repos/example/repo/dependency-graph/compare/{PR['base']['sha']}...{original}",
+            paths,
+        )
+        self.assertNotIn(f"/repos/example/repo/git/trees/{PR['head']['sha']}", paths)
         self.assertGreater(self.api.advisory_reads, 0)
-        self.assertEqual(1, len(evidence["dependencies"][0]["patches"]))
-        with self.assertRaisesRegex(security.ReviewBlocked, "app.py"):
-            security.collect(self.api, "example/repo", pr)
-        for name, forged in (
-            ("other head", {**receipt, "head_sha": "f" * 40}),
-            ("other base", {**receipt, "base_sha": "f" * 40}),
-            ("manifest", {**receipt, "paths": ["app.py", "uv.lock"]}),
-            ("absent path", {**receipt, "paths": ["app.py", "x.py"]}),
-            ("empty", {**receipt, "paths": []}),
+        self.assertEqual(PR["head"]["sha"], evidence["head_sha"])
+        self.assertEqual(repaired, evidence["repair"]["patches"])
+        self.assertEqual(["uv.lock"], [p["path"] for p in evidence["consumer_patches"]])
+        for name, forged, patches in (
+            ("other head", {**receipt, "head_sha": "f" * 40}, repaired),
+            ("other base", {**receipt, "base_sha": "f" * 40}, repaired),
+            ("no blobs", {**receipt, "blobs": {}}, []),
+            ("other blob", {**receipt, "blobs": {"src/app.py": "2" * 40}}, repaired),
+            (
+                "unreceipted file",
+                receipt,
+                [
+                    *repaired,
+                    {"path": "Makefile", "status": "added", "new_blob": "3" * 40},
+                ],
+            ),
+            (
+                "removal",
+                {**receipt, "blobs": {"src/app.py": None}},
+                [{"path": "src/app.py", "status": "removed", "new_blob": None}],
+            ),
+            (
+                "dependency file",
+                {**receipt, "blobs": {"uv.lock": "1" * 40}},
+                [{"path": "uv.lock", "status": "modified", "new_blob": "1" * 40}],
+            ),
         ):
             with (
                 self.subTest(name),
+                mock.patch.object(
+                    security.dependency_sources, "tree_patches", return_value=patches
+                ),
                 self.assertRaises(security.ReviewBlocked) as caught,
             ):
                 security.collect(self.api, "example/repo", pr, forged)
             self.assertEqual("repair_unverified", caught.exception.code)
-        self.api.files.append({**PATCH, "filename": "Dockerfile"})
-        with self.assertRaisesRegex(security.ReviewBlocked, "Dockerfile"):
-            security.collect(
-                self.api, "example/repo", {**PR, "changed_files": 3}, receipt
-            )
+        # Without a receipt, every original dependency-only guard still applies.
+        self.api.files.append({**PATCH, "filename": "app.py"})
+        with self.assertRaisesRegex(security.ReviewBlocked, "app.py"):
+            security.collect(self.api, "example/repo", pr)
 
     def test_exact_versions_and_commits_bind_complete_upstream_and_consumer_patches(
         self,
@@ -1342,6 +1377,34 @@ class ReviewerTests(unittest.TestCase):
             self.api.checks, second["evidence"]["consumer_context"]["checks"]
         )
         self.assertEqual(2, run.call_count)
+
+    def test_execution_gate_is_separate_from_and_never_satisfies_merge_review(self):
+        def execute(*args, **kwargs):
+            result = reviewer_result(*args, **kwargs)
+            verdict = {**json.loads(result.stdout), "decision": "execute"}
+            return subprocess.CompletedProcess(args[0], 0, json.dumps(verdict))
+
+        with mock.patch.object(security.subprocess, "run", side_effect=execute) as run:
+            gate = security.security_gate(self.api, "example/repo", PR, self.cache)
+            security.security_gate(self.api, "example/repo", PR, self.cache)
+            prompt = run.call_args.kwargs["input"]
+            with self.assertRaises(ValueError):
+                security.review(self.api, "example/repo", PR, self.cache)
+        self.assertEqual("execute", gate["decision"])
+        self.assertTrue(prompt.startswith(security.EXECUTION_POLICY))
+        self.assertEqual(2, run.call_count)
+        self.assertEqual(
+            [f"{gate['evidence_sha256']}.json"],
+            [p.name for p in (self.cache / "execution-gate").iterdir()],
+        )
+        with (
+            mock.patch.object(security.subprocess, "run", side_effect=reviewer_result),
+            self.assertRaises(ValueError),
+        ):
+            security.security_gate(self.api, "example/repo", PR, self.cache / "other")
+        self.api.advisories = [{"ghsa_id": "GHSA-new", "withdrawn_at": None}]
+        with self.assertRaises(security.ReviewBlocked):
+            security.security_gate(self.api, "example/repo", PR, self.cache)
 
     def test_wrong_revision_ci_cannot_reuse_a_cached_allow(self):
         with mock.patch.object(security.subprocess, "run", side_effect=reviewer_result):

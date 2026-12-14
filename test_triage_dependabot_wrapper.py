@@ -116,7 +116,7 @@ class TriageDependabotWrapperTest(unittest.TestCase):
         self.assertEqual(
             [
                 f"uv venv --python /opt/homebrew/bin/python3 {runtime}/python",
-                f"cfs -- /opt/homebrew/bin/uv pip install --python {runtime}/python/bin/python PyYAML==6.0.3 ruamel.yaml==0.18.16",
+                f"cfs -- /opt/homebrew/bin/uv pip install --python {runtime}/python/bin/python PyYAML==6.0.3 ruamel.yaml==0.18.16 packaging==26.4",
                 f"cfs -- /opt/homebrew/bin/npm install --prefix {runtime}/node --no-save --ignore-scripts --no-audit --no-fund gh-axi@0.1.35",
             ],
             self.log.read_text().splitlines(),

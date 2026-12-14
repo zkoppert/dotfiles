@@ -145,24 +145,30 @@ class ConfigTests(unittest.TestCase):
     def test_repair_settings_are_optional_off_and_inside_scan_scope(self):
         config = self.load("enabled: true\norganizations: [example]\n")
         self.assertFalse(config["repair"]["enabled"])
+        target = (
+            "  repositories:\n    Example/Tools:\n"
+            "      machine: basicLinux32gb\n      image: img@sha256:" + "a" * 64 + "\n"
+            "      commands: [make test]\n"
+            "      regression: python -m pytest --junitxml={report} {tests}\n"
+            "      checkout: /operator/tools\n"
+        )
         config = self.load(
             "enabled: true\norganizations: [example]\nrepair:\n  enabled: true\n"
-            "  repositories:\n    Example/Tools:\n      machine: basicLinux32gb\n"
-            "      commands: [make test]\n"
+            + target
         )
         self.assertEqual(
             ["make test"], config["repair"]["repositories"][REPO]["commands"]
         )
-        for content in (
-            "enabled: true\norganizations: [example]\nrepair:\n  enabled: 1\n",
-            (
+        with self.assertRaises(bot.AutomationError):
+            self.load(
+                "enabled: true\norganizations: [example]\nrepair:\n  enabled: 1\n"
+            )
+        # A complete target still fails when the scan excludes its repository.
+        with self.assertRaisesRegex(bot.AutomationError, "inside the scan scope"):
+            self.load(
                 "enabled: true\norganizations: [example]\n"
-                "exclude_repositories: [example/tools]\n"
-                "repair:\n  repositories:\n    example/tools: {machine: m, commands: [t]}\n"
-            ),
-        ):
-            with self.subTest(content=content), self.assertRaises(bot.AutomationError):
-                self.load(content)
+                "exclude_repositories: [example/tools]\nrepair:\n" + target
+            )
 
     def test_discovery_includes_exact_repos_and_filters_archived_and_foreign(self):
         client = mock.Mock()
@@ -866,10 +872,15 @@ class SafetyTests(unittest.TestCase):
 class FakeLane:
     """Match dependabot_repair.Lane's worker-facing methods."""
 
-    def __init__(self, update=None, receipt=None, repaired=False):
+    def __init__(self, update=None, receipt=None, history=None, target=True):
         self.update = update
         self.receipt_value = receipt
-        self.repaired_value = repaired
+        self.history_value = history
+        self.target_value = {"machine": "m"} if target else None
+        self.ci_passing = True
+        self.ci_checks = 0
+        self.native_answers = None
+        self.native_checks = 0
         self.attempts = []
 
     def attempt(self, client, repo, pr, recheck):
@@ -879,8 +890,19 @@ class FakeLane:
     def receipt(self, client, repo, pr):
         return self.receipt_value
 
-    def repaired(self, repo, pr):
-        return self.repaired_value
+    def history(self, repo, pr):
+        return self.history_value
+
+    def target(self, repo):
+        return self.target_value
+
+    def expected_ci_passing(self, client, repo, pr, attempt):
+        self.ci_checks += 1
+        return self.ci_passing
+
+    def native(self, client, repo, head):
+        self.native_checks += 1
+        return next(self.native_answers) if self.native_answers else None
 
 
 class RepairRoutingTests(unittest.TestCase):
@@ -904,6 +926,10 @@ class RepairRoutingTests(unittest.TestCase):
 
     def handle(self, lane, dry_run=False):
         return bot.handle(self.client, CONFIG, REPO, 7, "operator", dry_run, lane)
+
+    def repaired(self, **kwargs):
+        self.client.checks[0]["conclusion"] = "success"
+        return FakeLane(history={"id": "a"}, **kwargs)
 
     def test_failed_ci_enters_repair_only_after_existing_gates(self):
         held = {"action": "hold", "reason": "automatic repair held: x"}
@@ -941,20 +967,83 @@ class RepairRoutingTests(unittest.TestCase):
         self.assertEqual([], self.calls)
 
     def test_repaired_head_needs_fresh_full_review_and_its_own_passing_ci(self):
-        receipt = {"head_sha": "abc123", "paths": ["src/app.py"]}
-        lane = FakeLane(receipt=receipt, repaired=True)
+        receipt = {"head_sha": "abc123", "blobs": {"src/app.py": "b"}}
+        lane = FakeLane(receipt=receipt, history={"id": "a"})
         self.assertEqual("CI checks failing", self.handle(lane)["reason"])
         self.client.checks[0]["conclusion"] = "success"
         result = self.handle(lane)
         self.assertEqual("merged", result["action"])
         self.assertEqual([{"repair": receipt}], self.calls)
+        # The expected inventory and native custody are rechecked before
+        # approval and before merge.
+        self.assertEqual(3, lane.ci_checks)
+        self.assertEqual(2, lane.native_checks)
         self.calls.clear()
         self.handle(FakeLane())
         self.assertEqual([{}], self.calls)
 
+    def test_repaired_head_waits_for_its_original_expected_checks(self):
+        lane = self.repaired()
+        lane.ci_passing = False
+        result = self.handle(lane)
+        self.assertEqual(
+            ("wait", bot.REPAIR_CI_PENDING), (result["action"], result["reason"])
+        )
+        self.assertEqual(([], []), (self.calls, self.client.writes))
+
+    def test_expected_checks_changing_after_review_block_approval_and_merge(self):
+        # Calls: initial gate, before approval, before merge.
+        for passing, writes in ((1, 0), (2, 1)):
+            with self.subTest(passing=passing):
+                self.setUp()
+                lane = self.repaired(receipt={"head_sha": "abc123"})
+                answers = iter([True] * passing + [False])
+                lane.expected_ci_passing = lambda *args, it=answers: next(it)
+                result = self.handle(lane)
+                self.assertEqual("wait", result["action"])
+                self.assertEqual(writes, len(self.client.writes))
+                self.assertFalse(
+                    [w for w in self.client.writes if w[1].endswith("/merge")]
+                )
+
+    def test_native_custody_appearing_on_a_repaired_head_blocks_the_next_write(self):
+        # Calls: before approval, before merge.
+        for clear, writes in ((0, 0), (1, 1)):
+            with self.subTest(clear=clear):
+                self.setUp()
+                lane = self.repaired(receipt={"head_sha": "abc123"})
+                lane.native_answers = iter([None] * clear + ["no-mistakes pipeline"])
+                result = self.handle(lane)
+                self.assertEqual("hold", result["action"])
+                self.assertIn("no-mistakes pipeline", result["reason"])
+                self.assertEqual(writes, len(self.client.writes))
+                self.assertFalse(
+                    [w for w in self.client.writes if w[1].endswith("/merge")]
+                )
+
+    def test_repaired_head_after_opt_out_holds_without_using_its_exemption(self):
+        lane = self.repaired(receipt={"head_sha": "abc123"}, target=False)
+        result = self.handle(lane)
+        self.assertEqual(
+            ("hold", bot.REPAIR_DISABLED), (result["action"], result["reason"])
+        )
+        self.assertEqual(([], []), (self.calls, self.client.writes))
+
+    def test_missing_receipt_holds_instead_of_reviewing_without_it(self):
+        result = self.handle(self.repaired())
+        self.assertEqual("hold", result["action"])
+        self.assertIn("repair receipt", result["reason"])
+        self.assertEqual(([], []), (self.calls, self.client.writes))
+
+    def test_repaired_head_preview_names_the_next_gate_without_review(self):
+        result = self.handle(self.repaired(receipt={"head_sha": "abc123"}), True)
+        self.assertEqual("wait", result["action"])
+        self.assertIn("security review", result["repair"]["next_gate"])
+        self.assertEqual(([], []), (self.calls, self.client.writes))
+
     def test_repaired_branch_on_an_old_base_is_not_handed_back_to_dependabot(self):
         self.client.comparison_base = "older-base"
-        result = self.handle(FakeLane(repaired=True))
+        result = self.handle(FakeLane(history={"id": "a"}, target=False))
         self.assertEqual(
             ("hold", "repaired branch needs a manual rebase"),
             (result["action"], result["reason"]),
@@ -962,16 +1051,34 @@ class RepairRoutingTests(unittest.TestCase):
         self.assertEqual([], self.client.writes)
         self.assertEqual("rebase", self.handle(FakeLane())["action"])
 
-    def test_scan_creates_the_repair_lane_only_when_enabled(self):
-        self.client.pages = mock.Mock(side_effect=[[], []])
-        self.client.request = mock.Mock(return_value={"login": "operator"})
-        config = {**CONFIG, "repair": bot.dependabot_repair.parse_settings(None)}
-        with mock.patch.object(bot.dependabot_repair, "Lane") as lane:
-            bot.scan(self.client, {**config, "organizations": []}, False)
-            lane.assert_not_called()
-            config["repair"]["enabled"] = True
-            bot.scan(self.client, {**config, "organizations": []}, True)
-        lane.assert_called_once_with(config["repair"], True)
+    def test_scan_keeps_repair_history_and_reconciles_only_outside_previews(self):
+        config = {
+            **CONFIG,
+            "organizations": [],
+            "repositories": [],
+            "repair": bot.dependabot_repair.parse_settings(None),
+        }
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                self.client.pages = mock.Mock(side_effect=[[], []])
+                self.client.request = mock.Mock(return_value={"login": "operator"})
+                with mock.patch.object(bot.dependabot_repair, "Lane") as lane:
+                    lane.return_value.reconcile.side_effect = bot.AutomationError(
+                        "list failed"
+                    )
+                    report = bot.scan(self.client, config, dry_run)
+                lane.assert_called_once_with(config["repair"], dry_run)
+                self.assertEqual(
+                    0 if dry_run else 1, lane.return_value.reconcile.call_count
+                )
+                self.assertEqual(
+                    (
+                        []
+                        if dry_run
+                        else ["repair Codespace reconciliation failed: list failed"]
+                    ),
+                    report["errors"],
+                )
 
 
 class ClientTests(unittest.TestCase):

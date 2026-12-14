@@ -1295,6 +1295,10 @@ class GistTests(unittest.TestCase):
                 "Automatic CI repair stopped",
             ),
             ("repaired branch needs a manual rebase", "Rebase the branch manually"),
+            (
+                "repair disabled; repaired head needs manual review",
+                "Review the repair commit manually",
+            ),
         ):
             payload = report()
             payload["decisions"][0].update(
