@@ -39,6 +39,11 @@ DEFAULT_CONFIG = Path.home() / ".config/dependabot-automerge/config.yml"
 DEFAULT_REPORT = Path.home() / "Library/Logs/dependabot-automerge.json"
 BOT = "dependabot[bot]"
 NAME = r"[a-z0-9][a-z0-9_.-]*"
+# Dependabot names an Action pin without a version comment by short commit ids.
+SHA_ONLY_TITLE = re.compile(
+    r"Bump [\w.-]+/[\w./-]+ from [0-9a-f]{7,40} to [0-9a-f]{7,40}(?: in \S+)?",
+    re.IGNORECASE,
+)
 CI_FAILING = ("hold", "CI checks failing")
 REPAIR_DISABLED = "repair disabled; repaired head needs manual review"
 REPAIR_CI_PENDING = "waiting for the original CI checks on the repaired head"
@@ -138,8 +143,12 @@ def evaluate(
         return "hold", "base repository does not match policy"
     if skipped_dependency_match(pr):
         return "hold", "dependency excluded by existing safety policy"
-    if is_prerelease_target(pr) or (
-        not versioned(pr) and not dependabot_docker.is_candidate(pr)
+    # A commit-id title has no semver to classify. The review still requires
+    # both pinned commits to be the targets of stable vX.Y.Z tags before an
+    # allow verdict, so the title gate only defers to it here.
+    sha_only = SHA_ONLY_TITLE.fullmatch(pr.get("title") or "") is not None
+    if not sha_only and (
+        is_prerelease_target(pr) or detect_bump(pr) not in {"patch", "minor", "major"}
     ):
         return "hold", "prerelease or unknown upgrade"
     root = f"/repos/{repo}"

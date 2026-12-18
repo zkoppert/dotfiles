@@ -235,6 +235,42 @@ class SafetyTests(unittest.TestCase):
             self.assertEqual(("merge", kind), (result["action"], result["bump"]))
         self.assertEqual([], self.client.writes)
 
+    def test_commit_id_action_titles_reach_review_but_other_unknowns_hold(self):
+        # SCR-339 change 2: a pin with no version comment has no semver to read.
+        for title in (
+            "Bump actions/checkout from abcdef1 to fedcba2",
+            "Bump example/flow/.github/workflows/x.yml from abcdef1234 to 0123456789ab",
+            "Bump actions/checkout from 4a5b6c7 to 8d9e0f1 in /.github/workflows",
+        ):
+            with self.subTest(title=title):
+                self.client.pr["title"] = title
+                result = self.handle(dry_run=True)
+                self.assertEqual("merge", result["action"])
+        self.assertEqual([], self.client.writes)
+        for title in (
+            "Bump package to the latest",
+            "Bump the actions group with 2 updates",
+            "Bump actions/checkout from abcdef1 to fedcba2 and more",
+            "Bump package from abcdefg to fedcba2",
+        ):
+            with self.subTest(title=title):
+                self.client.pr["title"] = title
+                result = self.handle(dry_run=True)
+                self.assertEqual(
+                    ("hold", "prerelease or unknown upgrade"),
+                    (result["action"], result["reason"]),
+                )
+
+    def test_commit_id_action_title_still_needs_the_review_to_allow_it(self):
+        self.client.pr["title"] = "Bump actions/checkout from abcdef1 to fedcba2"
+        self.review.side_effect = bot.ReviewBlocked(
+            "stable version identity is unresolved", "identity_unresolved"
+        )
+        result = self.handle()
+        self.assertEqual("hold", result["action"])
+        self.assertEqual("identity_unresolved", result["reason_code"])
+        self.assertEqual([], self.client.writes)
+
     def test_same_head_ci_change_after_review_prevents_approval_and_merge(self):
         self.client.checks[0]["name"] = "lint"
         self.client.checks.append({**self.client.checks[0], "name": "tests"})
