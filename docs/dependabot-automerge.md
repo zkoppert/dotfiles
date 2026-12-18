@@ -56,6 +56,7 @@ A tool-free Copilot reviewer examines the consuming PR patches and upstream code
 It also receives selected consumer configuration, workflow files, and CI results for the evaluated revision.
 The collector verifies each configuration file against its immutable Git blob identity.
 Configuration context has a separate 64 KB limit; the existing source-patch limit remains unchanged.
+The reviewer checks that limit against the head's file tree after the advisory lookups and before it compares upstream source, so an oversized configuration holds without downloading upstream files.
 The selected configuration is not a complete usage inventory.
 Compatibility findings must identify a changed contract and a reachable consumer failure.
 Patch breadth, expected diagnostic fixes, and hypothetical uses alone do not establish a breaking change.
