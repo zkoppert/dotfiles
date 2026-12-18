@@ -51,6 +51,7 @@ class ActionRef:
     sha: str
     token_text: str
     line_suffix: str
+    reusable: bool = False
 
 
 def _blocked(message: str, code: str) -> None:
@@ -171,11 +172,49 @@ def _extract_action_refs(manifest: str, text: str) -> dict[str, ActionRef]:
         return refs
     if not isinstance(jobs, MappingNode):
         _blocked("workflow jobs must be a mapping", "reference_unsupported")
+
+    def add(selector: str, uses: Any, reusable: bool) -> None:
+        if not isinstance(uses, ScalarNode):
+            _blocked("workflow uses must be scalar", "reference_unsupported")
+        parsed = _parse_action_ref(uses.value)
+        if not parsed:
+            return
+        repo, subpath, sha = parsed
+        if reusable and not WORKFLOW_PATH.fullmatch(subpath):
+            _blocked(
+                "reusable workflow reference is not a workflow file",
+                "reference_unsupported",
+            )
+        line_start = text.rfind("\n", 0, uses.start_mark.index) + 1
+        line_end = text.find("\n", uses.end_mark.index)
+        if line_end < 0:
+            line_end = len(text)
+        if selector in refs:
+            _blocked("workflow step selectors are ambiguous", "reference_unsupported")
+        refs[selector] = ActionRef(
+            manifest=manifest,
+            selector=selector,
+            line=uses.start_mark.line,
+            start=uses.start_mark.index,
+            end=uses.end_mark.index,
+            line_start=line_start,
+            line_end=line_end,
+            repo=repo,
+            subpath=subpath,
+            sha=sha,
+            token_text=text[uses.start_mark.index : uses.end_mark.index],
+            line_suffix=text[uses.end_mark.index : line_end],
+            reusable=reusable,
+        )
+
     for job_key_node, job_value_node in jobs.value:
         if not isinstance(job_key_node, ScalarNode):
             _blocked("workflow job keys must be scalar", "reference_unsupported")
         if not isinstance(job_value_node, MappingNode):
             continue
+        job_uses = _mapping_value(job_value_node, "uses")
+        if job_uses is not None:
+            add(f"jobs.{job_key_node.value}.uses", job_uses, True)
         steps = _mapping_value(job_value_node, "steps")
         if steps is None:
             continue
@@ -185,38 +224,8 @@ def _extract_action_refs(manifest: str, text: str) -> dict[str, ActionRef]:
             if not isinstance(step_node, MappingNode):
                 continue
             uses = _mapping_value(step_node, "uses")
-            if uses is None:
-                continue
-            if not isinstance(uses, ScalarNode):
-                _blocked("workflow step uses must be scalar", "reference_unsupported")
-            parsed = _parse_action_ref(uses.value)
-            if not parsed:
-                continue
-            repo, subpath, sha = parsed
-            line = uses.start_mark.line
-            line_start = text.rfind("\n", 0, uses.start_mark.index) + 1
-            line_end = text.find("\n", uses.end_mark.index)
-            if line_end < 0:
-                line_end = len(text)
-            selector = f"jobs.{job_key_node.value}.steps[{step_index}].uses"
-            if selector in refs:
-                _blocked(
-                    "workflow step selectors are ambiguous", "reference_unsupported"
-                )
-            refs[selector] = ActionRef(
-                manifest=manifest,
-                selector=selector,
-                line=line,
-                start=uses.start_mark.index,
-                end=uses.end_mark.index,
-                line_start=line_start,
-                line_end=line_end,
-                repo=repo,
-                subpath=subpath,
-                sha=sha,
-                token_text=text[uses.start_mark.index : uses.end_mark.index],
-                line_suffix=text[uses.end_mark.index : line_end],
-            )
+            if uses is not None:
+                add(f"jobs.{job_key_node.value}.steps[{step_index}].uses", uses, False)
     return refs
 
 
@@ -355,6 +364,98 @@ def _check_metadata_security(
                         "Composite Action metadata delegates to nested Actions",
                         "external_execution",
                     )
+
+
+def _nested_references(
+    text: str,
+) -> list[tuple[tuple[str, str, str, bool, int], str]]:
+    """Return every uses: of a called workflow, requiring each to be SHA-pinned.
+
+    Each item is (location, sha). The location is the job id, the Action
+    identity and the position among that Action's uses in the job, so a pin
+    that moves between jobs is seen as a move at both places while an
+    unrelated step inserted elsewhere shifts nothing.
+    """
+    _validate_yaml_events(text)
+    try:
+        _validate_mapping(yaml.compose(text, Loader=SafeLoader))
+        workflow = yaml.safe_load(text)
+    except ReviewBlocked:
+        raise
+    except Exception as exc:
+        _blocked(f"reusable workflow is invalid YAML: {exc}", "reference_unsupported")
+    if not isinstance(workflow, dict) or not isinstance(workflow.get("jobs"), dict):
+        _blocked("reusable workflow must define jobs", "reference_unsupported")
+    # YAML 1.1 loads job ids such as yes and on as one boolean key, which would
+    # hide a job from this scan.
+    if any(not isinstance(key, str) for key in workflow["jobs"]):
+        _blocked("reusable workflow job ids must be strings", "reference_unsupported")
+    found: list[tuple[tuple[str, str, str, bool, int], str]] = []
+    for job_id, job in workflow["jobs"].items():
+        if not isinstance(job, dict):
+            _blocked("reusable workflow job is invalid", "reference_unsupported")
+        steps = job.get("steps", [])
+        if not isinstance(steps, list):
+            _blocked("reusable workflow steps are invalid", "reference_unsupported")
+        seen: dict[tuple[str, str, bool], int] = {}
+        nodes = [job] + [step for step in steps if isinstance(step, dict)]
+        for node in nodes:
+            if "uses" not in node:
+                continue
+            parsed = _parse_action_ref(node["uses"]) if isinstance(
+                node["uses"], str
+            ) else None
+            if parsed is None:
+                _blocked(
+                    "reusable workflow delegates to an unpinned or local reference",
+                    "external_execution",
+                )
+            identity = (parsed[0].lower(), parsed[1], node is job)
+            position = seen.get(identity, 0)
+            seen[identity] = position + 1
+            found.append(((job_id, *identity, position), parsed[2]))
+    return found
+
+
+def _check_reusable_workflow(
+    source: Any,
+    client: Any,
+    repo: str,
+    workflow_path: str,
+    old_sha: str,
+    new_sha: str,
+) -> list[tuple[str, str, str, str, int]]:
+    """Read the called workflow at both commits from immutable source.
+
+    Pins are paired by job, Action and position. Returns each nested Action whose pin moved
+    as (repo, subpath, old, new, occurrences); the caller reviews each as its
+    own update. Anything else that changes in the nested set would run code no
+    one read, so it holds.
+    """
+    old_refs, new_refs = (
+        dict(
+            _nested_references(_read_text(source, client, repo, commit, workflow_path))
+        )
+        for commit in (old_sha, new_sha)
+    )
+    if old_refs.keys() != new_refs.keys():
+        _blocked(
+            "reusable workflow adds, removes or relocates a nested Action",
+            "external_execution",
+        )
+    moved: dict[tuple[str, str, str, str], int] = {}
+    for location, old in sorted(old_refs.items()):
+        new = new_refs[location]
+        if old == new:
+            continue
+        _, name, subpath, reusable, _ = location
+        if reusable:
+            _blocked(
+                "reusable workflow moves a nested workflow", "external_execution"
+            )
+        key = (name, subpath, old, new)
+        moved[key] = moved.get(key, 0) + 1
+    return [(*key, count) for key, count in sorted(moved.items())]
 
 
 def _normalize_graph_pairs(
@@ -702,6 +803,7 @@ def _reference_updates(
                 "new_sha": new_ref.sha,
                 "old_hint": old_hint,
                 "new_hint": new_hint,
+                "reusable": new_ref.reusable,
             }
         )
 
@@ -754,19 +856,7 @@ def resolve(
 
     for update in updates:
         key = (update["repo"], update["old_sha"], update["new_sha"])
-        bucket = grouped.setdefault(
-            key,
-            {
-                "references": [],
-                "manifests": set(),
-                "subpaths": set(),
-                "old_hints": set(),
-                "new_hints": set(),
-                "missing_graph": False,
-                "old_vulnerabilities": [],
-                "new_vulnerabilities": [],
-            },
-        )
+        bucket = grouped.setdefault(key, _new_bucket())
         graph_keys = {
             (
                 update["manifest"],
@@ -800,6 +890,9 @@ def resolve(
         )
         bucket["manifests"].add(update["manifest"])
         bucket["subpaths"].add(update["subpath"])
+        bucket["workflow_subpaths" if update["reusable"] else "step_subpaths"].add(
+            update["subpath"]
+        )
         if update["old_hint"]:
             bucket["old_hints"].add(update["old_hint"])
         if update["new_hint"]:
@@ -811,6 +904,46 @@ def resolve(
             "dependency graph entries do not match workflow Action updates",
             "graph_conflict",
         )
+
+    # A moved nested pin is reviewed like any other Action update. The graph
+    # does not list it, so its vulnerability state stays unknown until the
+    # advisory queries run.
+    reference_total = len(updates)
+    for (action_repo, old_sha, new_sha), bucket in sorted(list(grouped.items())):
+        for subpath in sorted(bucket["workflow_subpaths"]):
+            for name, nested_path, old, new, count in _check_reusable_workflow(
+                source, client, action_repo, subpath, old_sha, new_sha
+            ):
+                reference_total += count
+                if reference_total > 200:
+                    _blocked(
+                        "workflow update exceeds the reference budget",
+                        "large_review_required",
+                    )
+                nested = grouped.setdefault((name, old, new), _new_bucket())
+                nested["subpaths"].add(nested_path)
+                nested["step_subpaths"].add(nested_path)
+                callers = {
+                    ref["manifest"]
+                    for ref in bucket["references"]
+                    if ref["subpath"] == subpath
+                    and not ref["selector"].startswith("nested:")
+                }
+                nested["manifests"].update(callers)
+                nested["missing_graph"] = True
+                for caller in sorted(callers):
+                    nested["references"].append(
+                        {
+                            "manifest": caller,
+                            "selector": f"nested:{action_repo}/{subpath}",
+                            "subpath": nested_path,
+                            "old_sha": old,
+                            "new_sha": new,
+                            "old_version_hint": None,
+                            "new_version_hint": None,
+                            "graph_status": "missing",
+                        }
+                    )
 
     if not grouped or len(grouped) > 10:
         _blocked(
@@ -834,9 +967,10 @@ def resolve(
                 )
             canonical_repos[action_repo] = metadata
         for subpath in sorted(bucket["subpaths"]):
-            _check_metadata_security(
-                source, client, action_repo, subpath, old_sha, new_sha
-            )
+            if subpath in bucket["step_subpaths"]:
+                _check_metadata_security(
+                    source, client, action_repo, subpath, old_sha, new_sha
+                )
         wanted = {
             sha
             for (name, old, new) in grouped
@@ -891,6 +1025,21 @@ def resolve(
         }
         pairs.append((old, new))
     return pairs, manifests
+
+
+def _new_bucket() -> dict[str, Any]:
+    return {
+        "references": [],
+        "manifests": set(),
+        "subpaths": set(),
+        "workflow_subpaths": set(),
+        "step_subpaths": set(),
+        "old_hints": set(),
+        "new_hints": set(),
+        "missing_graph": False,
+        "old_vulnerabilities": [],
+        "new_vulnerabilities": [],
+    }
 
 
 def _dedupe_json_list(values: list[Any]) -> list[Any]:

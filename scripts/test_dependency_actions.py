@@ -501,6 +501,368 @@ class DependencyActionsTests(unittest.TestCase):
         self.assertEqual(REPO, pairs[0][1]["name"])
         self.assertEqual("complete", pairs[0][1]["graph_coverage"])
 
+    CALLED = ".github/workflows/reusable.yml"
+    NESTED = "example/nested"
+    NESTED_SHA = "e" * 40
+
+    def caller(self, sha, secrets="", comment=""):
+        return (
+            "jobs:\n"
+            "  call:\n"
+            f"    uses: {REPO}/{self.CALLED}@{sha}{comment}\n"
+            f"{secrets}"
+        )
+
+    def set_called(self, old_text=None, new_text=None):
+        body = (
+            "on: workflow_call\n"
+            "jobs:\n"
+            "  run:\n"
+            "    steps:\n"
+            f"      - uses: {self.NESTED}@{self.NESTED_SHA}\n"
+        )
+        self.source_store[(REPO, OLD, self.CALLED)] = old_text or body
+        self.source_store[(REPO, NEW, self.CALLED)] = new_text or body
+
+    def resolve_caller(self, old, new):
+        path = ".github/workflows/test.yml"
+        self.set_workflow(path, old, new)
+        graph = self.graph_row(path, REPO, OLD, NEW)
+        for entry in graph:
+            entry["name"] += "/" + self.CALLED
+        return self.resolve(graph, [self.workflow_patch(path)])
+
+    def test_job_level_reusable_workflow_pin_update_is_reviewable(self):
+        self.set_called()
+        pairs, manifests = self.resolve_caller(
+            self.caller(OLD, comment=" # v1.2.3"), self.caller(NEW, comment=" # v1.2.4")
+        )
+        old, new = pairs[0]
+        self.assertEqual({".github/workflows/test.yml"}, manifests)
+        self.assertEqual([self.CALLED], new["action_paths"])
+        self.assertEqual("v1.2.4", new["version"])
+        self.assertEqual("complete", new["graph_coverage"])
+        self.assertEqual("jobs.call.uses", new["references"][0]["selector"])
+
+    def test_reusable_workflow_without_comment_needs_a_unique_stable_tag(self):
+        self.set_called()
+        pairs, _ = self.resolve_caller(self.caller(OLD), self.caller(NEW))
+        self.assertEqual("v1.2.3", pairs[0][0]["version"])
+        self.client.tag_refs[REPO][1] = [
+            entry
+            for entry in self.client.tag_refs[REPO][1]
+            if entry["commit"]["sha"] != NEW
+        ]
+        with self.assertRaises(ReviewBlocked) as caught:
+            self.resolve_caller(self.caller(OLD), self.caller(NEW))
+        self.assertEqual("identity_unresolved", caught.exception.code)
+
+    def test_reusable_workflow_caller_edits_beyond_the_pin_still_hold(self):
+        self.set_called()
+        secrets = "    secrets:\n      token: ${{ secrets.TOKEN }}\n"
+        broader = "    secrets: inherit\n"
+        with self.assertRaises(ReviewBlocked) as caught:
+            self.resolve_caller(
+                self.caller(OLD, secrets), self.caller(NEW, broader)
+            )
+        self.assertEqual("reference_unsupported", caught.exception.code)
+
+    NESTED_NEW = "f" * 40
+
+    def called_with(self, nested_line):
+        return (
+            "on: workflow_call\njobs:\n  run:\n    steps:\n"
+            f"      - uses: {nested_line}\n"
+        )
+
+    def test_reusable_workflow_nested_references_must_be_pinned(self):
+        for name, new_body in {
+            "unpinned": self.called_with(f"{self.NESTED}@v4"),
+            "local": self.called_with("./local-action"),
+        }.items():
+            with self.subTest(name=name):
+                self.set_called(new_text=new_body)
+                with self.assertRaises(ReviewBlocked) as caught:
+                    self.resolve_caller(self.caller(OLD), self.caller(NEW))
+                self.assertEqual("external_execution", caught.exception.code)
+
+    def test_unchanged_unpinned_or_local_nested_reference_still_holds(self):
+        moved = f"{self.NESTED}@{self.NESTED_NEW}"
+        for name, line in {
+            "unpinned": "example/tagged@v4",
+            "local": "./local-action",
+        }.items():
+            with self.subTest(name=name):
+                self.set_called(
+                    old_text=self.called_with(line)
+                    + f"      - uses: {self.NESTED}@{self.NESTED_SHA}\n",
+                    new_text=self.called_with(line) + f"      - uses: {moved}\n",
+                )
+                with self.assertRaises(ReviewBlocked) as caught:
+                    self.resolve_caller(self.caller(OLD), self.caller(NEW))
+                self.assertEqual("external_execution", caught.exception.code)
+                self.assertIn("unpinned or local reference", str(caught.exception))
+
+    def test_moved_nested_pin_is_reviewed_as_its_own_action_update(self):
+        self._add_tags(self.NESTED, "v4.0.0", self.NESTED_SHA)
+        self._add_tags(self.NESTED, "v4.0.1", self.NESTED_NEW)
+        self.set_metadata(self.NESTED, self.NESTED_SHA, self.NESTED_NEW)
+        self.set_called(
+            new_text=self.called_with(f"{self.NESTED}@{self.NESTED_NEW}")
+        )
+        pairs, _ = self.resolve_caller(self.caller(OLD), self.caller(NEW))
+        by_name = {new["name"]: (old, new) for old, new in pairs}
+        self.assertEqual({REPO, self.NESTED}, set(by_name))
+        old, new = by_name[self.NESTED]
+        self.assertEqual(
+            (self.NESTED_SHA, self.NESTED_NEW), (old["pinned_sha"], new["pinned_sha"])
+        )
+        self.assertEqual(("v4.0.0", "v4.0.1"), (old["version"], new["version"]))
+        self.assertEqual("partial", new["graph_coverage"])
+        self.assertIsNone(new["vulnerabilities"])
+
+    def test_moved_nested_pin_still_needs_a_stable_tag_and_safe_metadata(self):
+        self._add_tags(self.NESTED, "v4.0.0", self.NESTED_SHA)
+        self.set_metadata(self.NESTED, self.NESTED_SHA, self.NESTED_NEW)
+        self.set_called(
+            new_text=self.called_with(f"{self.NESTED}@{self.NESTED_NEW}")
+        )
+        with self.assertRaises(ReviewBlocked) as caught:
+            self.resolve_caller(self.caller(OLD), self.caller(NEW))
+        self.assertEqual("identity_unresolved", caught.exception.code)
+        self._add_tags(self.NESTED, "v4.0.1", self.NESTED_NEW)
+        docker = "name: a\nruns:\n  using: docker\n  image: Dockerfile\n"
+        self.set_metadata(self.NESTED, self.NESTED_SHA, self.NESTED_NEW, text=docker)
+        with self.assertRaises(ReviewBlocked) as caught:
+            self.resolve_caller(self.caller(OLD), self.caller(NEW))
+        self.assertEqual("external_execution", caught.exception.code)
+
+    def test_reusable_workflow_cannot_add_remove_or_move_nested_workflows(self):
+        other = "example/other"
+        for name, new_body in {
+            "added": self.called_with(f"{self.NESTED}@{self.NESTED_SHA}")
+            + f"      - uses: {other}@{self.NESTED_NEW}\n",
+            "replaced": self.called_with(f"{other}@{self.NESTED_NEW}"),
+            "nested-workflow": (
+                "on: workflow_call\njobs:\n  run:\n"
+                f"    uses: {other}/.github/workflows/x.yml@{self.NESTED_NEW}\n"
+            ),
+        }.items():
+            with self.subTest(name=name):
+                self.set_called(new_text=new_body)
+                with self.assertRaises(ReviewBlocked) as caught:
+                    self.resolve_caller(self.caller(OLD), self.caller(NEW))
+                self.assertEqual("external_execution", caught.exception.code)
+
+    def test_moved_nested_workflow_holds(self):
+        workflow = "example/other/.github/workflows/x.yml"
+        self.set_called(
+            old_text=f"on: workflow_call\njobs:\n  run:\n    uses: {workflow}@{self.NESTED_SHA}\n",
+            new_text=f"on: workflow_call\njobs:\n  run:\n    uses: {workflow}@{self.NESTED_NEW}\n",
+        )
+        with self.assertRaises(ReviewBlocked) as caught:
+            self.resolve_caller(self.caller(OLD), self.caller(NEW))
+        self.assertEqual("external_execution", caught.exception.code)
+
+    def moved(self, old_text, new_text):
+        self.set_called(old_text=old_text, new_text=new_text)
+        return dependency_actions._check_reusable_workflow(
+            self, self.client, REPO, self.CALLED, OLD, NEW
+        )
+
+    @staticmethod
+    def jobs(*rows):
+        """Build a called workflow with one job per (job id, step uses) row."""
+        body = "".join(
+            f"  {job}:\n    steps:\n" + "".join(f"      - uses: {uses}\n" for uses in steps)
+            for job, steps in rows
+        )
+        return "on: workflow_call\njobs:\n" + body
+
+    def test_repeated_pin_moves_only_the_step_that_changed(self):
+        a, b = f"{self.NESTED}@{self.NESTED_SHA}", f"{self.NESTED}@{self.NESTED_NEW}"
+        result = self.moved(
+            self.jobs(("run", (a, a, b))), self.jobs(("run", (a, b, b)))
+        )
+        self.assertEqual([(self.NESTED, "", self.NESTED_SHA, self.NESTED_NEW, 1)], result)
+
+    def test_yaml_boolean_job_ids_cannot_hide_an_unpinned_nested_reference(self):
+        # PyYAML loads yes and on as the same True key, so one job would vanish.
+        hidden = (
+            "on: workflow_call\njobs:\n"
+            "  yes:\n    uses: ./local-workflow.yml\n"
+            f"  on:\n    steps:\n      - uses: {self.NESTED}@{self.NESTED_SHA}\n"
+        )
+        self.set_called(old_text=hidden, new_text=hidden)
+        with self.assertRaises(ReviewBlocked) as caught:
+            self.resolve_caller(self.caller(OLD), self.caller(NEW))
+        self.assertEqual("reference_unsupported", caught.exception.code)
+
+    def test_moved_nested_occurrences_count_against_the_reference_budget(self):
+        def body(sha):
+            steps = f"      - uses: {self.NESTED}@{sha}\n" * 201
+            return "on: workflow_call\njobs:\n  run:\n    steps:\n" + steps
+
+        self.set_called(
+            old_text=body(self.NESTED_SHA), new_text=body(self.NESTED_NEW)
+        )
+        with self.assertRaises(ReviewBlocked) as caught:
+            self.resolve_caller(self.caller(OLD), self.caller(NEW))
+        self.assertEqual("large_review_required", caught.exception.code)
+
+    def test_changed_count_of_an_unchanged_nested_pin_holds_explicitly(self):
+        def body(count):
+            steps = f"      - uses: {self.NESTED}@{self.NESTED_SHA}\n" * count
+            return "on: workflow_call\njobs:\n  run:\n    steps:\n" + steps
+
+        self.set_called(old_text=body(2), new_text=body(1))
+        with self.assertRaises(ReviewBlocked) as caught:
+            self.resolve_caller(self.caller(OLD), self.caller(NEW))
+        self.assertEqual("external_execution", caught.exception.code)
+
+    def test_swapped_jobs_review_each_move_as_its_own_update(self):
+        a, b = f"{self.NESTED}@{self.NESTED_SHA}", f"{self.NESTED}@{self.NESTED_NEW}"
+        result = self.moved(
+            self.jobs(("build", (a,)), ("publish", (b,))),
+            self.jobs(("build", (b,)), ("publish", (a,))),
+        )
+        self.assertEqual(
+            [
+                (self.NESTED, "", self.NESTED_SHA, self.NESTED_NEW, 1),
+                (self.NESTED, "", self.NESTED_NEW, self.NESTED_SHA, 1),
+            ],
+            result,
+        )
+
+    def test_reordered_jobs_keep_their_pins(self):
+        a, b = f"{self.NESTED}@{self.NESTED_SHA}", f"{self.NESTED}@{self.NESTED_NEW}"
+        result = self.moved(
+            self.jobs(("build", (a,)), ("publish", (b,))),
+            self.jobs(("publish", (b,)), ("build", (a,))),
+        )
+        self.assertEqual([], result)
+
+    def test_unrelated_inserted_step_shifts_no_pairing(self):
+        def body(*lines):
+            return "on: workflow_call\njobs:\n  run:\n    steps:\n" + "".join(
+                f"      - {line}\n" for line in lines
+            )
+
+        result = self.moved(
+            body("run: echo one", f"uses: {self.NESTED}@{self.NESTED_SHA}"),
+            body(
+                "run: echo zero",
+                "run: echo one",
+                f"uses: {self.NESTED}@{self.NESTED_NEW}",
+            ),
+        )
+        self.assertEqual(
+            [(self.NESTED, "", self.NESTED_SHA, self.NESTED_NEW, 1)], result
+        )
+
+    def test_nested_changes_that_cannot_be_paired_hold(self):
+        a, b = f"{self.NESTED}@{self.NESTED_SHA}", f"{self.NESTED}@{self.NESTED_NEW}"
+        other = f"example/other@{self.NESTED_SHA}"
+        cases = {
+            "one to two": (self.jobs(("j0", (a,))), self.jobs(("j0", (b,)), ("j1", (b,)))),
+            "one to many": (self.jobs(("j0", (a,))), self.jobs(("j0", (b,) * 201))),
+            "job renamed": (self.jobs(("build", (a,))), self.jobs(("make", (a,)))),
+            "moved to another job": (
+                self.jobs(("build", (a,)), ("publish", (other,))),
+                self.jobs(("build", (other,)), ("publish", (a,))),
+            ),
+            "action replaced": (self.jobs(("run", (a,))), self.jobs(("run", (other,)))),
+        }
+        for name, (old, new) in cases.items():
+            with self.subTest(name=name):
+                self.set_called(old_text=old, new_text=new)
+                with self.assertRaises(ReviewBlocked) as caught:
+                    self.resolve_caller(self.caller(OLD), self.caller(NEW))
+                self.assertEqual("external_execution", caught.exception.code)
+
+    def test_nested_pin_is_credited_to_the_caller_of_that_workflow(self):
+        other = ".github/workflows/other.yml"
+        quiet = "on: workflow_call\njobs:\n  run:\n    runs-on: x\n    steps: []\n"
+        self._add_tags(self.NESTED, "v4.0.0", self.NESTED_SHA)
+        self._add_tags(self.NESTED, "v4.0.1", self.NESTED_NEW)
+        self.set_metadata(self.NESTED, self.NESTED_SHA, self.NESTED_NEW)
+        self.set_called(new_text=self.called_with(f"{self.NESTED}@{self.NESTED_NEW}"))
+        self.source_store[(REPO, OLD, other)] = quiet
+        self.source_store[(REPO, NEW, other)] = quiet
+        graph = []
+        for manifest, called in (
+            (".github/workflows/a.yml", other),
+            (".github/workflows/b.yml", self.CALLED),
+        ):
+            self.set_workflow(
+                manifest,
+                f"jobs:\n  call:\n    uses: {REPO}/{called}@{OLD}\n",
+                f"jobs:\n  call:\n    uses: {REPO}/{called}@{NEW}\n",
+            )
+            rows = self.graph_row(manifest, REPO, OLD, NEW)
+            for entry in rows:
+                entry["name"] += "/" + called
+            graph += rows
+        pairs, _ = self.resolve(
+            graph,
+            [
+                self.workflow_patch(".github/workflows/a.yml"),
+                self.workflow_patch(".github/workflows/b.yml"),
+            ],
+        )
+        nested = next(new for _, new in pairs if new["name"] == self.NESTED)
+        self.assertEqual(
+            [".github/workflows/b.yml"],
+            [ref["manifest"] for ref in nested["references"]],
+        )
+        self.assertEqual(".github/workflows/b.yml", nested["manifest"])
+
+    def test_nested_pin_names_every_caller_of_that_workflow(self):
+        self._add_tags(self.NESTED, "v4.0.0", self.NESTED_SHA)
+        self._add_tags(self.NESTED, "v4.0.1", self.NESTED_NEW)
+        self.set_metadata(self.NESTED, self.NESTED_SHA, self.NESTED_NEW)
+        self.set_called(new_text=self.called_with(f"{self.NESTED}@{self.NESTED_NEW}"))
+        graph = []
+        manifests = (".github/workflows/a.yml", ".github/workflows/b.yml")
+        for manifest in manifests:
+            self.set_workflow(
+                manifest,
+                f"jobs:\n  call:\n    uses: {REPO}/{self.CALLED}@{OLD}\n",
+                f"jobs:\n  call:\n    uses: {REPO}/{self.CALLED}@{NEW}\n",
+            )
+            rows = self.graph_row(manifest, REPO, OLD, NEW)
+            for entry in rows:
+                entry["name"] += "/" + self.CALLED
+            graph += rows
+        pairs, _ = self.resolve(graph, [self.workflow_patch(m) for m in manifests])
+        nested = next(new for _, new in pairs if new["name"] == self.NESTED)
+        self.assertEqual(
+            list(manifests), sorted(ref["manifest"] for ref in nested["references"])
+        )
+
+    def test_missing_called_workflow_holds(self):
+        self.set_called()
+        del self.source_store[(REPO, NEW, self.CALLED)]
+        with self.assertRaises(ReviewBlocked) as caught:
+            self.resolve_caller(self.caller(OLD), self.caller(NEW))
+        self.assertEqual("source_incomplete", caught.exception.code)
+
+    def test_job_level_uses_must_name_a_workflow_file(self):
+        old = f"jobs:\n  call:\n    uses: {REPO}/sub/action@{OLD}\n"
+        with self.assertRaises(ReviewBlocked) as caught:
+            self.resolve_caller(old, old.replace(OLD, NEW))
+        self.assertEqual("reference_unsupported", caught.exception.code)
+
+    def test_step_pin_still_uses_action_metadata_not_workflow_reads(self):
+        path = ".github/workflows/test.yml"
+        old = f"jobs:\n  build:\n    steps:\n      - uses: {REPO}@{OLD}\n"
+        self.set_workflow(path, old, old.replace(OLD, NEW))
+        self.set_metadata(REPO, OLD, NEW)
+        pairs, _ = self.resolve(
+            self.graph_row(path, REPO, OLD, NEW), [self.workflow_patch(path)]
+        )
+        self.assertEqual([""], pairs[0][1]["action_paths"])
+
 
 if __name__ == "__main__":
     unittest.main()

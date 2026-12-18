@@ -198,6 +198,27 @@ class ConfigTests(unittest.TestCase):
         client.assert_not_called()
 
 
+def action_allow(name, old_sha, new_sha, changes=None):
+    """Allow verdict whose evidence is one direct Action pair."""
+    dependency = {
+        "ecosystem": "actions",
+        "name": name,
+        "old_sha": old_sha,
+        "new_sha": new_sha,
+        "references": [{"selector": "jobs.build.steps[0].uses"}],
+        **(changes or {}),
+    }
+    return {
+        "decision": "allow",
+        "summary": "Reviewed",
+        "evidence": {"dependencies": [dependency]},
+    }
+
+
+FLOW_OLD = "65a65fc" + "0" * 33
+FLOW_NEW = "1a2b3c4" + "0" * 33
+
+
 class SafetyTests(unittest.TestCase):
     def setUp(self):
         self.client = FakeGitHub()
@@ -233,6 +254,208 @@ class SafetyTests(unittest.TestCase):
             self.client.pr["title"] = f"Bump package from 1.0.0 to {target}"
             result = self.handle(dry_run=True)
             self.assertEqual(("merge", kind), (result["action"], result["bump"]))
+        self.assertEqual([], self.client.writes)
+
+    def test_commit_id_action_titles_reach_review_but_other_unknowns_hold(self):
+        # A pin with no version comment has no semver to read.
+        for title, name, old, new in (
+            (
+                "build(deps): bump peter-evans/create-issue-from-file from "
+                "c7bfcaa41a0dac97aa46625b35ca8cf979ae0f90 to "
+                "317443de07254248210a7c9e4ecd6633ed4822fa",
+                "peter-evans/create-issue-from-file",
+                "c7bfcaa41a0dac97aa46625b35ca8cf979ae0f90",
+                "317443de07254248210a7c9e4ecd6633ed4822fa",
+            ),
+            (
+                "chore(deps): bump example/flow from `65a65fc` to `08a4c22`",
+                "example/flow",
+                "65a65fc" + "1" * 33,
+                "08a4c22" + "2" * 33,
+            ),
+            (
+                "Bump example/flow/.github/workflows/x.yml from abcdef1234 to 0123456789ab",
+                "example/flow",
+                "abcdef1234" + "3" * 30,
+                "0123456789ab" + "4" * 28,
+            ),
+            (
+                "Bump actions/checkout from abcdef1 to fedcba2 in /.github/workflows",
+                "actions/checkout",
+                "abcdef1" + "5" * 33,
+                "fedcba2" + "6" * 33,
+            ),
+        ):
+            with self.subTest(title=title):
+                self.client.pr["title"] = title
+                self.review.return_value = action_allow(name, old, new)
+                result = self.handle(dry_run=True)
+                self.assertEqual("merge", result["action"])
+        self.assertEqual([], self.client.writes)
+        for title in (
+            "Bump package to the latest",
+            "Bump the actions group with 2 updates",
+            "Bump actions/checkout from abcdef1 to fedcba2 and more",
+            "build(deps): bump example/flow from `65a65fc to `08a4c22`",
+            "bump example/flow from 65a65fc to 08a4c22 (rc1)",
+            "Bump example/flow from abcdefg to fedcba2",
+        ):
+            with self.subTest(title=title):
+                self.client.pr["title"] = title
+                result = self.handle(dry_run=True)
+                self.assertEqual(
+                    ("hold", "prerelease or unknown upgrade"),
+                    (result["action"], result["reason"]),
+                )
+
+    def test_commit_id_titles_keep_the_prerelease_check_and_need_action_evidence(self):
+        # 1a2b3c4 reads like a prerelease suffix (digits, a, digit) in the
+        # title and in the body Dependabot writes.
+        title = "build(deps): bump example/flow from 65a65fc to 1a2b3c4"
+        self.client.pr["title"] = title
+        self.client.pr["body"] = (
+            "Bumps [example/flow](https://github.com/example/flow) "
+            "from 65a65fc to 1a2b3c4."
+        )
+        self.review.return_value = action_allow("example/flow", FLOW_OLD, FLOW_NEW)
+        self.assertEqual("merge", self.handle(dry_run=True)["action"])
+        self.client.pr["body"] = "Bumps example/flow from 1.0.0 to 2.0.0-rc1"
+        held = self.handle(dry_run=True)
+        self.assertEqual(
+            ("hold", "prerelease or unknown upgrade"), (held["action"], held["reason"])
+        )
+        self.client.pr["body"] = ""
+        wrong = {
+            "other repository": {"name": "example/other"},
+            "other old commit": {"old_sha": "9" * 40},
+            "other new commit": {"new_sha": "9" * 40},
+            "nested pair only": {"references": [{"selector": "nested:a/b.yml"}]},
+            "other ecosystem": {"ecosystem": "npm"},
+        }
+        for name, changes in wrong.items():
+            with self.subTest(name=name):
+                self.review.return_value = action_allow(
+                    "example/flow", FLOW_OLD, FLOW_NEW, changes
+                )
+                result = self.handle(dry_run=True)
+                self.assertEqual(
+                    ("hold", "commit-id title needs Action-only review evidence"),
+                    (result["action"], result["reason"]),
+                )
+        self.review.return_value = {
+            "decision": "allow",
+            "summary": "Reviewed",
+            "evidence": {"dependencies": []},
+        }
+        self.assertEqual("hold", self.handle(dry_run=True)["action"])
+
+    def test_prerelease_text_is_masked_only_where_it_is_a_title_id_echo(self):
+        # A title id inside a longer version token, or a hex run elsewhere in
+        # the title, is not an echo of the commit id and keeps its prerelease
+        # match.
+        self.review.return_value = action_allow("example/flow", FLOW_OLD, FLOW_NEW)
+        for title, body in (
+            ("build(deps): bump example/flow from 65a65fc to 1234b12", "to 1.2.1234b12"),
+            ("build(to 20251203-rc1): bump example/flow from 65a65fc to 1a2b3c4", ""),
+        ):
+            with self.subTest(title=title):
+                self.client.pr["title"] = title
+                self.client.pr["body"] = body
+                result = self.handle(dry_run=True)
+                self.assertEqual(
+                    ("hold", "prerelease or unknown upgrade"),
+                    (result["action"], result["reason"]),
+                )
+        self.client.pr["title"] = "build(deps): bump example/flow from 65a65fc to 1a2b3c4"
+        for body in ("from 65a65fc to 1a2b3c4.", "to `1a2b3c4`"):
+            with self.subTest(body=body):
+                self.client.pr["body"] = body
+                self.assertEqual("merge", self.handle(dry_run=True)["action"])
+        # A longer value that merely starts with the title id is a different
+        # token. It is never masked, so a prerelease-looking full echo holds.
+        for body in ("to 1a2b3c4" + "0" * 33 + ".", "to 1a2b3c4b2"):
+            with self.subTest(body=body):
+                self.client.pr["body"] = body
+                result = self.handle(dry_run=True)
+                self.assertEqual(
+                    ("hold", "prerelease or unknown upgrade"),
+                    (result["action"], result["reason"]),
+                )
+        # A joined suffix on an exact title id is still a version, not an echo.
+        for title_id, body in (
+            ("12345b2", "to 12345b2+linux.1"),
+            ("12345b2", "to 12345b2~1"),
+            ("12345b2", "to 12345b2^1"),
+            ("12345b2", "to 12345b2/x"),
+            ("12345b2", "to 12345b2:1"),
+            ("1234567", "to 1234567.dev1"),
+        ):
+            with self.subTest(joined=body):
+                self.setUp()
+                self.client.pr["title"] = (
+                    f"Bump example/flow from 65a65fc to {title_id}"
+                )
+                self.client.pr["body"] = body
+                self.review.return_value = action_allow(
+                    "example/flow", FLOW_OLD, title_id + "0" * (40 - len(title_id))
+                )
+                result = self.handle()
+                self.assertEqual(
+                    ("hold", "prerelease or unknown upgrade"),
+                    (result["action"], result["reason"]),
+                )
+                self.review.assert_not_called()
+                self.assertEqual([], self.client.writes)
+        self.client.pr["title"] = "Bump example/flow from 65a65fc to 1234567"
+        self.client.pr["body"] = "to 1234567b2"
+        self.review.return_value = action_allow(
+            "example/flow", FLOW_OLD, "1234567" + "0" * 33
+        )
+        result = self.handle()
+        self.assertEqual(
+            ("hold", "prerelease or unknown upgrade"),
+            (result["action"], result["reason"]),
+        )
+        self.assertEqual([], self.client.writes)
+
+    def test_commit_id_titles_wait_without_a_write_when_not_current_and_passing(self):
+        self.client.pr["title"] = (
+            "build(deps): bump example/flow from 65a65fc to 1a2b3c4"
+        )
+        self.review.return_value = action_allow("example/flow", FLOW_OLD, FLOW_NEW)
+        cases = {
+            "behind": lambda: self.client.pr.update(mergeable_state="behind"),
+            "dirty": lambda: self.client.pr.update(mergeable_state="dirty"),
+            "failing": lambda: self.client.checks[0].update(conclusion="failure"),
+            "failing on an older base": lambda: (
+                self.client.checks[0].update(conclusion="failure"),
+                setattr(self.client, "comparison_base", "older-base"),
+            ),
+        }
+        for name, change in cases.items():
+            with self.subTest(name=name):
+                self.setUp()
+                self.client.pr["title"] = (
+                    "build(deps): bump example/flow from 65a65fc to 1a2b3c4"
+                )
+                change()
+                result = self.handle()
+                self.assertEqual(
+                    ("hold", bot.COMMIT_ID_WAITS), (result["action"], result["reason"])
+                )
+                self.assertEqual([], self.client.writes)
+                self.review.assert_not_called()
+
+    def test_commit_id_action_title_still_needs_the_review_to_allow_it(self):
+        self.client.pr["title"] = (
+            "build(deps): bump actions/checkout from `abcdef1` to `fedcba2`"
+        )
+        self.review.side_effect = bot.ReviewBlocked(
+            "stable version identity is unresolved", "identity_unresolved"
+        )
+        result = self.handle()
+        self.assertEqual("hold", result["action"])
+        self.assertEqual("identity_unresolved", result["reason_code"])
         self.assertEqual([], self.client.writes)
 
     def test_same_head_ci_change_after_review_prevents_approval_and_merge(self):
@@ -649,6 +872,37 @@ class SafetyTests(unittest.TestCase):
         self.assertEqual("wait", result["action"])
         self.assertEqual({}, alerts.actionable({"decisions": [result], "errors": []}))
         self.assertEqual([], self.client.writes)
+
+    def test_title_change_between_evaluation_and_refresh_stops_all_writes(self):
+        original = self.client.request
+        calls = 0
+
+        def request(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            result = original(*args, **kwargs)
+            if calls == 2:
+                result["title"] = "build(deps): bump example/flow from 65a65fc to 1a2b3c4"
+            return result
+
+        self.client.request = request
+        result = self.handle()
+        self.assertEqual("wait", result["action"])
+        self.assertEqual([], self.client.writes)
+
+    def test_title_change_after_approval_never_reaches_merge(self):
+        original = self.client.request
+
+        def request(method, path, *args, **kwargs):
+            value = original(method, path, *args, **kwargs)
+            if method == "GET" and self.client.writes:
+                value["title"] = "Bump something else"
+            return value
+
+        self.client.request = request
+        with self.assertRaises(bot.AutomationError):
+            self.handle()
+        self.assertEqual(["POST"], [method for method, _, _ in self.client.writes])
 
     def test_pending_ci_during_review_refresh_waits_without_an_alert(self):
         original = self.client.request
@@ -1139,6 +1393,18 @@ class RepairRoutingTests(unittest.TestCase):
             lane = FakeLane(held)
             self.assertNotEqual("automatic repair held: x", self.handle(lane)["reason"])
             self.assertEqual([], lane.attempts)
+
+    def test_commit_id_title_failing_ci_makes_no_repair_attempt(self):
+        self.client.pr["title"] = (
+            "build(deps): bump example/flow from 65a65fc to 1a2b3c4"
+        )
+        lane = FakeLane({"action": "repaired", "reason": "repair published"})
+        result = self.handle(lane)
+        self.assertEqual(
+            ("hold", bot.COMMIT_ID_WAITS), (result["action"], result["reason"])
+        )
+        self.assertEqual([], lane.attempts)
+        self.assertEqual([], self.client.writes)
 
     def test_unconfigured_repair_keeps_the_existing_failed_ci_hold(self):
         result = self.handle(FakeLane(None))

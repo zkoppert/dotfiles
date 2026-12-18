@@ -19,7 +19,7 @@ Missing, invalid, or empty scope stops processing.
 - Stable patch, minor, and major upgrades use the same checks, without a coverage-setting threshold.
 - At least one check must succeed, and all reported checks must pass or have a neutral or skipped conclusion.
 - Pending, missing, or failed checks prevent approval.
-- Human comments and reviews, unknown versions, prereleases, and existing deferred auto-merge prevent action.
+- Human comments and reviews, unknown versions (except same-tag Docker digest refreshes under the Docker digest rule and commit-id Action titles, which the review judges), prereleases, and existing deferred auto-merge prevent action.
 - Your manual comments and reviews also stop automation; only marked machine-generated activity is exempt.
 - The existing dependency exclusion still applies.
 - The runner requests a Dependabot rebase once for each head revision that needs one.
@@ -98,7 +98,11 @@ Docker Hub's official library must serve the image, the tag must be a stable rel
 The registry answer is checked against the hash of the manifest bytes it returns.
 CI must pass on the exact head and still match at approval and merge. Anything missing or ambiguous keeps the manual hold.
 Stable tag-referenced Action updates and other package ecosystems retain their existing version-based collection path.
-The commit-pin recovery lane does not interpret mutable major aliases or reusable workflow updates as verified SHA replacements.
+The commit-pin recovery lane does not interpret mutable major aliases as verified SHA replacements.
+The review reads job-level reusable-workflow pins (`jobs.<id>.uses` at a 40-character SHA) like step pins.
+It reads the called workflow at both commits from immutable source. Every nested `uses:` must be SHA-pinned. A nested Action whose pin moved is reviewed as its own update, with stable-tag identity, metadata checks and its upstream diff, and its vulnerability state stays unknown until the advisory queries succeed. Nested pins are paired by job, Action and position among that Action's uses in the job, so a plain job reorder or an inserted `run:` step adds no hold, and each moved pin is reviewed as its own update. A pin moved to an older commit, such as one side of a swap between jobs, still holds because its upstream comparison is not ahead. Added, removed, relocated or replaced nested uses (including a renamed job, an Action moved to another job or a changed count), non-string job ids, and moved nested reusable workflows, need manual review. Each moved nested occurrence counts toward the 200-reference limit. The 100 KB complete-change cap still applies to the whole evidence.
+Edits to the caller's `secrets:` block or other workflow fields still need manual review.
+A Dependabot title that names only commit ids (`build(deps): bump owner/repo from <40-character id> to <40-character id>`, or short ids in backticks) reaches the review without a semver check. The review still holds it unless both pinned commits are the targets of stable `vX.Y.Z` tags. The prerelease check still applies to the title and body, with only the title's own ids masked: a body echo of a title id is masked only when it is followed by whitespace, the end of the text, or closing punctuation then either, so a joined suffix such as `+build`, `~1` or `.dev1` keeps it a version. Short ids may be bare or in backticks. A commit-id title, including a numeric-version or slash-named lookalike, is an actionable hold before the review, with no rebase request and no repair attempt, while its branch is behind, conflicted or failing. This is the exception to the rebase rules above. The stable-tag check therefore comes before any write. The review evidence must hold a direct Action pair for the named repository whose commits start with the title's ids.
 The graph supplies dependency mappings; the model cross-checks the full covered manifest patch against that list.
 This is not an independent deterministic parser for every manifest format.
 Findings, invalid model responses, and reviewer failures also prevent approval.
