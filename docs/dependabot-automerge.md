@@ -431,6 +431,7 @@ A separate positive control confirms that the canary file becomes readable only 
 ## Replay a decision offline
 `scripts/dependabot_replay.py` records one PR's GitHub reads once, then replays its decision with no network.
 `python3 scripts/dependabot_replay.py record OWNER/REPO NUMBER out.json` reads through the write-blocked preview transport and stubs the model, so it costs no review call.
+Add `--assume-open` for a PR people already merged or closed: it replays the PR's fixed head as if open, and the recording says so.
 `python3 scripts/dependabot_replay.py replay out.json` decides again from the file and exits nonzero when an invariant breaks.
 The recording also holds the PyPI release lookups and Docker Hub digest lookups the review makes, so replay touches no network.
 Replay refuses every write, treats a read the recording lacks as an outage, and `violations()` reports attempted writes, incomplete recordings and a merge without an allow verdict.

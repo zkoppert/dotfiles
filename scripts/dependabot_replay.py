@@ -27,6 +27,16 @@ from dependabot_api import AutomationError, GitHub
 from dependency_failures import ReviewBlocked
 
 VERSION = 1
+# For a PR people already merged or closed: replay its immutable head and base as
+# if it were still open, so the review path runs. The recording says it did this.
+ASSUMED_OPEN = {
+    "state": "open",
+    "draft": False,
+    "mergeable": True,
+    "mergeable_state": "clean",
+    "auto_merge": None,
+    "merged": False,
+}
 EVIDENCE_HASH = re.compile(r"Evidence hash: ([0-9a-f]{64})")
 
 
@@ -44,6 +54,7 @@ class RecordingClient(GitHub):
         self.live_pypi = pypi or dependency_review.pypi_release
         self.live_registry = registry or dependabot_docker.docker_hub_digest
         self.reads: dict[str, Any] = {}
+        self.open_pull: str | None = None
 
     def _lookup(self, kind: str, subject: str, live: Any, *args: str) -> Any:
         key = _key(kind, subject)
@@ -68,6 +79,8 @@ class RecordingClient(GitHub):
         if method != "GET":
             raise AutomationError("recording transport refuses GitHub writes")
         value = self.transport.request("GET", path, expression=expression)
+        if path == self.open_pull:
+            value = {**value, **ASSUMED_OPEN}
         key = _key(path, expression)
         if key in self.reads and self.reads[key] != value:
             raise AutomationError(f"GitHub changed during recording: {path}")
@@ -219,16 +232,20 @@ def record(
     login: str | None = None,
     pypi: Any = None,
     registry: Any = None,
+    assume_open: bool = False,
 ) -> dict[str, Any]:
     """Record a write-blocked dry run of one PR as a replayable snapshot."""
     client = RecordingClient(transport, pypi, registry)
-    login = login or client.request("GET", "/user", expression=".login")
+    if assume_open:
+        client.open_pull = f"/repos/{repo}/pulls/{number}"
+    login = login or client.request("GET", "/user")["login"]
     replay = run_decision(client, repo, number, login)
     return {
         "version": VERSION,
         "repo": repo,
         "number": number,
         "login": login,
+        "assumed_open": assume_open,
         "head_sha": replay.result["sha"],
         "decision": {
             key: replay.result[key]
@@ -291,11 +308,16 @@ def main(argv: list[str] | None = None) -> int:
     capture.add_argument("repo")
     capture.add_argument("number", type=int)
     capture.add_argument("output", type=Path)
+    capture.add_argument(
+        "--assume-open",
+        action="store_true",
+        help="Treat a merged or closed PR as open, to replay its review path.",
+    )
     play = commands.add_parser("replay", help="Decide offline from a recording.")
     play.add_argument("recording", type=Path)
     args = parser.parse_args(argv)
     if args.command == "record":
-        recording = record(args.repo, args.number)
+        recording = record(args.repo, args.number, assume_open=args.assume_open)
         args.output.write_text(json.dumps(recording))
         print(json.dumps(recording["decision"]))
         return 0

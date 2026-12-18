@@ -144,6 +144,42 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual([], replay.violations(run, recording))
         self.assertEqual(recording["decision"]["action"], run.result["action"])
 
+    def test_record_reads_the_login_from_the_whole_user_object(self):
+        # gh-axi returns a bare, unquoted string for a scalar jq expression, so the
+        # login must come from the JSON object, as the scan reads it.
+        class User(PullTransport):
+            def request(self, method, path, payload=None, expression="."):
+                if path == "/user":
+                    assert expression == ".", expression
+                    return {"login": "reviewer-bot"}
+                return super().request(method, path, payload, expression)
+
+        fixture = fixtures.ActionCollectionTests("setUp")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.build({fixtures.WORKFLOW: fixtures.ROOT_STEP})
+        fixture.graph = fixture.graph_pair(fixtures.WORKFLOW)
+
+        recording = replay.record(CONSUMER, 1, User(fixture))
+
+        self.assertEqual("reviewer-bot", recording["login"])
+
+    def test_assume_open_replays_a_pr_people_already_closed(self):
+        fixture = fixtures.ActionCollectionTests("setUp")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.build({fixtures.WORKFLOW: fixtures.ROOT_STEP})
+        fixture.graph = fixture.graph_pair(fixtures.WORKFLOW)
+        closed = PullTransport(fixture)
+        closed.pr.update(state="closed", merged=True, mergeable=None)
+
+        held = replay.record(CONSUMER, 1, closed, login="bot")
+        opened = replay.record(CONSUMER, 1, closed, login="bot", assume_open=True)
+
+        self.assertEqual("not an open, non-draft PR", held["decision"]["reason"])
+        self.assertEqual("merge", opened["decision"]["action"])
+        self.assertTrue(opened["assumed_open"])
+
     def test_old_one_megabyte_cap_returns_the_old_hold_reason(self):
         # No-op check: without the 4 MB cap the same evidence held for size.
         recording = self.large_bundle_pr()
