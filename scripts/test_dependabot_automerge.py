@@ -51,13 +51,17 @@ class FakeGitHub:
         self.writes = []
         self.merge_response = {"merged": True}
         self.comparison_base = None
+        self.files = []
 
     def request(self, method, path, payload=None, expression="."):
         if method != "GET":
             self.writes.append((method, path, payload))
             return self.merge_response if path.endswith("/merge") else {}
         if "/compare/" in path:
-            return {"merge_base": self.comparison_base or self.pr["base"]["sha"]}
+            return {
+                "merge_base": self.comparison_base or self.pr["base"]["sha"],
+                "files": copy.deepcopy(self.files),
+            }
         return copy.deepcopy(self.pr)
 
     def pages(self, path, expression="."):
@@ -867,6 +871,188 @@ class SafetyTests(unittest.TestCase):
         with self.assertRaises(bot.AutomationError):
             bot.handle(self.client, CONFIG, "other/unlisted", 7, "operator", False)
         self.assertEqual([], self.client.writes)
+
+
+OLD = "a" * 64
+NEW = "b" * 64
+
+
+def docker_patch(old=OLD, new=NEW, tag="3.15.2-slim", image="python", tail=""):
+    return (
+        "@@ -1,3 +1,3 @@\n"
+        f"-FROM {image}:{tag}@sha256:{old}{tail}\n"
+        f"+FROM {image}:{tag}@sha256:{new}{tail}\n"
+        " WORKDIR /app\n"
+    )
+
+
+class DockerDigestTests(unittest.TestCase):
+    """SCR-339 approved rule: same tag, official image, registry digest, passing CI."""
+
+    def setUp(self):
+        self.client = FakeGitHub()
+        self.client.pr.update(
+            title="Bump python from 3.15.2-slim to 3.15.2-slim", changed_files=1
+        )
+        self.client.files = [
+            {"filename": "Dockerfile", "status": "modified", "patch": docker_patch()}
+        ]
+        self.registry = {("python", "3.15.2-slim"): f"sha256:{NEW}"}
+        review = mock.patch.object(bot, "review", side_effect=AssertionError("source review"))
+        review.start()
+        self.addCleanup(review.stop)
+
+    def handle(self, dry_run=False):
+        return bot.handle(
+            self.client,
+            CONFIG,
+            REPO,
+            7,
+            "operator",
+            dry_run,
+            registry=lambda image, tag: self.registry.get((image, tag)),
+        )
+
+    def assert_held(self, text):
+        result = self.handle()
+        self.assertEqual("hold", result["action"])
+        self.assertIn(text, result["reason"])
+        self.assertEqual([], self.client.writes)
+
+    def test_verified_digest_refresh_is_approved_and_merged_on_the_exact_head(self):
+        result = self.handle()
+        self.assertEqual("merged", result["action"])
+        self.assertEqual(
+            ["POST", "PUT"], [method for method, *_ in self.client.writes]
+        )
+        self.assertEqual("abc123", self.client.writes[-1][2]["sha"])
+
+    def test_dry_run_decides_merge_without_writing(self):
+        self.assertEqual("merge", self.handle(dry_run=True)["action"])
+        self.assertEqual([], self.client.writes)
+
+    def test_registry_digest_mismatch_or_missing_holds(self):
+        for value in (f"sha256:{OLD}", None, f"sha256:{'c' * 64}"):
+            self.registry[("python", "3.15.2-slim")] = value
+            self.assert_held("official registry")
+
+    def test_failing_pending_or_missing_ci_holds_or_waits(self):
+        self.client.checks[0]["conclusion"] = "failure"
+        self.assertEqual("hold", self.handle()["action"])
+        self.client.checks[0].update(status="in_progress", conclusion=None)
+        self.assertEqual("wait", self.handle()["action"])
+        self.assertEqual([], self.client.writes)
+
+    def test_ci_for_a_different_head_never_counts(self):
+        self.client.checks[0]["head_sha"] = "other"
+        self.assertNotEqual("merged", self.handle()["action"])
+        self.assertEqual([], self.client.writes)
+
+    def test_changed_tag_or_image_or_extra_edit_holds(self):
+        cases = {
+            "tag": "-FROM python:3.15.2-slim@sha256:%s\n+FROM python:3.15.3-slim@sha256:%s\n",
+            "image": "-FROM python:3.15.2-slim@sha256:%s\n+FROM pypy:3.15.2-slim@sha256:%s\n",
+            "extra": "-FROM python:3.15.2-slim@sha256:%s\n+FROM python:3.15.2-slim@sha256:%s\n-RUN a\n+RUN b\n",
+            "stage": "-FROM python:3.15.2-slim@sha256:%s\n+FROM python:3.15.2-slim@sha256:%s AS x\n",
+            "same": "-FROM python:3.15.2-slim@sha256:%s\n+FROM python:3.15.2-slim@sha256:%s\n",
+        }
+        for name, body in cases.items():
+            digests = (OLD, OLD) if name == "same" else (OLD, NEW)
+            self.client.files[0]["patch"] = "@@ -1 +1 @@\n" + body % digests
+            with self.subTest(name):
+                self.assert_held("Docker patch")
+
+    def test_nonofficial_unpinned_or_prerelease_sources_hold(self):
+        for image, tag in (
+            ("ghcr.io/acme/app", "1.0"),
+            ("acme/app", "1.0"),
+            ("python", "3.16.0a2-slim"),
+            ("python", "3.16.0rc1"),
+        ):
+            self.client.pr["title"] = f"Bump {image.split('/')[-1]} from {tag} to {tag}"
+            self.client.files[0]["patch"] = docker_patch(image=image, tag=tag)
+            self.registry[(image, tag)] = f"sha256:{NEW}"
+            with self.subTest(image=image, tag=tag):
+                self.assertEqual("hold", self.handle()["action"])
+        self.client.pr["title"] = "Bump python from 3.15.2-slim to 3.15.2-slim"
+        self.client.files[0]["patch"] = "@@ -1 +1 @@\n-FROM python:3.15.2-slim\n+FROM python:3.15.2-slim@sha256:%s\n" % NEW
+        self.assert_held("Docker patch")
+
+    def test_prerelease_tags_are_rejected_by_the_rule_itself(self):
+        for tag in ("3.16.0a2-slim", "3.16.0rc1", "1.0-beta.2", "nightly-dev"):
+            with self.subTest(tag=tag), self.assertRaises(bot.ReviewBlocked):
+                bot.dependabot_docker.digest_pair(docker_patch(tag=tag))
+        self.assertEqual(
+            ("python", "3.15.2-slim", OLD, NEW),
+            bot.dependabot_docker.digest_pair(docker_patch()),
+        )
+
+    def test_mixed_files_missing_patch_or_stale_branch_hold(self):
+        base = self.client.files[0]
+        for files, count in (
+            ([base, {"filename": "app.py", "status": "modified", "patch": "@@ -1 +1 @@\n-a\n+b\n"}], 2),
+            ([{**base, "filename": "requirements.txt"}], 1),
+            ([{key: value for key, value in base.items() if key != "patch"}], 1),
+            ([{**base, "status": "renamed"}], 1),
+            ([base], 2),
+        ):
+            self.client.files, self.client.pr["changed_files"] = files, count
+            with self.subTest(files=[f["filename"] for f in files], count=count):
+                self.assertEqual("hold", self.handle()["action"])
+        self.client.files, self.client.pr["changed_files"] = [base], 1
+        self.client.comparison_base = "older"
+        self.client.pr["mergeable_state"] = "clean"
+        self.assertEqual("hold", self.handle()["action"])
+        self.assertEqual([], self.client.writes)
+
+    def test_ordinary_unknown_upgrades_keep_their_hold(self):
+        self.client.pr["title"] = "Bump python from `abc1234` to `def5678`"
+        self.assertEqual("prerelease or unknown upgrade", self.handle()["reason"])
+
+
+class DockerHubTests(unittest.TestCase):
+    """The real resolver must reject a manifest that does not hash to its header."""
+
+    def fetch(self, body, header):
+        import io
+
+        class Response(io.BytesIO):
+            headers = {"Docker-Content-Digest": header}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fetch(request, timeout):
+            url = getattr(request, "full_url", request)
+            if "auth.docker.io" in url:
+                return Response(b'{"token": "t"}')
+            self.assertIn("/v2/library/python/manifests/3.15.2-slim", url)
+            return Response(body)
+
+        return fetch
+
+    def test_digest_is_the_hash_of_the_served_manifest(self):
+        import hashlib
+
+        body = b'{"schemaVersion": 2}'
+        digest = "sha256:" + hashlib.sha256(body).hexdigest()
+        self.assertEqual(
+            digest,
+            bot.dependabot_docker.docker_hub_digest(
+                "python", "3.15.2-slim", self.fetch(body, digest)
+            ),
+        )
+        with self.assertRaises(bot.ReviewBlocked):
+            bot.dependabot_docker.docker_hub_digest(
+                "python", "3.15.2-slim", self.fetch(body, f"sha256:{OLD}")
+            )
+
+    def test_non_official_names_are_refused_before_any_request(self):
+        with self.assertRaises(bot.ReviewBlocked):
+            bot.dependabot_docker.docker_hub_digest("acme/app", "1", fetch=None)
 
 
 class FakeLane:

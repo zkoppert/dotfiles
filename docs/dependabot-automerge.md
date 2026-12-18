@@ -89,6 +89,13 @@ This preserves CRLF, Unicode separators, and missing final newlines without exec
 Truncated trees, missing objects, unaccounted paths, mode changes, symlinks, submodules, and binary changes still prevent approval.
 Each Action collection permits at most 400 uncached evidence requests and 200 changed references, with finite tree, object, byte and diff-work budgets. A blob above 1 MB or complete patches above 100 KB require manual review.
 Automatic large-change review is not enabled. A checksum, filename or generated-file label never substitutes for source review.
+
+The one exception is the Docker digest rule, which has no source to review because the dependency graph shows no change.
+A PR qualifies only when its title keeps the same tag on both sides and every changed file is a modified `Dockerfile` with a complete patch.
+Each patch must replace exactly one `FROM image:tag@sha256:...` line with the same line and a different digest.
+Docker Hub's official library must serve the image, the tag must be a stable release, and the new digest must equal the registry's digest for that tag.
+The registry answer is checked against the hash of the manifest bytes it returns.
+CI must pass on the exact head and still match at approval and merge. Anything missing or ambiguous keeps the manual hold.
 Stable tag-referenced Action updates and other package ecosystems retain their existing version-based collection path.
 The commit-pin recovery lane does not interpret mutable major aliases or reusable workflow updates as verified SHA replacements.
 The graph supplies dependency mappings; the model cross-checks the full covered manifest patch against that list.

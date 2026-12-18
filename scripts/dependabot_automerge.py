@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import dependabot_docker
 import dependabot_repair
 import yaml
 from dependabot_alerts import publish
@@ -102,6 +103,26 @@ def check_state(client: GitHub, repo: str, sha: str) -> str:
     return classify_ci(checks, statuses, sha)
 
 
+def versioned(pr: dict[str, Any]) -> bool:
+    return detect_bump(pr) in {"patch", "minor", "major"}
+
+
+def docker_security(
+    client: GitHub, repo: str, pr: dict[str, Any], registry: Any
+) -> dict[str, Any]:
+    """Stand in for the source review with the digest rule's evidence and exact-head CI."""
+    docker = dependabot_docker.verify(client, repo, pr, registry)
+    context = collect_ci_context(client, repo, pr["head"]["sha"])
+    if classify_ci(context["checks"], context["statuses"], pr["head"]["sha"]) != "passing":
+        raise ReviewBlocked("CI is not passing on the exact head")
+    names = ", ".join(f"{u['image']}:{u['tag']}" for u in docker["updates"])
+    return {
+        "decision": "allow",
+        "summary": f"digest-only refresh of official image {names} matches the registry",
+        "evidence": {"consumer_context": context, "docker": docker},
+    }
+
+
 def evaluate(
     client: GitHub, repo: str, pr: dict[str, Any], login: str
 ) -> tuple[str, str]:
@@ -117,7 +138,9 @@ def evaluate(
         return "hold", "base repository does not match policy"
     if skipped_dependency_match(pr):
         return "hold", "dependency excluded by existing safety policy"
-    if is_prerelease_target(pr) or detect_bump(pr) not in {"patch", "minor", "major"}:
+    if is_prerelease_target(pr) or (
+        not versioned(pr) and not dependabot_docker.is_candidate(pr)
+    ):
         return "hold", "prerelease or unknown upgrade"
     root = f"/repos/{repo}"
     number = pr["number"]
@@ -198,6 +221,7 @@ def handle(
     login: str,
     dry_run: bool,
     lane: dependabot_repair.Lane | None = None,
+    registry: Any = None,
 ) -> dict[str, Any]:
     if not in_scope(repo, config):
         raise AutomationError(f"repository outside policy: {repo}")
@@ -256,11 +280,18 @@ def handle(
                         "repair receipt does not match the evaluated revision",
                         "repair_unverified",
                     )
-            security = (
-                review(client, repo, pr, repair=receipt)
-                if receipt is not None
-                else review(client, repo, pr)
-            )
+            if dependabot_docker.is_candidate(pr):
+                if receipt is not None:
+                    raise ReviewBlocked("repaired head cannot use the Docker digest rule")
+                security = docker_security(
+                    client, repo, pr, registry or dependabot_docker.docker_hub_digest
+                )
+            else:
+                security = (
+                    review(client, repo, pr, repair=receipt)
+                    if receipt is not None
+                    else review(client, repo, pr)
+                )
             result["security_review"] = {
                 key: value for key, value in security.items() if key != "evidence"
             }
