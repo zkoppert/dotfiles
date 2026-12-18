@@ -274,6 +274,17 @@ def pypi_release(name: str, version: str) -> tuple[str, str | None, str | None]:
                 "source_unavailable",
             )
         folder = sources_found[0][0]
+        # Any other stubs/<name> anywhere in the release text is a second folder.
+        if any(
+            name.lower() != folder.lower()
+            for name in re.findall(
+                r"stubs/([A-Za-z0-9][A-Za-z0-9_.-]*)", description, re.IGNORECASE
+            )
+        ):
+            raise ReviewBlocked(
+                "PyPI typeshed source directory is missing or ambiguous",
+                "source_unavailable",
+            )
     return "https://github.com/" + repository, revision, folder
 
 

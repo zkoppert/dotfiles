@@ -597,9 +597,9 @@ class EvidenceTests(unittest.TestCase):
         sentence = "The source for this package can be found in the\n"
         cases = {
             "missing": "",
-            "label and link disagree": f"{sentence}[`stubs/pytz`]({tree}other)\n",
-            "link is not the canonical tree": f"{sentence}[`stubs/pytz`](https://evil.example/stubs/pytz)\n",
-            "nested directory": f"{sentence}[`stubs/pytz/sub`]({tree}pytz/sub)\n",
+            "label and link disagree": f"{sentence}[`stubs/pytz`]({tree}PyTZ) directory.\n",
+            "link is not the canonical tree": f"{sentence}[`stubs/pytz`](https://evil.example/stubs/pytz) directory.\n",
+            "nested directory": f"{sentence}[`stubs/pytz/sub`]({tree}pytz/sub) directory.\n",
             "two declarations": TYPESHED_SOURCE + TYPESHED_SOURCE,
             "a second mention split across lines": TYPESHED_SOURCE
             + "It can be\nfound in the other directory.\n",
@@ -607,6 +607,10 @@ class EvidenceTests(unittest.TestCase):
             + "It CAN BE FOUND IN the other directory.\n",
             "a second folder named in the source sentence": sentence
             + "[`stubs/pytz`](" + tree + "pytz) and `stubs/PyYAML` directories.\n",
+            "a second folder named outside the counted phrases": TYPESHED_SOURCE
+            + "The source for this package also includes `stubs/behave`.\n",
+            "a second folder named in another case": TYPESHED_SOURCE
+            + "It also draws on `STUBS/other`.\n",
             "a second tree link spelled in another case": TYPESHED_SOURCE
             + "See also github.com/Python/typeshed/tree/main/stubs/other.\n",
             "a second tree link in other words": TYPESHED_SOURCE
