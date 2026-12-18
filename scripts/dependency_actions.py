@@ -366,8 +366,11 @@ def _check_metadata_security(
                     )
 
 
-def _nested_references(text: str) -> set[tuple[str, str, str]]:
-    """Return every uses: of a called workflow, requiring each to be SHA-pinned."""
+def _nested_references(text: str) -> set[tuple[str, str, str, bool]]:
+    """Return every uses: of a called workflow, requiring each to be SHA-pinned.
+
+    The last item says whether the reference is a job-level reusable workflow.
+    """
     _validate_yaml_events(text)
     try:
         _validate_mapping(yaml.compose(text, Loader=SafeLoader))
@@ -378,7 +381,7 @@ def _nested_references(text: str) -> set[tuple[str, str, str]]:
         _blocked(f"reusable workflow is invalid YAML: {exc}", "reference_unsupported")
     if not isinstance(workflow, dict) or not isinstance(workflow.get("jobs"), dict):
         _blocked("reusable workflow must define jobs", "reference_unsupported")
-    found: set[tuple[str, str, str]] = set()
+    found: set[tuple[str, str, str, bool]] = set()
     for job in workflow["jobs"].values():
         if not isinstance(job, dict):
             _blocked("reusable workflow job is invalid", "reference_unsupported")
@@ -396,7 +399,7 @@ def _nested_references(text: str) -> set[tuple[str, str, str]]:
                     "reusable workflow delegates to an unpinned or local reference",
                     "external_execution",
                 )
-            found.add((parsed[0].lower(), parsed[1], parsed[2]))
+            found.add((parsed[0].lower(), parsed[1], parsed[2], node is job))
     return found
 
 
@@ -407,21 +410,43 @@ def _check_reusable_workflow(
     workflow_path: str,
     old_sha: str,
     new_sha: str,
-) -> None:
+) -> list[tuple[str, str, str, str]]:
     """Read the called workflow at both commits from immutable source.
 
-    Nested references are not reviewed as code here, so they must stay
-    identical; a moved nested pin would run code no one read.
+    Returns each nested Action whose pin moved as (repo, subpath, old, new);
+    the caller reviews each as its own update. Anything else that changes in
+    the nested set would run code no one read, so it holds.
     """
-    nested = [
+    old_refs, new_refs = (
         _nested_references(_read_text(source, client, repo, commit, workflow_path))
         for commit in (old_sha, new_sha)
-    ]
-    if nested[0] != nested[1]:
+    )
+    moved: list[tuple[str, str, str, str]] = []
+
+    def by_identity(refs: set[tuple[str, str, str, bool]]) -> dict[Any, set[str]]:
+        grouped: dict[Any, set[str]] = {}
+        for name, subpath, sha, reusable in refs:
+            grouped.setdefault((name, subpath, reusable), set()).add(sha)
+        return grouped
+
+    old_by, new_by = by_identity(old_refs), by_identity(new_refs)
+    if old_by.keys() != new_by.keys():
         _blocked(
-            "reusable workflow changes a nested Action reference",
+            "reusable workflow adds or removes a nested Action",
             "external_execution",
         )
+    for identity, old_shas in sorted(old_by.items()):
+        new_shas = new_by[identity]
+        if old_shas == new_shas:
+            continue
+        name, subpath, reusable = identity
+        if reusable or len(old_shas) != 1 or len(new_shas) != 1:
+            _blocked(
+                "reusable workflow moves a nested workflow or ambiguous Action pin",
+                "external_execution",
+            )
+        moved.append((name, subpath, next(iter(old_shas)), next(iter(new_shas))))
+    return moved
 
 
 def _normalize_graph_pairs(
@@ -822,21 +847,7 @@ def resolve(
 
     for update in updates:
         key = (update["repo"], update["old_sha"], update["new_sha"])
-        bucket = grouped.setdefault(
-            key,
-            {
-                "references": [],
-                "manifests": set(),
-                "subpaths": set(),
-                "workflow_subpaths": set(),
-                "step_subpaths": set(),
-                "old_hints": set(),
-                "new_hints": set(),
-                "missing_graph": False,
-                "old_vulnerabilities": [],
-                "new_vulnerabilities": [],
-            },
-        )
+        bucket = grouped.setdefault(key, _new_bucket())
         graph_keys = {
             (
                 update["manifest"],
@@ -885,6 +896,32 @@ def resolve(
             "graph_conflict",
         )
 
+    # A moved nested pin is reviewed like any other Action update. The graph
+    # does not list it, so its vulnerability state stays unknown until the
+    # advisory queries run.
+    for (action_repo, old_sha, new_sha), bucket in sorted(list(grouped.items())):
+        for subpath in sorted(bucket["workflow_subpaths"]):
+            for name, nested_path, old, new in _check_reusable_workflow(
+                source, client, action_repo, subpath, old_sha, new_sha
+            ):
+                nested = grouped.setdefault((name, old, new), _new_bucket())
+                nested["subpaths"].add(nested_path)
+                nested["step_subpaths"].add(nested_path)
+                nested["manifests"].update(bucket["manifests"])
+                nested["missing_graph"] = True
+                nested["references"].append(
+                    {
+                        "manifest": sorted(bucket["manifests"])[0],
+                        "selector": f"nested:{action_repo}/{subpath}",
+                        "subpath": nested_path,
+                        "old_sha": old,
+                        "new_sha": new,
+                        "old_version_hint": None,
+                        "new_version_hint": None,
+                        "graph_status": "missing",
+                    }
+                )
+
     if not grouped or len(grouped) > 10:
         _blocked(
             "Action dependency count exceeds the supported review scope",
@@ -907,10 +944,6 @@ def resolve(
                 )
             canonical_repos[action_repo] = metadata
         for subpath in sorted(bucket["subpaths"]):
-            if subpath in bucket["workflow_subpaths"]:
-                _check_reusable_workflow(
-                    source, client, action_repo, subpath, old_sha, new_sha
-                )
             if subpath in bucket["step_subpaths"]:
                 _check_metadata_security(
                     source, client, action_repo, subpath, old_sha, new_sha
@@ -969,6 +1002,21 @@ def resolve(
         }
         pairs.append((old, new))
     return pairs, manifests
+
+
+def _new_bucket() -> dict[str, Any]:
+    return {
+        "references": [],
+        "manifests": set(),
+        "subpaths": set(),
+        "workflow_subpaths": set(),
+        "step_subpaths": set(),
+        "old_hints": set(),
+        "new_hints": set(),
+        "missing_graph": False,
+        "old_vulnerabilities": [],
+        "new_vulnerabilities": [],
+    }
 
 
 def _dedupe_json_list(values: list[Any]) -> list[Any]:

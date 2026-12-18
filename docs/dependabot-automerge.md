@@ -99,7 +99,7 @@ CI must pass on the exact head and still match at approval and merge. Anything m
 Stable tag-referenced Action updates and other package ecosystems retain their existing version-based collection path.
 The commit-pin recovery lane does not interpret mutable major aliases as verified SHA replacements.
 The review reads job-level reusable-workflow pins (`jobs.<id>.uses` at a 40-character SHA) like step pins.
-It reads the called workflow at both commits from immutable source. Every nested `uses:` must be SHA-pinned and identical at both commits; otherwise the update needs manual review.
+It reads the called workflow at both commits from immutable source. Every nested `uses:` must be SHA-pinned. A nested Action whose pin moved is reviewed as its own update, with stable-tag identity, metadata checks and its upstream diff, and its vulnerability state stays unknown until the advisory queries succeed. Added, removed or ambiguous nested pins, and moved nested reusable workflows, need manual review. The 100 KB complete-change cap still applies to the whole evidence.
 Edits to the caller's `secrets:` block or other workflow fields still need manual review.
 A Dependabot title that names only commit ids (`build(deps): bump owner/repo from <40-character id> to <40-character id>`, or short ids in backticks) reaches the review without a semver check. The review still holds it unless both pinned commits are the targets of stable `vX.Y.Z` tags.
 The graph supplies dependency mappings; the model cross-checks the full covered manifest patch against that list.

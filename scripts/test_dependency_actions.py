@@ -569,22 +569,71 @@ class DependencyActionsTests(unittest.TestCase):
             )
         self.assertEqual("reference_unsupported", caught.exception.code)
 
-    def test_reusable_workflow_nested_references_must_be_pinned_and_unchanged(self):
-        bodies = {
-            "unpinned": (
-                "on: workflow_call\njobs:\n  run:\n    steps:\n"
-                f"      - uses: {self.NESTED}@v4\n"
+    NESTED_NEW = "f" * 40
+
+    def called_with(self, nested_line):
+        return (
+            "on: workflow_call\njobs:\n  run:\n    steps:\n"
+            f"      - uses: {nested_line}\n"
+        )
+
+    def test_reusable_workflow_nested_references_must_be_pinned(self):
+        for name, new_body in {
+            "unpinned": self.called_with(f"{self.NESTED}@v4"),
+            "local": self.called_with("./local-action"),
+        }.items():
+            with self.subTest(name=name):
+                self.set_called(new_text=new_body)
+                with self.assertRaises(ReviewBlocked) as caught:
+                    self.resolve_caller(self.caller(OLD), self.caller(NEW))
+                self.assertEqual("external_execution", caught.exception.code)
+
+    def test_moved_nested_pin_is_reviewed_as_its_own_action_update(self):
+        # The captain chose to review each moved inner Action, not to hold.
+        self._add_tags(self.NESTED, "v4.0.0", self.NESTED_SHA)
+        self._add_tags(self.NESTED, "v4.0.1", self.NESTED_NEW)
+        self.set_metadata(self.NESTED, self.NESTED_SHA, self.NESTED_NEW)
+        self.set_called(
+            new_text=self.called_with(f"{self.NESTED}@{self.NESTED_NEW}")
+        )
+        pairs, _ = self.resolve_caller(self.caller(OLD), self.caller(NEW))
+        by_name = {new["name"]: (old, new) for old, new in pairs}
+        self.assertEqual({REPO, self.NESTED}, set(by_name))
+        old, new = by_name[self.NESTED]
+        self.assertEqual(
+            (self.NESTED_SHA, self.NESTED_NEW), (old["pinned_sha"], new["pinned_sha"])
+        )
+        self.assertEqual(("v4.0.0", "v4.0.1"), (old["version"], new["version"]))
+        self.assertEqual("partial", new["graph_coverage"])
+        self.assertIsNone(new["vulnerabilities"])
+
+    def test_moved_nested_pin_still_needs_a_stable_tag_and_safe_metadata(self):
+        self._add_tags(self.NESTED, "v4.0.0", self.NESTED_SHA)
+        self.set_metadata(self.NESTED, self.NESTED_SHA, self.NESTED_NEW)
+        self.set_called(
+            new_text=self.called_with(f"{self.NESTED}@{self.NESTED_NEW}")
+        )
+        with self.assertRaises(ReviewBlocked) as caught:
+            self.resolve_caller(self.caller(OLD), self.caller(NEW))
+        self.assertEqual("identity_unresolved", caught.exception.code)
+        self._add_tags(self.NESTED, "v4.0.1", self.NESTED_NEW)
+        docker = "name: a\nruns:\n  using: docker\n  image: Dockerfile\n"
+        self.set_metadata(self.NESTED, self.NESTED_SHA, self.NESTED_NEW, text=docker)
+        with self.assertRaises(ReviewBlocked) as caught:
+            self.resolve_caller(self.caller(OLD), self.caller(NEW))
+        self.assertEqual("external_execution", caught.exception.code)
+
+    def test_reusable_workflow_cannot_add_remove_or_move_nested_workflows(self):
+        other = "example/other"
+        for name, new_body in {
+            "added": self.called_with(f"{self.NESTED}@{self.NESTED_SHA}")
+            + f"      - uses: {other}@{self.NESTED_NEW}\n",
+            "replaced": self.called_with(f"{other}@{self.NESTED_NEW}"),
+            "nested-workflow": (
+                "on: workflow_call\njobs:\n  run:\n"
+                f"    uses: {other}/.github/workflows/x.yml@{self.NESTED_NEW}\n"
             ),
-            "local": (
-                "on: workflow_call\njobs:\n  run:\n    steps:\n"
-                "      - uses: ./local-action\n"
-            ),
-            "moved": (
-                "on: workflow_call\njobs:\n  run:\n    steps:\n"
-                f"      - uses: {self.NESTED}@{'f' * 40}\n"
-            ),
-        }
-        for name, new_body in bodies.items():
+        }.items():
             with self.subTest(name=name):
                 self.set_called(new_text=new_body)
                 with self.assertRaises(ReviewBlocked) as caught:
