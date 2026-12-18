@@ -198,22 +198,25 @@ class ConfigTests(unittest.TestCase):
         client.assert_not_called()
 
 
-def action_allow(title, **changes):
-    """Allow verdict whose evidence is the direct Action pair the title names."""
-    match = bot.SHA_ONLY_TITLE.fullmatch(title)
+def action_allow(name, old_sha, new_sha, changes=None):
+    """Allow verdict whose evidence is one direct Action pair."""
     dependency = {
         "ecosystem": "actions",
-        "name": "/".join(match["name"].split("/")[:2]),
-        "old_sha": match["old"].strip("`").ljust(40, "0"),
-        "new_sha": match["new"].strip("`").ljust(40, "0"),
+        "name": name,
+        "old_sha": old_sha,
+        "new_sha": new_sha,
         "references": [{"selector": "jobs.build.steps[0].uses"}],
-        **changes,
+        **(changes or {}),
     }
     return {
         "decision": "allow",
         "summary": "Reviewed",
         "evidence": {"dependencies": [dependency]},
     }
+
+
+FLOW_OLD = "65a65fc" + "0" * 33
+FLOW_NEW = "1a2b3c4" + "0" * 33
 
 
 class SafetyTests(unittest.TestCase):
@@ -255,17 +258,37 @@ class SafetyTests(unittest.TestCase):
 
     def test_commit_id_action_titles_reach_review_but_other_unknowns_hold(self):
         # A pin with no version comment has no semver to read.
-        for title in (
-            "build(deps): bump peter-evans/create-issue-from-file from "
-            "c7bfcaa41a0dac97aa46625b35ca8cf979ae0f90 to "
-            "317443de07254248210a7c9e4ecd6633ed4822fa",
-            "chore(deps): bump example/flow from `65a65fc` to `08a4c22`",
-            "Bump example/flow/.github/workflows/x.yml from abcdef1234 to 0123456789ab",
-            "Bump actions/checkout from abcdef1 to fedcba2 in /.github/workflows",
+        for title, name, old, new in (
+            (
+                "build(deps): bump peter-evans/create-issue-from-file from "
+                "c7bfcaa41a0dac97aa46625b35ca8cf979ae0f90 to "
+                "317443de07254248210a7c9e4ecd6633ed4822fa",
+                "peter-evans/create-issue-from-file",
+                "c7bfcaa41a0dac97aa46625b35ca8cf979ae0f90",
+                "317443de07254248210a7c9e4ecd6633ed4822fa",
+            ),
+            (
+                "chore(deps): bump example/flow from `65a65fc` to `08a4c22`",
+                "example/flow",
+                "65a65fc" + "1" * 33,
+                "08a4c22" + "2" * 33,
+            ),
+            (
+                "Bump example/flow/.github/workflows/x.yml from abcdef1234 to 0123456789ab",
+                "example/flow",
+                "abcdef1234" + "3" * 30,
+                "0123456789ab" + "4" * 28,
+            ),
+            (
+                "Bump actions/checkout from abcdef1 to fedcba2 in /.github/workflows",
+                "actions/checkout",
+                "abcdef1" + "5" * 33,
+                "fedcba2" + "6" * 33,
+            ),
         ):
             with self.subTest(title=title):
                 self.client.pr["title"] = title
-                self.review.return_value = action_allow(title)
+                self.review.return_value = action_allow(name, old, new)
                 result = self.handle(dry_run=True)
                 self.assertEqual("merge", result["action"])
         self.assertEqual([], self.client.writes)
@@ -286,14 +309,15 @@ class SafetyTests(unittest.TestCase):
                 )
 
     def test_commit_id_titles_keep_the_prerelease_check_and_need_action_evidence(self):
-        title = "build(deps): bump example/flow from 65a65fc to 3a5b9c1"
-        self.client.pr["title"] = title
-        self.review.return_value = action_allow(title)
-        self.assertEqual("merge", self.handle(dry_run=True)["action"])
-        # Commit ids that read like a prerelease suffix are not prerelease text.
+        # 1a2b3c4 reads like a prerelease suffix (digits, b, digit) in the
+        # title and in the body Dependabot writes.
         title = "build(deps): bump example/flow from 65a65fc to 1a2b3c4"
         self.client.pr["title"] = title
-        self.review.return_value = action_allow(title)
+        self.client.pr["body"] = (
+            "Bumps [example/flow](https://github.com/example/flow) "
+            "from 65a65fc to 1a2b3c4."
+        )
+        self.review.return_value = action_allow("example/flow", FLOW_OLD, FLOW_NEW)
         self.assertEqual("merge", self.handle(dry_run=True)["action"])
         self.client.pr["body"] = "Bumps example/flow from 1.0.0 to 2.0.0-rc1"
         held = self.handle(dry_run=True)
@@ -310,7 +334,9 @@ class SafetyTests(unittest.TestCase):
         }
         for name, changes in wrong.items():
             with self.subTest(name=name):
-                self.review.return_value = action_allow(title, **changes)
+                self.review.return_value = action_allow(
+                    "example/flow", FLOW_OLD, FLOW_NEW, changes
+                )
                 result = self.handle(dry_run=True)
                 self.assertEqual(
                     ("hold", "commit-id title needs Action-only review evidence"),

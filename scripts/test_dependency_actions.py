@@ -699,6 +699,16 @@ class DependencyActionsTests(unittest.TestCase):
             self.resolve_caller(self.caller(OLD), self.caller(NEW))
         self.assertEqual("large_review_required", caught.exception.code)
 
+    def test_changed_count_of_an_unchanged_nested_pin_holds_explicitly(self):
+        def body(count):
+            steps = f"      - uses: {self.NESTED}@{self.NESTED_SHA}\n" * count
+            return "on: workflow_call\njobs:\n  run:\n    steps:\n" + steps
+
+        self.set_called(old_text=body(2), new_text=body(1))
+        with self.assertRaises(ReviewBlocked) as caught:
+            self.resolve_caller(self.caller(OLD), self.caller(NEW))
+        self.assertEqual("external_execution", caught.exception.code)
+
     def test_missing_called_workflow_holds(self):
         self.set_called()
         del self.source_store[(REPO, NEW, self.CALLED)]

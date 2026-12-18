@@ -171,9 +171,18 @@ def evaluate(
     # both pinned commits to be the targets of stable vX.Y.Z tags before an
     # allow verdict, so the title gate only defers to it here.
     sha_only = SHA_ONLY_TITLE.fullmatch(pr.get("title") or "") is not None
-    # Commit ids can look like a prerelease suffix (3a5...), so the title check
-    # runs without them; the body and any prerelease text still hold.
-    scanned = {**pr, "title": COMMIT_ID_TEXT.sub("ID", pr["title"])} if sha_only else pr
+    # A commit id can look like a prerelease suffix (3a5...), and Dependabot
+    # repeats the ids in the body, so only the title's own two ids are masked.
+    scanned = pr
+    if sha_only:
+        match = SHA_ONLY_TITLE.fullmatch(pr["title"])
+        ids = [match[key].strip("`") for key in ("old", "new")]
+        mask = re.compile("|".join(map(re.escape, ids)), re.IGNORECASE)
+        scanned = {
+            **pr,
+            "title": COMMIT_ID_TEXT.sub("ID", pr["title"]),
+            "body": mask.sub("ID", pr.get("body") or ""),
+        }
     if is_prerelease_target(scanned) or (
         not sha_only and detect_bump(pr) not in {"patch", "minor", "major"}
     ):

@@ -447,7 +447,7 @@ def _check_reusable_workflow(
             continue
         name, subpath, reusable = identity
         old_shas, new_shas = set(old_list), set(new_list)
-        if reusable or len(old_shas) != 1 or len(new_shas) != 1:
+        if reusable or old_shas == new_shas or len(old_shas) != 1 or len(new_shas) != 1:
             _blocked(
                 "reusable workflow moves a nested workflow or ambiguous Action pin",
                 "external_execution",
