@@ -1081,6 +1081,29 @@ class PackagePatchesTests(SourceTestCase):
                 with self.assertRaisesRegex(ReviewBlocked, "patch unavailable: stubs/pytz/empty.pyi"):
                     self.collect(before, after, files=[listed[0]] + padding)
 
+    def test_a_nonempty_listed_patch_cannot_stand_in_for_an_empty_file(self):
+        # GitHub never sends a patch for an empty file, so a row claiming one
+        # contradicts the trees; the rebuilt empty patch must still hold.
+        with_empty = self.stubs({"a.pyi": b"2\n", "empty.pyi": b""})
+        without = self.stubs({"a.pyi": b"1\n"})
+        listed = [
+            {"filename": "stubs/pytz/a.pyi", "status": "modified", "patch": "@@"},
+            {"filename": "stubs/pytz/empty.pyi", "status": "added", "patch": "@@"},
+        ]
+        for name, (old, new, status) in {
+            "addition": (without, with_empty, "added"),
+            "removal": (with_empty, self.stubs({"a.pyi": b"1\n"}), "removed"),
+        }.items():
+            with self.subTest(name):
+                before, after = self.states(old, new)
+                rows = [dict(listed[0]), dict(listed[1], status=status)]
+                if name == "removal":
+                    rows[0]["status"] = "modified"
+                with self.assertRaisesRegex(
+                    ReviewBlocked, "patch unavailable: stubs/pytz/empty.pyi"
+                ):
+                    self.collect(before, after, files=rows)
+
     def test_a_list_that_omits_a_changed_path_holds_at_any_size(self):
         before, after = self.states(
             self.stubs({"a.pyi": b"1\n", "b.pyi": b"1\n"}),

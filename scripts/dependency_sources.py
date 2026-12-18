@@ -686,4 +686,10 @@ def package_patches(
         {"filename": path, "status": kinds[path]} for path in sorted(changes)
     ]
     rows, covered = _inventory(inventory, None)
-    return prefix, _verified_patches(objects, rows, covered, changes)
+    verified = _verified_patches(objects, rows, covered, changes)
+    # GitHub gives an empty file no patch, so the listed patch checked above
+    # can't prove it; a rebuilt empty patch means a zero-byte add or removal.
+    for record in verified:
+        if record["patch"] == "":
+            raise _unavailable(f"patch unavailable: {record['path']}")
+    return prefix, verified

@@ -611,8 +611,12 @@ class EvidenceTests(unittest.TestCase):
             + "The source for this package also includes `stubs/behave`.\n",
             "a second folder named in another case": TYPESHED_SOURCE
             + "It also draws on `STUBS/other`.\n",
+            "a second folder that differs only in case": TYPESHED_SOURCE
+            + "The source also includes `stubs/PYTZ`.\n",
             "a second tree link spelled in another case": TYPESHED_SOURCE
             + "See also github.com/Python/typeshed/tree/main/stubs/other.\n",
+            "a second tree link for the same folder at another ref": TYPESHED_SOURCE
+            + "See also https://github.com/Python/typeshed/tree/other/stubs/pytz\n",
             "a second tree link in other words": TYPESHED_SOURCE
             + "See also [`stubs/other`](" + tree + "other).\n",
             "a second mention elsewhere": TYPESHED_SOURCE

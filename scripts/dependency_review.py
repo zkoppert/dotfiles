@@ -274,9 +274,11 @@ def pypi_release(name: str, version: str) -> tuple[str, str | None, str | None]:
                 "source_unavailable",
             )
         folder = sources_found[0][0]
-        # Any other stubs/<name> anywhere in the release text is a second folder.
+        # Any other stubs/<name> anywhere in the release text is a second folder;
+        # tree paths are case-sensitive, so STUBS/other matches the token but
+        # stubs/PYTZ is not stubs/pytz.
         if any(
-            name.lower() != folder.lower()
+            name != folder
             for name in re.findall(
                 r"stubs/([A-Za-z0-9][A-Za-z0-9_.-]*)", description, re.IGNORECASE
             )
