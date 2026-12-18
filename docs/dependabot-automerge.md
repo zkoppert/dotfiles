@@ -43,6 +43,7 @@ Both releases must identify the same GitHub source repository and match the requ
 The collector accepts the `GitHub` source label and checks it against other declared source links.
 Typeshed packages use the exact source commit from each release's metadata instead of nonexistent version tags.
 Both commit links must use the canonical typeshed repository and match their displayed full commit identities.
+For these packages the review covers only the `stubs/<folder>/` directory that publishes the package, compared as verified immutable trees between the two commits, so changes elsewhere in typeshed are not collected. Every changed file in the folder is reviewed in full. A missing, duplicated or unconfirmed folder (checked against `METADATA.toml` and any `stub_distribution` override), a folder with no changes, a symlink, submodule, mode change, binary file, or a blob or patch over the limits requires manual review.
 Missing, conflicting, redirected, oversized, or unavailable metadata still prevents approval.
 The collector reads up to ten upstream comparison pages, covering at most 1,000 commits.
 Every page must retain the same source history and supply the expected number of unique commits.

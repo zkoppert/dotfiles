@@ -572,11 +572,13 @@ def collect(
             )
         source = new.get("source_repository_url")
         before = after = None
+        typeshed = False
         if not source:
             source, before = pypi_release(old["name"], old["version"])
             target_source, after = pypi_release(new["name"], new["version"])
             if source != target_source:
                 raise ReviewBlocked(f"PyPI upstream source changed: {new['name']}")
+            typeshed = before is not None and after is not None
         upstream = source_repo(source)
         before = before or resolve_tag(evidence_client, upstream, old["version"])
         after = after or resolve_tag(evidence_client, upstream, new["version"])
@@ -596,15 +598,27 @@ def collect(
         comparison = upstream_comparison(evidence_client, upstream, before, after)
         # GitHub returns up to 300 files on page one, regardless of commit page size.
         # https://docs.github.com/en/rest/commits/commits#compare-two-commits
-        patches = (
-            dependency_sources.collect_patches(
-                immutable, upstream, before, after, comparison["files"]
+        scope = None
+        if typeshed:
+            # The published stub package is only its own folder, so review that
+            # folder completely instead of the whole repository's comparison.
+            scope, patches = dependency_sources.package_patches(
+                immutable, upstream, before, after, new["name"]
             )
-            if actions
-            else checked_modes(
-                client, upstream, before, after, checked_patches(comparison["files"])
+        else:
+            patches = (
+                dependency_sources.collect_patches(
+                    immutable, upstream, before, after, comparison["files"]
+                )
+                if actions
+                else checked_modes(
+                    client,
+                    upstream,
+                    before,
+                    after,
+                    checked_patches(comparison["files"]),
+                )
             )
-        )
         dependencies.append(
             {
                 "name": new["name"],
@@ -617,6 +631,7 @@ def collect(
                 "new_sha": after,
                 "advisories": active,
                 "patches": patches,
+                **({"review_scope": scope} if scope else {}),
                 **(
                     {
                         "action_paths": new["action_paths"],

@@ -771,6 +771,117 @@ class CollectPatchesTests(SourceTestCase):
         )
 
 
+class PackagePatchesTests(SourceTestCase):
+    """SCR-339 part 3: a typeshed stub package is exactly its own folder."""
+
+    META = b'version = "1.0.*"\n'
+
+    def stubs(self, files, **extra):
+        return {
+            "stubs/pytz/METADATA.toml": self.META,
+            **{f"stubs/pytz/{name}": data for name, data in files.items()},
+            **extra,
+        }
+
+    def states(self, old, new):
+        return self.api.commit(old), self.api.commit(new)
+
+    def collect(self, before, after, name="types-pytz"):
+        return sources.package_patches(self.api, REPO, before, after, name)
+
+    def test_reviews_every_file_in_the_folder_and_ignores_everything_else(self):
+        outside = {f"stdlib/m{n}.pyi": b"a\n" for n in range(20)}
+        before, after = self.states(
+            self.stubs({"a.pyi": b"x\n", "sub/b.pyi": b"y\n"}, **outside),
+            self.stubs(
+                {"a.pyi": b"x2\n", "sub/b.pyi": b"y2\n", "c.pyi": b"z\n"},
+                **{k: b"changed\n" for k in outside},
+                **{"stubs/other/METADATA.toml": b"v\n"},
+            ),
+        )
+
+        scope, patches = self.collect(before, after)
+
+        self.assertEqual("stubs/pytz/", scope)
+        self.assertEqual(
+            ["stubs/pytz/a.pyi", "stubs/pytz/c.pyi", "stubs/pytz/sub/b.pyi"],
+            [item["path"] for item in patches],
+        )
+        self.assertEqual(
+            ["+x2", "+z", "+y2"],
+            [line for item in patches for line in item["patch"].split("\n") if line.startswith("+")],
+        )
+        fetched = {
+            call.rsplit("/", 1)[1] for call in self.api.calls if "/git/blobs/" in call
+        }
+        self.assertNotIn(self.api.blob_sha(after, "stdlib/m0.pyi"), fetched)
+
+    def test_folder_name_keeps_published_case(self):
+        files = {"stubs/PyYAML/METADATA.toml": self.META, "stubs/PyYAML/a.pyi": b"1\n"}
+        before = self.api.commit(files)
+        after = self.api.commit({**files, "stubs/PyYAML/a.pyi": b"2\n"})
+
+        scope, _ = self.collect(before, after, "types-PyYAML")
+
+        self.assertEqual("stubs/PyYAML/", scope)
+
+    def test_renamed_stub_distribution_holds(self):
+        meta = b'stub_distribution = "types-renamed"\n'
+        base = {"stubs/pytz/METADATA.toml": meta}
+        before = self.api.commit({**base, "stubs/pytz/a.pyi": b"1\n"})
+        after = self.api.commit({**base, "stubs/pytz/a.pyi": b"2\n"})
+
+        # Only the default folder name is derived; a renamed distribution would
+        # need a scan of every folder's metadata, so it holds instead.
+        for name in ("types-pytz", "types-renamed"):
+            with self.subTest(name):
+                self.assertBlocked("source_incomplete", self.collect, before, after, name)
+
+    def test_uncertain_package_scope_holds(self):
+        good = self.stubs({"a.pyi": b"1\n"})
+        changed = self.stubs({"a.pyi": b"2\n"})
+        cases = {
+            "folder missing": (good, {"stubs/other/METADATA.toml": b"v\n"}),
+            "no stubs directory": (good, {"README": b"r\n"}),
+            "metadata missing": (good, {"stubs/pytz/a.pyi": b"2\n"}),
+            "metadata malformed": (
+                good,
+                {"stubs/pytz/METADATA.toml": b"= nope", "stubs/pytz/a.pyi": b"2\n"},
+            ),
+            "two folders match": (
+                good,
+                {**changed, "stubs/Pytz/METADATA.toml": self.META},
+            ),
+            "new package": ({"README": b"r\n"}, changed),
+            "no change inside": (good, {**good, "stdlib/x.pyi": b"1\n"}),
+            "folder is a symlink": (
+                good,
+                {"stubs/pytz": ("120000", b"elsewhere")},
+            ),
+            "symlink inside": (good, {**changed, "stubs/pytz/l": ("120000", b"a.pyi")}),
+            "binary inside": (good, {**good, "stubs/pytz/b.bin": b"\0"}),
+        }
+        for name, (old, new) in cases.items():
+            with self.subTest(name):
+                before, after = self.states(old, new)
+                with self.assertRaises(ReviewBlocked):
+                    self.collect(before, after)
+
+    def test_non_stub_distribution_names_hold(self):
+        before, after = self.states(self.stubs({"a": b"1\n"}), self.stubs({"a": b"2\n"}))
+        for name in ("pytz", "types-", "types"):
+            with self.subTest(name), self.assertRaises(ReviewBlocked):
+                self.collect(before, after, name)
+
+    def test_oversized_in_package_change_still_holds(self):
+        before, after = self.states(
+            self.stubs({"a.pyi": b"1\n"}),
+            self.stubs({"a.pyi": b"x" * (sources.MAX_BLOB_BYTES + 1)}),
+        )
+
+        self.assertBlocked("large_review_required", self.collect, before, after)
+
+
 class PatchRepresentationTests(unittest.TestCase):
     def test_round_trip_matches_git_for_line_ending_and_newline_edges(self):
         cases = [

@@ -509,11 +509,15 @@ class EvidenceTests(unittest.TestCase):
             return response
 
         request = self.api.request
+        scoped = [{**PATCH, "path": "stubs/pytz/a.pyi", "previous_path": ""}]
         with (
             mock.patch.object(security, "urlopen", side_effect=metadata),
             mock.patch.object(
                 security, "resolve_tag", side_effect=AssertionError("no version tags")
             ),
+            mock.patch.object(
+                sources, "package_patches", return_value=("stubs/pytz/", scoped)
+            ) as package,
             mock.patch.object(self.api, "request", side_effect=request) as calls,
         ):
             evidence = security.collect(self.api, "example/repo", PR)
@@ -522,7 +526,12 @@ class EvidenceTests(unittest.TestCase):
             (OLD, NEW, "python/typeshed"),
             tuple(dependency[key] for key in ("old_sha", "new_sha", "repository")),
         )
-        self.assertEqual(PATCH["patch"], dependency["patches"][0]["patch"])
+        # SCR-339 part 3: the package folder, not the whole comparison, is reviewed.
+        self.assertEqual(scoped, dependency["patches"])
+        self.assertEqual("stubs/pytz/", dependency["review_scope"])
+        self.assertEqual(
+            ("python/typeshed", OLD, NEW, "types-pytz"), package.call_args.args[1:]
+        )
         self.assertEqual(2, len(urls))
         self.assertIn(
             mock.call(

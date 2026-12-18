@@ -12,6 +12,7 @@ import base64
 import binascii
 import hashlib
 import re
+import tomllib
 from typing import Any
 
 from dependency_failures import ReviewBlocked
@@ -331,6 +332,15 @@ def collect_patches(
     _changed_files(
         objects, objects.root_tree(before), objects.root_tree(after), "", changes
     )
+    return _verified_patches(objects, rows, covered, changes)
+
+
+def _verified_patches(
+    objects: _Objects,
+    rows: list[tuple[dict[str, Any], str, str]],
+    covered: dict[str, str],
+    changes: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]],
+) -> list[dict[str, Any]]:
     if covered.keys() != changes.keys():
         missing = sorted(changes.keys() - covered.keys())
         extra = sorted(covered.keys() - changes.keys())
@@ -571,3 +581,83 @@ def _reconstructs(old: bytes, new: bytes, patch: str) -> bool:
         return apply_patch(old, patch) == new
     except ReviewBlocked:
         return False
+
+
+def _stub_folder(
+    objects: _Objects, commit: str, folder: str, distribution: str
+) -> str:
+    """Return the tree ID of stubs/<folder>, proving it publishes `distribution`."""
+    entries = objects.tree(objects.root_tree(commit))
+    stubs = entries.get("stubs")
+    if not stubs or stubs["type"] != "tree":
+        raise _incomplete("typeshed stubs folder is missing")
+    package = objects.tree(stubs["sha"]).get(folder)
+    if not package or package["type"] != "tree":
+        raise _incomplete(f"typeshed stub folder is missing: stubs/{folder}")
+    metadata = objects.tree(package["sha"]).get("METADATA.toml")
+    if not metadata or metadata["mode"] not in REGULAR:
+        raise _incomplete(f"typeshed stub metadata is missing: stubs/{folder}")
+    try:
+        declared = tomllib.loads(_text(objects.blob(metadata), "METADATA.toml"))
+    except tomllib.TOMLDecodeError as exc:
+        raise _incomplete("typeshed stub metadata is malformed") from exc
+    # typeshed publishes stubs/<folder> as types-<folder> unless it says otherwise.
+    published = declared.get("stub_distribution", f"types-{folder}")
+    if not isinstance(published, str) or _normalize(published) != distribution:
+        raise _incomplete(f"typeshed folder does not publish {distribution}")
+    return package["sha"]
+
+
+def _normalize(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def package_patches(
+    client: Any, repo: str, before: str, after: str, name: str
+) -> tuple[str, list[dict[str, Any]]]:
+    """Return the folder and verified patches for one typeshed stub package.
+
+    The folder is the published package, so changes elsewhere in the repository
+    never reach the reviewed artifact. Comparing folder trees directly also avoids
+    the compare API's whole-repository file cap. Any doubt about which folder
+    publishes the package blocks the review.
+    """
+    distribution = _normalize(name)
+    if not distribution.startswith("types-") or distribution == "types-":
+        raise _incomplete("typeshed distribution name is not a stub package")
+    folder_name = distribution.removeprefix("types-")
+    objects = _Objects(client, repo)
+    # Folder names keep their published case and separators, so match them
+    # exactly in the listing instead of trusting the normalized name.
+    folders = set()
+    for commit in (before, after):
+        stubs = objects.tree(objects.root_tree(commit)).get("stubs")
+        if not stubs or stubs["type"] != "tree":
+            raise _incomplete("typeshed stubs folder is missing")
+        folders.add(
+            tuple(
+                sorted(
+                    item
+                    for item in objects.tree(stubs["sha"])
+                    if _normalize(item) == folder_name
+                )
+            )
+        )
+    if len(folders) != 1 or len(next(iter(folders))) != 1:
+        raise _incomplete(f"typeshed stub folder is missing or ambiguous: {name}")
+    folder = next(iter(folders))[0]
+    old_tree = _stub_folder(objects, before, folder, distribution)
+    new_tree = _stub_folder(objects, after, folder, distribution)
+    changes: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] = {}
+    _changed_files(objects, old_tree, new_tree, f"stubs/{folder}/", changes)
+    files = [
+        {
+            "filename": path,
+            "status": (
+                "added" if old is None else "removed" if new is None else "modified"
+            ),
+        }
+        for path, (old, new) in sorted(changes.items())
+    ]
+    rows, covered = _inventory(files, None)
+    return f"stubs/{folder}/", _verified_patches(objects, rows, covered, changes)
