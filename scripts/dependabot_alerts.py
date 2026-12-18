@@ -27,6 +27,33 @@ LOG = logging.getLogger("dependabot-automerge")
 GROUP = "dependabot-automerge-help"
 
 
+NETWORK_MARKERS = ("enetunreach", "timed out", "network", "could not resolve host")
+
+
+def unreachable(errors: list[str]) -> bool:
+    """Whether scan errors show GitHub could not be reached at all."""
+    return any(
+        marker in error.lower() for error in errors for marker in NETWORK_MARKERS
+    )
+
+
+def outage_path(report_path: Path) -> Path:
+    return report_path.with_suffix(".outage.json")
+
+
+def outage_kinds(report_path: Path) -> list[str]:
+    """Failure kinds already announced since the last clean run.
+
+    Unreadable state means no banner is remembered, so an alert may repeat
+    but is never lost.
+    """
+    try:
+        kinds = json.loads(outage_path(report_path).read_text())
+    except (OSError, ValueError):
+        return []
+    return kinds if isinstance(kinds, list) else []
+
+
 class AlertHistoryError(OSError):
     """Notification history could not be saved, so delivery cannot be deduplicated."""
 
@@ -445,6 +472,12 @@ def notify(report: dict[str, Any], report_path: Path) -> None:
         target = directory / f"{digest}.json"
         save(target, snapshot)
         try:
+            if (
+                "github-unreachable" in outage_kinds(report_path)
+                and not report.get("decisions")
+                and unreachable(report.get("errors", []))
+            ):
+                raise OSError("GitHub is unreachable; help report not published")
             destination = publish_gist(snapshot, report_path)
         except (
             AutomationError,
@@ -494,7 +527,7 @@ def publish(report: dict[str, Any], path: Path) -> None:
                     )
     except OSError:
         try:
-            emergency_help(report)
+            emergency_help(report, report_path=path, kind="storage")
         except (OSError, ValueError, subprocess.SubprocessError):
             LOG.exception("The emergency help alert also failed")
         raise
@@ -503,18 +536,41 @@ def publish(report: dict[str, Any], path: Path) -> None:
 def emergency_help(
     report: dict[str, Any],
     message: str = "Dependabot couldn't save its report. Check ~/Library/Logs/triage-dependabot.log.",
+    report_path: Path | None = None,
+    kind: str = "storage",
 ) -> None:
     receipt = os.environ.get("DEPENDABOT_FALLBACK_ALERT_SENT")
+    known = outage_kinds(report_path) if report_path else []
     if report.get("fallback_alert_sent") or (receipt and Path(receipt).exists()):
+        report["fallback_alert_sent"] = True
+        return
+    if kind in known:
+        # One banner per failure kind until a clean run ends the outage.
         report["fallback_alert_sent"] = True
         return
     send_alert(message)
     report["fallback_alert_sent"] = True
+    if report_path:
+        try:
+            save(outage_path(report_path), [*known, kind])
+        except OSError:
+            LOG.warning("Unable to record the outage banner")
     if receipt:
         try:
             Path(receipt).touch(mode=0o600)
         except OSError:
             LOG.warning("Unable to record the emergency alert receipt")
+
+
+def recover(report: dict[str, Any], report_path: Path) -> None:
+    """Send one recovery line after a clean run that follows an outage banner."""
+    if report["errors"] or not outage_kinds(report_path):
+        return
+    try:
+        send_alert("Dependabot recovered. Reports are publishing again.")
+        outage_path(report_path).unlink(missing_ok=True)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        LOG.warning("Unable to send the recovery alert; it will retry next run")
 
 
 def _publish(report: dict[str, Any], path: Path) -> None:
@@ -614,17 +670,28 @@ def _publish(report: dict[str, Any], path: Path) -> None:
             if any(
                 error.startswith("bootstrap failure:") for error in report["errors"]
             ):
+                kind = "bootstrap"
                 fallback = "Dependabot couldn't start or publish its help report."
             elif any(error.startswith("worker failure:") for error in report["errors"]):
+                kind = "worker"
                 fallback = "Dependabot stopped and couldn't publish its help report."
             else:
+                kind = (
+                    "github-unreachable"
+                    if unreachable([*report["errors"], str(exc)])
+                    else "publication"
+                )
                 fallback = "Dependabot couldn't publish its help report."
             try:
                 emergency_help(
-                    report, f"{fallback} Check ~/Library/Logs/triage-dependabot.log."
+                    report,
+                    f"{fallback} Check ~/Library/Logs/triage-dependabot.log.",
+                    path,
+                    kind,
                 )
             except (OSError, ValueError, subprocess.SubprocessError) as delivery_error:
                 report["errors"].append(f"macOS help alert failed: {delivery_error}")
+    recover(report, path)
     save(path, report)
 
 
