@@ -787,11 +787,16 @@ class PackagePatchesTests(SourceTestCase):
         return self.api.commit(old), self.api.commit(new)
 
     def collect(self, before, after, name="types-pytz", folder="pytz", files=None):
-        # By default the inventory is at the API's cap, where omitted rows prove nothing.
+        # By default the list shows every changed file in the folder, as GitHub's does.
         if files is None:
+            names = self.api.git(
+                "diff", "--no-renames", "--name-status", before, after,
+                "--", f"stubs/{folder}/",
+            ).decode().split("\n")
+            kinds = {"A": "added", "D": "removed", "M": "modified"}
             files = [
-                {"filename": f"other/{n}", "status": "modified", "patch": "@@"}
-                for n in range(sources.MAX_COMPARE_FILES)
+                {"filename": path, "status": kinds[code], "patch": "@@"}
+                for code, path in (line.split("\t") for line in names if line)
             ]
         return sources.package_patches(
             self.api, REPO, before, after, name, folder, files
@@ -1066,31 +1071,33 @@ class PackagePatchesTests(SourceTestCase):
         with self.assertRaisesRegex(ReviewBlocked, "patch unavailable"):
             self.collect(before, after, files=listed)
 
-        # At the API's cap an omitted row proves nothing, so the verified trees decide.
-        for name, (old, new) in {
-            "addition": (old, new),
-            "removal": (new, old),
-        }.items():
+        # An empty file has no patch from GitHub, so omitting it holds too, even from a full-size list.
+        padding = [
+            {"filename": f"other/{n}", "status": "modified", "patch": "@@"}
+            for n in range(sources.MAX_COMPARE_FILES - 1)
+        ]
+        for name, (old, new) in {"addition": (old, new), "removal": (new, old)}.items():
             with self.subTest(name):
                 before, after = self.states(old, new)
-                patches = {p["path"]: p for p in self.collect(before, after)[1]}
-                empty = patches["stubs/pytz/empty.pyi"]
-                self.assertEqual(empty["patch"], "")
-                self.assertEqual(empty["new_blob" if name == "addition" else "old_blob"], empty_blob)
+                with self.assertRaisesRegex(ReviewBlocked, "patch unavailable: stubs/pytz/empty.pyi"):
+                    self.collect(before, after, files=[listed[0]] + padding)
 
-    def test_a_list_one_short_of_the_cap_must_show_every_changed_path(self):
+    def test_a_list_that_omits_a_changed_path_holds_at_any_size(self):
         before, after = self.states(
             self.stubs({"a.pyi": b"1\n", "b.pyi": b"1\n"}),
             self.stubs({"a.pyi": b"2\n", "b.pyi": b"2\n"}),
         )
         shown = {"filename": "stubs/pytz/a.pyi", "status": "modified", "patch": "@@"}
-        rows = [shown] + [
-            {"filename": f"other/{n}", "status": "modified", "patch": "@@"}
-            for n in range(sources.MAX_COMPARE_FILES - 2)
-        ]
-        self.assertEqual(len(rows), sources.MAX_COMPARE_FILES - 1)
-        with self.assertRaisesRegex(ReviewBlocked, "patch unavailable"):
-            self.collect(before, after, files=rows)
+        for size in (1, sources.MAX_COMPARE_FILES - 1, sources.MAX_COMPARE_FILES):
+            rows = [shown] + [
+                {"filename": f"other/{n}", "status": "modified", "patch": "@@"}
+                for n in range(size - 1)
+            ]
+            with self.subTest(rows=len(rows)):
+                with self.assertRaisesRegex(
+                    ReviewBlocked, "patch unavailable: stubs/pytz/b.pyi"
+                ):
+                    self.collect(before, after, files=rows)
 
     def test_oversized_in_package_change_still_holds(self):
         before, after = self.states(

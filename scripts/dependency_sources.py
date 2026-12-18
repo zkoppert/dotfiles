@@ -676,9 +676,9 @@ def package_patches(
     # separate row of a file that only changed in place.
     if not listed.items() <= kinds.items():
         raise _incomplete("file comparison does not match immutable trees")
-    # At the API's file cap the list is truncated, so omitted rows prove nothing;
-    # below it the list is complete and must account for every changed path.
-    if len(files) < MAX_COMPARE_FILES and not changes.keys() <= listed.keys():
+    # The list may be cut at the API's file cap, so a folder file it omits
+    # has no listed patch and holds rather than being rebuilt from the trees.
+    if not changes.keys() <= listed.keys():
         raise _unavailable(
             f"patch unavailable: {sorted(changes.keys() - listed.keys())[0]}"
         )
