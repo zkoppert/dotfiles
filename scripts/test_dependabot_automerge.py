@@ -381,6 +381,31 @@ class SafetyTests(unittest.TestCase):
                     ("hold", "prerelease or unknown upgrade"),
                     (result["action"], result["reason"]),
                 )
+        # A joined suffix on an exact title id is still a version, not an echo.
+        for title_id, body in (
+            ("12345b2", "to 12345b2+linux.1"),
+            ("12345b2", "to 12345b2~1"),
+            ("12345b2", "to 12345b2^1"),
+            ("12345b2", "to 12345b2/x"),
+            ("12345b2", "to 12345b2:1"),
+            ("1234567", "to 1234567.dev1"),
+        ):
+            with self.subTest(joined=body):
+                self.setUp()
+                self.client.pr["title"] = (
+                    f"Bump example/flow from 65a65fc to {title_id}"
+                )
+                self.client.pr["body"] = body
+                self.review.return_value = action_allow(
+                    "example/flow", FLOW_OLD, title_id + "0" * (40 - len(title_id))
+                )
+                result = self.handle()
+                self.assertEqual(
+                    ("hold", "prerelease or unknown upgrade"),
+                    (result["action"], result["reason"]),
+                )
+                self.review.assert_not_called()
+                self.assertEqual([], self.client.writes)
         self.client.pr["title"] = "Bump example/flow from 65a65fc to 1234567"
         self.client.pr["body"] = "to 1234567b2"
         self.review.return_value = action_allow(

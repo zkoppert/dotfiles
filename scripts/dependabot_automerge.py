@@ -170,13 +170,14 @@ def evaluate(
     # A commit-id title has no semver to classify. The review still requires
     # both pinned commits to be the targets of stable vX.Y.Z tags before an
     # allow verdict, so the title gate only defers to it here.
-    sha_only = SHA_ONLY_TITLE.fullmatch(pr.get("title") or "") is not None
+    match = SHA_ONLY_TITLE.fullmatch(pr.get("title") or "")
+    sha_only = match is not None
     # A commit id can look like a prerelease suffix (3a5...). Only the title's
-    # two captured ids and exact whole-token echoes of them in the body are masked,
-    # so prerelease text that merely contains an id as a substring still holds.
+    # two captured ids and echoes of them in the body are masked, and an echo
+    # must be followed by whitespace, the end, or closing punctuation then
+    # either. Any other continuation (+build, ~1, .dev1) is part of a version.
     scanned = pr
     if sha_only:
-        match = SHA_ONLY_TITLE.fullmatch(pr["title"])
         spans = sorted(match.span(key) for key in ("old", "new"))
         title, cursor = "", 0
         for start, end in spans:
@@ -187,7 +188,7 @@ def evaluate(
         echo = re.compile(
             r"(?<![A-Za-z0-9_-])(?<![A-Za-z0-9_-]\.)"
             rf"(?:{'|'.join(map(re.escape, ids))})"
-            r"(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9_-])",
+            r"(?=[`'\")\],.;:!?]*(?:\s|$))",
             re.IGNORECASE,
         )
         scanned = {**pr, "title": title, "body": echo.sub("ID", pr.get("body") or "")}
