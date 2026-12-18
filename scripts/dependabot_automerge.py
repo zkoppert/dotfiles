@@ -184,7 +184,7 @@ def evaluate(
             "body": mask.sub("ID", pr.get("body") or ""),
         }
     if is_prerelease_target(scanned) or (
-        not sha_only and detect_bump(pr) not in {"patch", "minor", "major"}
+        not sha_only and not versioned(pr) and not dependabot_docker.is_candidate(pr)
     ):
         return "hold", "prerelease or unknown upgrade"
     root = f"/repos/{repo}"
