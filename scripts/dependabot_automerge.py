@@ -42,7 +42,7 @@ NAME = r"[a-z0-9][a-z0-9_.-]*"
 # Titles of Action pins without a version: "bump owner/repo from <id> to <id>",
 # with an optional conventional-commit prefix. Ids are 40 characters or short
 # and backticked; both occur.
-COMMIT_ID = r"`?[0-9a-f]{7,40}`?"
+COMMIT_ID = r"(?:`[0-9a-f]{7,40}`|[0-9a-f]{7,40})"
 SHA_ONLY_TITLE = re.compile(
     rf"(?:[a-z]+(?:\([^)]*\))?!?: )?bump [\w.-]+/[\w./-]+ from {COMMIT_ID} to {COMMIT_ID}"
     r"(?: in \S+)?",

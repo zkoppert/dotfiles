@@ -97,7 +97,7 @@ Docker Hub's official library must serve the image, the tag must be a stable rel
 The registry answer is checked against the hash of the manifest bytes it returns.
 CI must pass on the exact head and still match at approval and merge. Anything missing or ambiguous keeps the manual hold.
 Stable tag-referenced Action updates and other package ecosystems retain their existing version-based collection path.
-The commit-pin recovery lane does not interpret mutable major aliases or reusable workflow updates as verified SHA replacements. The security review reads reusable-workflow pins separately, below.
+The commit-pin recovery lane does not interpret mutable major aliases as verified SHA replacements.
 The review reads job-level reusable-workflow pins (`jobs.<id>.uses` at a 40-character SHA) like step pins.
 It reads the called workflow at both commits from immutable source. Every nested `uses:` must be SHA-pinned and identical at both commits; otherwise the update needs manual review.
 Edits to the caller's `secrets:` block or other workflow fields still need manual review.

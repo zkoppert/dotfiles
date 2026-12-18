@@ -254,9 +254,9 @@ class SafetyTests(unittest.TestCase):
             "Bump package to the latest",
             "Bump the actions group with 2 updates",
             "Bump actions/checkout from abcdef1 to fedcba2 and more",
-            "build(deps): bump python from `65a65fc to `08a4c22`",
-            "bump package from 65a65fc to 08a4c22 (rc1)",
-            "Bump package from abcdefg to fedcba2",
+            "build(deps): bump example/flow from `65a65fc to `08a4c22`",
+            "bump example/flow from 65a65fc to 08a4c22 (rc1)",
+            "Bump example/flow from abcdefg to fedcba2",
         ):
             with self.subTest(title=title):
                 self.client.pr["title"] = title
