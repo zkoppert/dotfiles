@@ -1037,6 +1037,8 @@ class ActionCollectionTests(unittest.TestCase):
             return self.gits[git[1]].request(
                 method, f"/repos/owner/repo/git/{git[2]}/{git[3]}"
             )
+        if path == f"/repos/{CONSUMER}/git/trees/{self.consumer_head}?recursive=1":
+            return {"truncated": False, "tree": []}
         if path.startswith(f"/repos/{CONSUMER}/compare/"):
             self.assertEqual("{files, merge_base: .merge_base_commit.sha}", expression)
             return {
