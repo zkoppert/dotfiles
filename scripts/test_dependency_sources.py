@@ -1059,7 +1059,6 @@ class PackagePatchesTests(SourceTestCase):
                 self.collect(before, after, name)
 
     def test_an_added_or_removed_empty_file_holds_listed_or_not(self):
-        empty_blob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
         old, new = self.stubs({"a.pyi": b"1\n"}), self.stubs(
             {"a.pyi": b"2\n", "empty.pyi": b""}
         )
