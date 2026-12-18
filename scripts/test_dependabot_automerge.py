@@ -198,6 +198,24 @@ class ConfigTests(unittest.TestCase):
         client.assert_not_called()
 
 
+def action_allow(title, **changes):
+    """Allow verdict whose evidence is the direct Action pair the title names."""
+    match = bot.SHA_ONLY_TITLE.fullmatch(title)
+    dependency = {
+        "ecosystem": "actions",
+        "name": "/".join(match["name"].split("/")[:2]),
+        "old_sha": match["old"].strip("`").ljust(40, "0"),
+        "new_sha": match["new"].strip("`").ljust(40, "0"),
+        "references": [{"selector": "jobs.build.steps[0].uses"}],
+        **changes,
+    }
+    return {
+        "decision": "allow",
+        "summary": "Reviewed",
+        "evidence": {"dependencies": [dependency]},
+    }
+
+
 class SafetyTests(unittest.TestCase):
     def setUp(self):
         self.client = FakeGitHub()
@@ -247,6 +265,7 @@ class SafetyTests(unittest.TestCase):
         ):
             with self.subTest(title=title):
                 self.client.pr["title"] = title
+                self.review.return_value = action_allow(title)
                 result = self.handle(dry_run=True)
                 self.assertEqual("merge", result["action"])
         self.assertEqual([], self.client.writes)
@@ -265,6 +284,44 @@ class SafetyTests(unittest.TestCase):
                     ("hold", "prerelease or unknown upgrade"),
                     (result["action"], result["reason"]),
                 )
+
+    def test_commit_id_titles_keep_the_prerelease_check_and_need_action_evidence(self):
+        title = "build(deps): bump example/flow from 65a65fc to 3a5b9c1"
+        self.client.pr["title"] = title
+        self.review.return_value = action_allow(title)
+        self.assertEqual("merge", self.handle(dry_run=True)["action"])
+        # Commit ids that read like a prerelease suffix are not prerelease text.
+        title = "build(deps): bump example/flow from 65a65fc to 1a2b3c4"
+        self.client.pr["title"] = title
+        self.review.return_value = action_allow(title)
+        self.assertEqual("merge", self.handle(dry_run=True)["action"])
+        self.client.pr["body"] = "Bumps example/flow from 1.0.0 to 2.0.0-rc1"
+        held = self.handle(dry_run=True)
+        self.assertEqual(
+            ("hold", "prerelease or unknown upgrade"), (held["action"], held["reason"])
+        )
+        self.client.pr["body"] = ""
+        wrong = {
+            "other repository": {"name": "example/other"},
+            "other old commit": {"old_sha": "9" * 40},
+            "other new commit": {"new_sha": "9" * 40},
+            "nested pair only": {"references": [{"selector": "nested:a/b.yml"}]},
+            "other ecosystem": {"ecosystem": "npm"},
+        }
+        for name, changes in wrong.items():
+            with self.subTest(name=name):
+                self.review.return_value = action_allow(title, **changes)
+                result = self.handle(dry_run=True)
+                self.assertEqual(
+                    ("hold", "commit-id title needs Action-only review evidence"),
+                    (result["action"], result["reason"]),
+                )
+        self.review.return_value = {
+            "decision": "allow",
+            "summary": "Reviewed",
+            "evidence": {"dependencies": []},
+        }
+        self.assertEqual("hold", self.handle(dry_run=True)["action"])
 
     def test_commit_id_action_title_still_needs_the_review_to_allow_it(self):
         self.client.pr["title"] = (

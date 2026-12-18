@@ -43,9 +43,10 @@ NAME = r"[a-z0-9][a-z0-9_.-]*"
 # with an optional conventional-commit prefix. Ids are 40 characters or short
 # and backticked; both occur.
 COMMIT_ID = r"(?:`[0-9a-f]{7,40}`|[0-9a-f]{7,40})"
+COMMIT_ID_TEXT = re.compile(COMMIT_ID, re.IGNORECASE)
 SHA_ONLY_TITLE = re.compile(
-    rf"(?:[a-z]+(?:\([^)]*\))?!?: )?bump [\w.-]+/[\w./-]+ from {COMMIT_ID} to {COMMIT_ID}"
-    r"(?: in \S+)?",
+    r"(?:[a-z]+(?:\([^)]*\))?!?: )?bump (?P<name>[\w.-]+/[\w./-]+) "
+    rf"from (?P<old>{COMMIT_ID}) to (?P<new>{COMMIT_ID})(?: in \S+)?",
     re.IGNORECASE,
 )
 CI_FAILING = ("hold", "CI checks failing")
@@ -104,6 +105,25 @@ def discover(client: GitHub, config: dict[str, Any]) -> list[str]:
     return sorted(repo for repo in repos if in_scope(repo, config))
 
 
+def names_direct_action_pair(title: str, dependencies: list[dict[str, Any]]) -> bool:
+    """Whether review evidence has a direct Action pair the commit-id title names."""
+    match = SHA_ONLY_TITLE.fullmatch(title)
+    if match is None or any(item.get("ecosystem") != "actions" for item in dependencies):
+        return False
+    name = "/".join(match["name"].lower().split("/")[:2])
+    old, new = (match[key].strip("`").lower() for key in ("old", "new"))
+    return any(
+        str(item.get("name", "")).lower() == name
+        and str(item.get("old_sha", "")).startswith(old)
+        and str(item.get("new_sha", "")).startswith(new)
+        and any(
+            not str(ref.get("selector", "")).startswith("nested:")
+            for ref in item.get("references", [])
+        )
+        for item in dependencies
+    )
+
+
 def check_state(client: GitHub, repo: str, sha: str) -> str:
     checks = client.pages(
         f"/repos/{repo}/commits/{sha}/check-runs?filter=latest", ".check_runs"
@@ -151,8 +171,11 @@ def evaluate(
     # both pinned commits to be the targets of stable vX.Y.Z tags before an
     # allow verdict, so the title gate only defers to it here.
     sha_only = SHA_ONLY_TITLE.fullmatch(pr.get("title") or "") is not None
-    if not sha_only and (
-        is_prerelease_target(pr) or detect_bump(pr) not in {"patch", "minor", "major"}
+    # Commit ids can look like a prerelease suffix (3a5...), so the title check
+    # runs without them; the body and any prerelease text still hold.
+    scanned = {**pr, "title": COMMIT_ID_TEXT.sub("ID", pr["title"])} if sha_only else pr
+    if is_prerelease_target(scanned) or (
+        not sha_only and detect_bump(pr) not in {"patch", "minor", "major"}
     ):
         return "hold", "prerelease or unknown upgrade"
     root = f"/repos/{repo}"
@@ -312,7 +335,19 @@ def handle(
                 {key: value for key, value in dependency.items() if key != "patches"}
                 for dependency in security.get("evidence", {}).get("dependencies", [])
             ]
-            if security["decision"] != "allow":
+            dependencies = security.get("evidence", {}).get("dependencies", [])
+            # A commit-id title skips the semver gate only for the Action pin it
+            # names; the version lane must never approve it on other evidence.
+            if (
+                security["decision"] == "allow"
+                and SHA_ONLY_TITLE.fullmatch(pr.get("title") or "")
+                and not names_direct_action_pair(pr["title"], dependencies)
+            ):
+                result.update(
+                    action="hold",
+                    reason="commit-id title needs Action-only review evidence",
+                )
+            elif security["decision"] != "allow":
                 result.update(
                     action="hold",
                     reason="security review: "

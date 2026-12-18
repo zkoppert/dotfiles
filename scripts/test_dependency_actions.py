@@ -663,6 +663,42 @@ class DependencyActionsTests(unittest.TestCase):
                     self.resolve_caller(self.caller(OLD), self.caller(NEW))
                 self.assertEqual("external_execution", caught.exception.code)
 
+    def test_repeated_nested_pins_cannot_hide_a_move_behind_equal_sets(self):
+        # {a, a, b} to {a, b, b} has equal sets but changes one occurrence.
+        def body(*shas):
+            steps = "".join(f"      - uses: {self.NESTED}@{sha}\n" for sha in shas)
+            return "on: workflow_call\njobs:\n  run:\n    steps:\n" + steps
+
+        a, b = self.NESTED_SHA, self.NESTED_NEW
+        self.set_called(old_text=body(a, a, b), new_text=body(a, b, b))
+        with self.assertRaises(ReviewBlocked) as caught:
+            self.resolve_caller(self.caller(OLD), self.caller(NEW))
+        self.assertEqual("external_execution", caught.exception.code)
+
+    def test_yaml_boolean_job_ids_cannot_hide_an_unpinned_nested_reference(self):
+        # PyYAML loads yes and on as the same True key, so one job would vanish.
+        hidden = (
+            "on: workflow_call\njobs:\n"
+            "  yes:\n    uses: ./local-workflow.yml\n"
+            f"  on:\n    steps:\n      - uses: {self.NESTED}@{self.NESTED_SHA}\n"
+        )
+        self.set_called(old_text=hidden, new_text=hidden)
+        with self.assertRaises(ReviewBlocked) as caught:
+            self.resolve_caller(self.caller(OLD), self.caller(NEW))
+        self.assertEqual("reference_unsupported", caught.exception.code)
+
+    def test_moved_nested_occurrences_count_against_the_reference_budget(self):
+        def body(sha):
+            steps = f"      - uses: {self.NESTED}@{sha}\n" * 201
+            return "on: workflow_call\njobs:\n  run:\n    steps:\n" + steps
+
+        self.set_called(
+            old_text=body(self.NESTED_SHA), new_text=body(self.NESTED_NEW)
+        )
+        with self.assertRaises(ReviewBlocked) as caught:
+            self.resolve_caller(self.caller(OLD), self.caller(NEW))
+        self.assertEqual("large_review_required", caught.exception.code)
+
     def test_missing_called_workflow_holds(self):
         self.set_called()
         del self.source_store[(REPO, NEW, self.CALLED)]

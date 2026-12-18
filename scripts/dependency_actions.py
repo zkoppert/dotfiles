@@ -366,10 +366,11 @@ def _check_metadata_security(
                     )
 
 
-def _nested_references(text: str) -> set[tuple[str, str, str, bool]]:
+def _nested_references(text: str) -> list[tuple[str, str, str, bool]]:
     """Return every uses: of a called workflow, requiring each to be SHA-pinned.
 
     The last item says whether the reference is a job-level reusable workflow.
+    Repeated occurrences are kept, so moving one of several equal pins shows.
     """
     _validate_yaml_events(text)
     try:
@@ -381,7 +382,11 @@ def _nested_references(text: str) -> set[tuple[str, str, str, bool]]:
         _blocked(f"reusable workflow is invalid YAML: {exc}", "reference_unsupported")
     if not isinstance(workflow, dict) or not isinstance(workflow.get("jobs"), dict):
         _blocked("reusable workflow must define jobs", "reference_unsupported")
-    found: set[tuple[str, str, str, bool]] = set()
+    # YAML 1.1 loads job ids such as yes and on as one boolean key, which would
+    # hide a job from this scan.
+    if any(not isinstance(key, str) for key in workflow["jobs"]):
+        _blocked("reusable workflow job ids must be strings", "reference_unsupported")
+    found: list[tuple[str, str, str, bool]] = []
     for job in workflow["jobs"].values():
         if not isinstance(job, dict):
             _blocked("reusable workflow job is invalid", "reference_unsupported")
@@ -399,7 +404,7 @@ def _nested_references(text: str) -> set[tuple[str, str, str, bool]]:
                     "reusable workflow delegates to an unpinned or local reference",
                     "external_execution",
                 )
-            found.add((parsed[0].lower(), parsed[1], parsed[2], node is job))
+            found.append((parsed[0].lower(), parsed[1], parsed[2], node is job))
     return found
 
 
@@ -410,10 +415,11 @@ def _check_reusable_workflow(
     workflow_path: str,
     old_sha: str,
     new_sha: str,
-) -> list[tuple[str, str, str, str]]:
+) -> list[tuple[str, str, str, str, int]]:
     """Read the called workflow at both commits from immutable source.
 
-    Returns each nested Action whose pin moved as (repo, subpath, old, new);
+    Returns each nested Action whose pin moved as (repo, subpath, old, new,
+    occurrences);
     the caller reviews each as its own update. Anything else that changes in
     the nested set would run code no one read, so it holds.
     """
@@ -421,13 +427,13 @@ def _check_reusable_workflow(
         _nested_references(_read_text(source, client, repo, commit, workflow_path))
         for commit in (old_sha, new_sha)
     )
-    moved: list[tuple[str, str, str, str]] = []
+    moved: list[tuple[str, str, str, str, int]] = []
 
-    def by_identity(refs: set[tuple[str, str, str, bool]]) -> dict[Any, set[str]]:
-        grouped: dict[Any, set[str]] = {}
+    def by_identity(refs: list[tuple[str, str, str, bool]]) -> dict[Any, list[str]]:
+        grouped: dict[Any, list[str]] = {}
         for name, subpath, sha, reusable in refs:
-            grouped.setdefault((name, subpath, reusable), set()).add(sha)
-        return grouped
+            grouped.setdefault((name, subpath, reusable), []).append(sha)
+        return {key: sorted(shas) for key, shas in grouped.items()}
 
     old_by, new_by = by_identity(old_refs), by_identity(new_refs)
     if old_by.keys() != new_by.keys():
@@ -435,17 +441,20 @@ def _check_reusable_workflow(
             "reusable workflow adds or removes a nested Action",
             "external_execution",
         )
-    for identity, old_shas in sorted(old_by.items()):
-        new_shas = new_by[identity]
-        if old_shas == new_shas:
+    for identity, old_list in sorted(old_by.items()):
+        new_list = new_by[identity]
+        if old_list == new_list:
             continue
         name, subpath, reusable = identity
+        old_shas, new_shas = set(old_list), set(new_list)
         if reusable or len(old_shas) != 1 or len(new_shas) != 1:
             _blocked(
                 "reusable workflow moves a nested workflow or ambiguous Action pin",
                 "external_execution",
             )
-        moved.append((name, subpath, next(iter(old_shas)), next(iter(new_shas))))
+        moved.append(
+            (name, subpath, next(iter(old_shas)), next(iter(new_shas)), len(old_list))
+        )
     return moved
 
 
@@ -899,11 +908,18 @@ def resolve(
     # A moved nested pin is reviewed like any other Action update. The graph
     # does not list it, so its vulnerability state stays unknown until the
     # advisory queries run.
+    reference_total = len(updates)
     for (action_repo, old_sha, new_sha), bucket in sorted(list(grouped.items())):
         for subpath in sorted(bucket["workflow_subpaths"]):
-            for name, nested_path, old, new in _check_reusable_workflow(
+            for name, nested_path, old, new, count in _check_reusable_workflow(
                 source, client, action_repo, subpath, old_sha, new_sha
             ):
+                reference_total += count
+                if reference_total > 200:
+                    _blocked(
+                        "workflow update exceeds the reference budget",
+                        "large_review_required",
+                    )
                 nested = grouped.setdefault((name, old, new), _new_bucket())
                 nested["subpaths"].add(nested_path)
                 nested["step_subpaths"].add(nested_path)
