@@ -43,7 +43,6 @@ NAME = r"[a-z0-9][a-z0-9_.-]*"
 # with an optional conventional-commit prefix. Ids are 40 characters or short
 # and backticked; both occur.
 COMMIT_ID = r"(?:`[0-9a-f]{7,40}`|[0-9a-f]{7,40})"
-COMMIT_ID_TEXT = re.compile(COMMIT_ID, re.IGNORECASE)
 SHA_ONLY_TITLE = re.compile(
     r"(?:[a-z]+(?:\([^)]*\))?!?: )?bump (?P<name>[\w.-]+/[\w./-]+) "
     rf"from (?P<old>{COMMIT_ID}) to (?P<new>{COMMIT_ID})(?: in \S+)?",
@@ -173,7 +172,7 @@ def evaluate(
     # allow verdict, so the title gate only defers to it here.
     sha_only = SHA_ONLY_TITLE.fullmatch(pr.get("title") or "") is not None
     # A commit id can look like a prerelease suffix (3a5...). Only the title's
-    # two captured ids and whole-token echoes of them in the body are masked,
+    # two captured ids and exact whole-token echoes of them in the body are masked,
     # so prerelease text that merely contains an id as a substring still holds.
     scanned = pr
     if sha_only:
@@ -187,7 +186,7 @@ def evaluate(
         ids = [match[key].strip("`") for key in ("old", "new")]
         echo = re.compile(
             r"(?<![A-Za-z0-9_-])(?<![A-Za-z0-9_-]\.)"
-            rf"(?:{'|'.join(map(re.escape, ids))})[0-9a-f]*"
+            rf"(?:{'|'.join(map(re.escape, ids))})"
             r"(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9_-])",
             re.IGNORECASE,
         )

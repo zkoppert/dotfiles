@@ -367,14 +367,31 @@ class SafetyTests(unittest.TestCase):
                     (result["action"], result["reason"]),
                 )
         self.client.pr["title"] = "build(deps): bump example/flow from 65a65fc to 1a2b3c4"
-        for body in (
-            "from 65a65fc to 1a2b3c4.",
-            "to 1a2b3c4" + "0" * 33 + ".",
-            "to `1a2b3c4`",
-        ):
+        for body in ("from 65a65fc to 1a2b3c4.", "to `1a2b3c4`"):
             with self.subTest(body=body):
                 self.client.pr["body"] = body
                 self.assertEqual("merge", self.handle(dry_run=True)["action"])
+        # A longer value that merely starts with the title id is a different
+        # token. It is never masked, so a prerelease-looking full echo holds.
+        for body in ("to 1a2b3c4" + "0" * 33 + ".", "to 1a2b3c4b2"):
+            with self.subTest(body=body):
+                self.client.pr["body"] = body
+                result = self.handle(dry_run=True)
+                self.assertEqual(
+                    ("hold", "prerelease or unknown upgrade"),
+                    (result["action"], result["reason"]),
+                )
+        self.client.pr["title"] = "Bump example/flow from 65a65fc to 1234567"
+        self.client.pr["body"] = "to 1234567b2"
+        self.review.return_value = action_allow(
+            "example/flow", FLOW_OLD, "1234567" + "0" * 33
+        )
+        result = self.handle(dry_run=True)
+        self.assertEqual(
+            ("hold", "prerelease or unknown upgrade"),
+            (result["action"], result["reason"]),
+        )
+        self.assertEqual([], self.client.writes)
 
     def test_commit_id_titles_wait_without_a_write_when_not_current_and_passing(self):
         self.client.pr["title"] = (
