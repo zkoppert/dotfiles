@@ -586,6 +586,23 @@ class DependencyActionsTests(unittest.TestCase):
                     self.resolve_caller(self.caller(OLD), self.caller(NEW))
                 self.assertEqual("external_execution", caught.exception.code)
 
+    def test_unchanged_unpinned_or_local_nested_reference_still_holds(self):
+        moved = f"{self.NESTED}@{self.NESTED_NEW}"
+        for name, line in {
+            "unpinned": "example/tagged@v4",
+            "local": "./local-action",
+        }.items():
+            with self.subTest(name=name):
+                self.set_called(
+                    old_text=self.called_with(line)
+                    + f"      - uses: {self.NESTED}@{self.NESTED_SHA}\n",
+                    new_text=self.called_with(line) + f"      - uses: {moved}\n",
+                )
+                with self.assertRaises(ReviewBlocked) as caught:
+                    self.resolve_caller(self.caller(OLD), self.caller(NEW))
+                self.assertEqual("external_execution", caught.exception.code)
+                self.assertIn("unpinned or local reference", str(caught.exception))
+
     def test_moved_nested_pin_is_reviewed_as_its_own_action_update(self):
         self._add_tags(self.NESTED, "v4.0.0", self.NESTED_SHA)
         self._add_tags(self.NESTED, "v4.0.1", self.NESTED_NEW)
