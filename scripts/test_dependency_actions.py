@@ -725,6 +725,24 @@ class DependencyActionsTests(unittest.TestCase):
         )
         self.assertEqual([], result)
 
+    def test_unrelated_inserted_step_shifts_no_pairing(self):
+        def body(*lines):
+            return "on: workflow_call\njobs:\n  run:\n    steps:\n" + "".join(
+                f"      - {line}\n" for line in lines
+            )
+
+        result = self.moved(
+            body("run: echo one", f"uses: {self.NESTED}@{self.NESTED_SHA}"),
+            body(
+                "run: echo zero",
+                "run: echo one",
+                f"uses: {self.NESTED}@{self.NESTED_NEW}",
+            ),
+        )
+        self.assertEqual(
+            [(self.NESTED, "", self.NESTED_SHA, self.NESTED_NEW, 1)], result
+        )
+
     def test_nested_changes_that_cannot_be_paired_hold(self):
         a, b = f"{self.NESTED}@{self.NESTED_SHA}", f"{self.NESTED}@{self.NESTED_NEW}"
         other = f"example/other@{self.NESTED_SHA}"
@@ -732,9 +750,9 @@ class DependencyActionsTests(unittest.TestCase):
             "one to two": (self.jobs(("j0", (a,))), self.jobs(("j0", (b,)), ("j1", (b,)))),
             "one to many": (self.jobs(("j0", (a,))), self.jobs(("j0", (b,) * 201))),
             "job renamed": (self.jobs(("build", (a,))), self.jobs(("make", (a,)))),
-            "steps reordered": (
-                self.jobs(("run", (a, other))),
-                self.jobs(("run", (other, a))),
+            "moved to another job": (
+                self.jobs(("build", (a,)), ("publish", (other,))),
+                self.jobs(("build", (other,)), ("publish", (a,))),
             ),
             "action replaced": (self.jobs(("run", (a,))), self.jobs(("run", (other,)))),
         }
