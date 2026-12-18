@@ -1,9 +1,13 @@
+import fcntl
+import hashlib
 import json
 import os
 import plistlib
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -55,6 +59,275 @@ class OwnershipTests(unittest.TestCase):
         gate.update(self.root, self.session, self.pid, "heartbeat", state="idle")
         gate.update(self.root, self.session, self.pid, "heartbeat")
         self.assertEqual(gate.active_prs(self.root), set())
+
+    def test_idle_heartbeat_and_release_leave_no_record_and_reactivation_keeps_working(self):
+        path = gate.record_path(self.root, self.session)
+        gate.update(self.root, self.session, self.pid, "heartbeat", state="idle")
+        self.assertFalse(path.exists())
+        self.claim()
+        self.assertTrue(path.exists())
+        gate.update(self.root, self.session, self.pid, "heartbeat", state="idle")
+        self.assertFalse(path.exists())
+        self.claim()
+        self.assertTrue(gate.check(self.root, PR, report=False))
+        gate.update(self.root, self.session, self.pid, "release", PR)
+        self.assertFalse(path.exists())
+
+    def test_first_record_read_vanishing_does_not_hide_a_later_claim(self):
+        self.claim()
+        gate.update(self.root, self.session + ".two", self.pid, "claim", PR + "9")
+        real = Path.read_text
+        vanished = []
+
+        def vanish_first(path, *args, **kwargs):
+            if path.parent.name == "claims" and not vanished:
+                vanished.append(path)
+                path.unlink()
+            return real(path, *args, **kwargs)
+        with mock.patch.object(Path, "read_text", vanish_first):
+            owned = gate.active_prs(self.root)
+        self.assertEqual(len(owned), 1)
+        self.assertEqual(len(vanished), 1)
+
+    def test_unreadable_record_still_fails_open_with_a_warning(self):
+        self.claim()
+        path = gate.record_path(self.root, self.session)
+        path.chmod(0)
+        self.addCleanup(path.chmod, 0o600)
+        with mock.patch.object(gate, "native", return_value=0) as notify:
+            self.assertFalse(gate.check(self.root, PR))
+        self.assertIn(gate.WARNING, notify.call_args.args[0])
+
+    def test_claims_folder_vanishing_mid_scan_is_a_lookup_failure_not_an_empty_registry(self):
+        self.claim()
+        real = Path.read_text
+
+        def drop_registry(path, *args, **kwargs):
+            if path.parent.name == "claims":
+                shutil.rmtree(path.parent)
+            return real(path, *args, **kwargs)
+        with mock.patch.object(Path, "read_text", drop_registry):
+            with self.assertRaises(FileNotFoundError):
+                gate.active_prs(self.root)
+
+    def legacy_idle(self, session):
+        """Write the record shape the earlier helper left behind for an idle session."""
+        path = gate.record_path(self.root, session)
+        path.write_text(json.dumps({"version": 1, "session": session, "pid": self.pid, "started": "Fri Dec 18 09:10:56 2026",
+                                    "state": "idle", "prs": [], "updated_at": 1.5}))
+        return path
+
+    def prune(self, apply=False):
+        return gate.prune_idle(self.root, apply=apply)
+
+    def test_prune_idle_previews_then_backs_up_only_verified_idle_records(self):
+        self.claim()
+        idle = self.legacy_idle(str(self.root / "idle.jsonl"))
+        original = idle.read_bytes()
+        before = sorted(p.name for p in (self.root / "claims").iterdir())
+        preview = self.prune()
+        self.assertEqual((preview["pruned"], preview["kept"], preview["backup"]), (1, 1, None))
+        self.assertEqual(sorted(p.name for p in (self.root / "claims").iterdir()), before)
+        self.assertEqual([p.name for p in self.root.glob("claims-idle-backup-*")], [])
+        result = self.prune(apply=True)
+        self.assertEqual((result["pruned"], result["kept"]), (1, 1))
+        self.assertEqual(Path(result["backup"]).parent, self.root)
+        self.assertFalse(idle.exists())
+        self.assertTrue(gate.record_path(self.root, self.session).exists())
+        self.assertEqual((Path(result["backup"]) / idle.name).read_bytes(), original)
+        self.assertEqual(Path(result["backup"]).stat().st_mode & 0o777, 0o700)
+
+    def test_prune_idle_keeps_every_candidate_that_is_not_a_strict_legacy_idle_record(self):
+        claims = self.root / "claims"
+        minimal = gate.record_path(self.root, str(self.root / "minimal.jsonl"))
+        minimal.write_text(json.dumps({"version": 1, "state": "idle", "prs": []}))
+        boolean = self.legacy_idle(str(self.root / "boolean.jsonl"))
+        boolean.write_text(boolean.read_text().replace('"version": 1', '"version": true'))
+        mismatch = claims / ("a" * 64 + ".json")
+        mismatch.write_text(json.dumps({"version": 1, "session": str(self.root / "other.jsonl"), "pid": self.pid,
+                                        "started": "x", "state": "idle", "prs": [], "updated_at": 1}))
+        relative = self.legacy_idle("relative.jsonl")
+        with_prs = self.legacy_idle(str(self.root / "prs.jsonl"))
+        with_prs.write_text(with_prs.read_text().replace('"prs": []', f'"prs": ["{PR}"]'))
+        extra = self.legacy_idle(str(self.root / "extra.jsonl"))
+        extra.write_text(extra.read_text().replace('"version": 1', '"version": 1, "owner": "someone"'))
+        target = self.root / "target.json"
+        target.write_text(self.legacy_idle(str(self.root / "linked.jsonl")).read_text())
+        link = gate.record_path(self.root, str(self.root / "linked.jsonl"))
+        link.unlink()
+        link.symlink_to(target)
+        pipe = gate.record_path(self.root, str(self.root / "pipe.jsonl"))
+        os.mkfifo(pipe)
+        idle_with_claim = self.legacy_idle(str(self.root / "claimed.jsonl"))
+        idle_with_claim.write_text(idle_with_claim.read_text().replace('"prs": []', '"prs": ["' + PR + '"]'))
+        active_empty = self.legacy_idle(str(self.root / "active.jsonl"))
+        active_empty.write_text(active_empty.read_text().replace('"idle"', '"active"'))
+        notes = claims / "notes.json"
+        notes.write_text("{}")
+        kept = [minimal, boolean, mismatch, relative, with_prs, extra, link, pipe, notes, idle_with_claim, active_empty]
+        snapshot = {p: (p.read_bytes() if p.is_file() and not p.is_symlink() else None) for p in kept if p != pipe}
+        for apply in (False, True):
+            result = self.prune(apply=apply)
+            self.assertEqual((result["pruned"], result["kept"], result["backup"]), (0, len(kept), None))
+        self.assertTrue(link.is_symlink() and pipe.exists())
+        for path, data in snapshot.items():
+            self.assertEqual(path.read_bytes() if data is not None else path.is_symlink(), data if data is not None else True)
+        self.assertEqual([p.name for p in self.root.glob("claims-idle-backup-*")], [])
+
+    def test_repeated_prunes_in_the_same_second_never_overwrite_an_earlier_backup(self):
+        first = self.legacy_idle(str(self.root / "one.jsonl"))
+        first_bytes = first.read_bytes()
+        with mock.patch.object(gate.time, "strftime", return_value="claims-idle-backup-frozen-"):
+            one = self.prune(apply=True)
+            second = self.legacy_idle(str(self.root / "one.jsonl"))
+            second.write_text(second.read_text().replace(str(self.pid), str(self.pid + 1)))
+            second_bytes = second.read_bytes()
+            two = self.prune(apply=True)
+        self.assertNotEqual(one["backup"], two["backup"])
+        self.assertEqual((Path(one["backup"]) / first.name).read_bytes(), first_bytes)
+        self.assertEqual((Path(two["backup"]) / first.name).read_bytes(), second_bytes)
+
+    def test_prune_idle_never_follows_a_planted_backup_symlink(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        bystander = outside / self.legacy_idle(str(self.root / "one.jsonl")).name
+        bystander.write_text("unrelated")
+        (self.root / "claims-idle-backup-frozen-").symlink_to(outside)
+        with mock.patch.object(gate.time, "strftime", return_value="claims-idle-backup-frozen-"):
+            result = self.prune(apply=True)
+        self.assertEqual(bystander.read_text(), "unrelated")
+        self.assertEqual(result["pruned"], 1)
+        self.assertTrue((Path(result["backup"]) / bystander.name).is_file())
+
+    def test_prune_idle_reports_a_missing_registry_without_creating_state(self):
+        empty = Path(self.temp.name) / "fresh"
+        for apply in (False, True):
+            result = gate.prune_idle(empty, apply=apply)
+            self.assertEqual((result["registry"], result["pruned"]), ("missing", 0))
+        self.assertFalse(empty.exists())
+
+    def test_prune_idle_refuses_a_linked_claims_directory(self):
+        real = self.root / "real-claims"
+        (self.root / "claims").rename(real)
+        (self.root / "claims").symlink_to(real)
+        path = gate.record_path(self.root, str(self.root / "one.jsonl"))
+        self.legacy_idle(str(self.root / "one.jsonl"))
+        with self.assertRaises(ValueError):
+            self.prune(apply=True)
+        self.assertTrue((real / path.name).exists())
+
+    def test_prune_idle_waits_for_the_lock_and_keeps_a_session_that_reactivated(self):
+        path = gate.record_path(self.root, self.session)
+        self.claim()
+        active = path.read_text()
+        gate.update(self.root, self.session, self.pid, "heartbeat", state="idle")
+        self.legacy_idle(self.session)
+        reached_lock = threading.Event()
+        main = threading.current_thread()
+        real_flock = fcntl.flock
+
+        def flock(handle, operation):
+            if threading.current_thread() is not main:
+                reached_lock.set()
+            return real_flock(handle, operation)
+        results = []
+        with mock.patch.object(gate.fcntl, "flock", flock):
+            with (self.root / "write.lock").open("a") as lock:
+                real_flock(lock, fcntl.LOCK_EX)
+                worker = threading.Thread(target=lambda: results.append(self.prune(apply=True)))
+                worker.start()
+                self.assertTrue(reached_lock.wait(5))
+                # The worker cannot pass its lock call until this handle closes.
+                path.write_text(active)
+            worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(results[0]["pruned"], 0)
+        self.assertTrue(gate.check(self.root, PR, report=False))
+
+    def test_prune_idle_preview_takes_no_lock(self):
+        idle = self.legacy_idle(str(self.root / "one.jsonl"))
+        results = []
+        with (self.root / "write.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            worker = threading.Thread(target=lambda: results.append(self.prune()))
+            worker.start()
+            worker.join(5)
+            alive = worker.is_alive()
+        worker.join(5)
+        self.assertFalse(alive)
+        self.assertEqual(results[0]["pruned"], 1)
+        self.assertTrue(idle.exists())
+
+    def test_prune_idle_apply_locks_once_per_moved_record(self):
+        for name in ("one", "two", "three"):
+            self.legacy_idle(str(self.root / (name + ".jsonl")))
+        self.claim()
+        calls = []
+        real_flock = fcntl.flock
+
+        def flock(handle, operation):
+            calls.append(operation)
+            return real_flock(handle, operation)
+        with mock.patch.object(gate.fcntl, "flock", flock):
+            self.assertEqual(self.prune()["pruned"], 3)
+            self.assertEqual(calls, [])
+            self.assertEqual(self.prune(apply=True)["pruned"], 3)
+        self.assertEqual(calls, [fcntl.LOCK_EX] * 3)
+
+    def test_prune_idle_keeps_ambiguous_encoded_or_hard_linked_records(self):
+        duplicate = self.legacy_idle(str(self.root / "dup.jsonl"))
+        duplicate.write_text(duplicate.read_text().replace("{", '{"state": "active", "prs": ["' + PR + '"], ', 1))
+        wide = self.legacy_idle(str(self.root / "wide.jsonl"))
+        wide.write_bytes(wide.read_text().encode("utf-16"))
+        linked = self.legacy_idle(str(self.root / "linked-file.jsonl"))
+        os.link(linked, self.root / "alias")
+        kept = (duplicate, wide, linked)
+        before = {p: p.read_bytes() for p in kept}
+        for apply in (False, True):
+            result = self.prune(apply=apply)
+            self.assertEqual((result["pruned"], result["backup"]), (0, None))
+        for path, data in before.items():
+            self.assertEqual(path.read_bytes(), data)
+
+    def test_prune_idle_keeps_malformed_values_and_still_moves_later_valid_records(self):
+        good = self.legacy_idle(str(self.root / "good.jsonl"))
+        template = good.read_text()
+        samples = {"huge number": template.replace("1.5", "1" + "0" * 400),
+                   "lone surrogate": template.replace(str(self.root / "good.jsonl"), "/\\ud800"),
+                   "deep nesting": '[' * 10000 + ']' * 10000}
+        planted = []
+        for name, text in samples.items():
+            path = self.root / "claims" / (hashlib.sha256(name.encode()).hexdigest() + ".json")
+            path.write_text(text)
+            planted.append(path)
+        for apply in (False, True):
+            result = self.prune(apply=apply)
+            self.assertEqual((result["pruned"], result["kept"]), (1, 3))
+        self.assertTrue(all(p.exists() for p in planted))
+        self.assertTrue((Path(result["backup"]) / good.name).is_file())
+
+    def test_dangling_claim_link_is_a_lookup_failure_that_warns_and_allows(self):
+        self.claim()
+        link = self.root / "claims" / ("e" * 64 + ".json")
+        link.symlink_to(self.root / "missing-target.json")
+        with mock.patch.object(gate, "native", return_value=0) as notify:
+            self.assertFalse(gate.check(self.root, PR))
+        self.assertIn(gate.WARNING, notify.call_args.args[0])
+        self.assertTrue(link.is_symlink())
+
+    def test_idle_heartbeat_recreates_a_missing_claims_folder(self):
+        shutil.rmtree(self.root / "claims")
+        gate.update(self.root, self.session, self.pid, "heartbeat", state="idle")
+        self.assertEqual(list((self.root / "claims").iterdir()), [])
+        self.assertTrue(gate.check(self.root, PR, report=False) is False)
+
+    def test_prune_idle_cli_defaults_to_preview(self):
+        idle = self.legacy_idle(str(self.root / "cli.jsonl"))
+        env = {**os.environ, "HOME": str(self.root)}
+        out = subprocess.run([sys.executable, str(Path(gate.__file__)), "--state-root", str(self.root), "prune-idle"],
+                             check=True, capture_output=True, text=True, env=env).stdout
+        self.assertEqual(json.loads(out)["pruned"], 1)
+        self.assertTrue(idle.exists())
 
     def test_expiry_boundary_and_future_heartbeat_fail_open(self):
         self.claim()
