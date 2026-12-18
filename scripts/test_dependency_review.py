@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
+import dependency_context
 import dependency_review as security
 import dependency_sources as sources
 from test_dependency_sources import ENV as GIT_ENV
@@ -1354,6 +1355,83 @@ class ActionCollectionTests(unittest.TestCase):
             self.build({WORKFLOW: ROOT_STEP}, new=new)
             self.graph = self.graph_pair(WORKFLOW)
             self.assertHeldBeforeReviewer("source_incomplete", "dist/index.js")
+
+
+class OversizedConfigurationAPI(EvidenceAPI):
+    """A consumer head whose selected configuration is over the review limit."""
+
+    def __init__(self, size=dependency_context.MAX_CONTEXT_BYTES // 2 + 1):
+        super().__init__()
+        self.size = size
+        self.config_tree_reads = 0
+        self.upstream_reads = []
+
+    def request(self, method, path, expression="."):
+        if path == f"/repos/example/repo/git/trees/{PR['head']['sha']}?recursive=1":
+            self.config_tree_reads += 1
+            return {
+                "truncated": False,
+                "tree": [
+                    {
+                        "path": name,
+                        "type": "blob",
+                        "mode": "100644",
+                        "sha": str(index) * 40,
+                        "size": self.size,
+                    }
+                    for index, name in enumerate(("Makefile", "Dockerfile"), start=1)
+                ],
+            }
+        if "psf/requests" in path and any(
+            part in path for part in ("/compare/", "/git/blobs/", "/git/trees/")
+        ):
+            self.upstream_reads.append(path)
+            raise AssertionError(f"upstream comparison or blob read before the configuration hold: {path}")
+        return super().request(method, path, expression)
+
+
+class EarlyConfigurationHoldTests(unittest.TestCase):
+    """Intent: an oversized consumer configuration stops upstream downloads (DOTF-14)."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.cache = Path(self.directory.name)
+        self.api = OversizedConfigurationAPI()
+
+    def test_review_and_gate_hold_before_any_upstream_read(self):
+        for call in (security.review, security.security_gate):
+            with self.subTest(call.__name__):
+                with self.assertRaisesRegex(
+                    ValueError, "consumer configuration exceeds the review limit"
+                ):
+                    call(self.api, "example/repo", PR, self.cache)
+        self.assertEqual([], self.api.upstream_reads)
+        self.assertEqual(6, self.api.advisory_reads)
+
+    def test_hold_reads_the_consumer_tree_once(self):
+        with self.assertRaises(security.ConfigurationTooLarge):
+            security.review(self.api, "example/repo", PR, self.cache)
+        self.assertEqual(1, self.api.config_tree_reads)
+
+    def test_advisory_reason_stays_visible_when_configuration_is_oversized(self):
+        self.api.advisories = [{"ghsa_id": "GHSA-new", "withdrawn_at": None}]
+        with self.assertRaises(security.ReviewBlocked) as raised:
+            security.review(self.api, "example/repo", PR, self.cache)
+        self.assertEqual("advisory_found", raised.exception.code)
+
+    def test_configuration_at_the_limit_reaches_upstream_collection(self):
+        self.api.size = dependency_context.MAX_CONTEXT_BYTES // 2
+        with self.assertRaises(AssertionError):
+            security.collect(
+                self.api,
+                "example/repo",
+                PR,
+                config_check=security.ConsumerConfiguration(
+                    self.api, "example/repo", PR["head"]["sha"]
+                ).check_size,
+            )
+        self.assertEqual(1, len(self.api.upstream_reads))
 
 
 class ReviewerTests(unittest.TestCase):

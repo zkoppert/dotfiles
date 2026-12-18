@@ -8,7 +8,7 @@ import json
 import re
 from typing import Any
 
-from dependabot_api import latest_statuses
+from dependabot_api import AutomationError, latest_statuses
 
 MAX_CONTEXT_BYTES = 64_000
 CONFIGURATION = {
@@ -56,11 +56,18 @@ def collect_ci_context(client: Any, repo: str, head: str) -> dict[str, Any]:
     }
 
 
-def collect_context(client: Any, repo: str, head: str) -> dict[str, Any]:
-    tree = client.request("GET", f"/repos/{repo}/git/trees/{head}?recursive=1")
+class ConfigurationTooLarge(ValueError):
+    """The selected consumer configuration exceeds MAX_CONTEXT_BYTES."""
+
+
+def selected_configuration(tree: dict[str, Any]):
+    """Yield each selected tree entry, raising in the order collect_context needs.
+
+    The size check runs per entry, before the identity check, so a hold's
+    reason is the same whether or not any blob has been read.
+    """
     if tree.get("truncated") is not False:
         raise ValueError("consumer configuration tree is incomplete")
-    files = []
     total = 0
     paths = set()
     for entry in tree["tree"]:
@@ -80,10 +87,45 @@ def collect_context(client: Any, repo: str, head: str) -> dict[str, Any]:
         paths.add(path)
         size = entry["size"]
         if type(size) is not int or size < 0 or total + size > MAX_CONTEXT_BYTES:
-            raise ValueError("consumer configuration exceeds the review limit")
-        sha = entry["sha"]
-        if not re.fullmatch(r"[a-f0-9]{40}", sha):
+            raise ConfigurationTooLarge(
+                "consumer configuration exceeds the review limit"
+            )
+        if not re.fullmatch(r"[a-f0-9]{40}", entry["sha"]):
             raise ValueError("consumer configuration has an invalid blob identity")
+        total += size
+        yield entry
+
+
+class ConsumerConfiguration:
+    """Read the head's tree once for an early size check and the later context."""
+
+    def __init__(self, client: Any, repo: str, head: str):
+        self.client, self.repo, self.head = client, repo, head
+        self.tree: dict[str, Any] | None = None
+
+    def check_size(self) -> None:
+        """Raise only the size hold; any other problem is left to collect_context."""
+        try:
+            self.tree = self.client.request(
+                "GET", f"/repos/{self.repo}/git/trees/{self.head}?recursive=1"
+            )
+            for _ in selected_configuration(self.tree):
+                pass
+        except ConfigurationTooLarge:
+            raise
+        except (AutomationError, KeyError, TypeError, ValueError):
+            # collect_context repeats the read or the check and reports it in order.
+            pass
+
+
+def collect_context(
+    client: Any, repo: str, head: str, tree: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    if tree is None:
+        tree = client.request("GET", f"/repos/{repo}/git/trees/{head}?recursive=1")
+    files = []
+    for entry in selected_configuration(tree):
+        path, size, sha = entry["path"], entry["size"], entry["sha"]
         blob = client.request("GET", f"/repos/{repo}/git/blobs/{sha}")
         if (
             blob.get("encoding") != "base64"
@@ -100,7 +142,6 @@ def collect_context(client: Any, repo: str, head: str) -> dict[str, Any]:
                 "consumer configuration blob content does not match its identity"
             )
         files.append({"path": path, "blob_sha": sha, "content": raw.decode("utf-8")})
-        total += size
     context = {
         **collect_ci_context(client, repo, head),
         "scope": "Selected configuration and workflow files, not a complete usage inventory.",

@@ -17,13 +17,18 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import quote, urlparse
 from urllib.request import urlopen
 
 import dependency_actions
 import dependency_sources
-from dependency_context import collect_context
+from dependency_context import (
+    ConfigurationTooLarge,
+    ConsumerConfiguration,
+    collect_context,
+)
 from dependency_failures import ReviewBlocked
 
 CACHE = Path.home() / "Library/Caches/dependabot-automerge/reviews"
@@ -437,11 +442,22 @@ class ImmutableReads:
 
 
 def collect(
-    client: Any, repo: str, pr: dict[str, Any], repair: dict[str, Any] | None = None
+    client: Any,
+    repo: str,
+    pr: dict[str, Any],
+    repair: dict[str, Any] | None = None,
+    config_check: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """Collect evidence; a trusted repair receipt adds only its exact repair patches."""
+    """Collect evidence; a trusted repair receipt adds only its exact repair patches.
+
+    config_check raises ConfigurationTooLarge. It runs once, after a dependency's
+    advisory lookup and tag resolution and before any upstream comparison or
+    blob read, so an oversized consumer configuration stops the large downloads.
+    The hold is raised only after every dependency's advisory lookup, so
+    advisory_found still wins.
+    """
     if repair is not None:
-        return collect_repaired(client, repo, pr, repair)
+        return collect_repaired(client, repo, pr, repair, config_check)
     base, head = pr["base"]["sha"], pr["head"]["sha"]
     if pr["changed_files"] > 50:
         raise ReviewBlocked("consuming PR is too large for automated review")
@@ -517,6 +533,8 @@ def collect(
             f"consumer files lack graph-covered dependency evidence: {sorted(uncovered)}"
         )
     dependencies = []
+    too_large = None
+    config_checked = config_check is None
     for old, new in pairs:
         names = {new["name"]}
         if actions:
@@ -567,6 +585,14 @@ def collect(
             for entry, sha in ((old, before), (new, after))
         ):
             raise ReviewBlocked("Action version tag does not match its pinned commit")
+        if not config_checked:
+            config_checked = True
+            try:
+                config_check()
+            except ConfigurationTooLarge as exc:
+                too_large = exc
+        if too_large:
+            continue
         comparison = upstream_comparison(evidence_client, upstream, before, after)
         # GitHub returns up to 300 files on page one, regardless of commit page size.
         # https://docs.github.com/en/rest/commits/commits#compare-two-commits
@@ -603,6 +629,8 @@ def collect(
                 ),
             }
         )
+    if too_large:
+        raise too_large
     evidence = {
         "repository": repo,
         "base_sha": base,
@@ -620,7 +648,11 @@ def collect(
 
 
 def collect_repaired(
-    client: Any, repo: str, pr: dict[str, Any], repair: dict[str, Any]
+    client: Any,
+    repo: str,
+    pr: dict[str, Any],
+    repair: dict[str, Any],
+    config_check: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Keep every dependency-only guard on the original head; add exact repair patches."""
     original = repair.get("original_head_sha")
@@ -647,6 +679,7 @@ def collect_repaired(
             "head": {**pr["head"], "sha": original},
             "changed_files": pr["changed_files"] - len(blobs),
         },
+        config_check=config_check,
     )
     patches = dependency_sources.tree_patches(
         ImmutableReads(client), repo, original, head
@@ -910,8 +943,11 @@ def review(
     cache: Path = CACHE,
     repair: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    evidence = collect(client, repo, pr, repair)
-    evidence["consumer_context"] = collect_context(client, repo, pr["head"]["sha"])
+    config = ConsumerConfiguration(client, repo, pr["head"]["sha"])
+    evidence = collect(client, repo, pr, repair, config.check_size)
+    evidence["consumer_context"] = collect_context(
+        client, repo, pr["head"]["sha"], config.tree
+    )
     return verdict_for(evidence, POLICY, cache, "allow")
 
 
@@ -919,6 +955,9 @@ def security_gate(
     client: Any, repo: str, pr: dict[str, Any], cache: Path = CACHE
 ) -> dict[str, Any]:
     """Decide only whether repair may execute this update; never approval to merge."""
-    evidence = collect(client, repo, pr)
-    evidence["consumer_context"] = collect_context(client, repo, pr["head"]["sha"])
+    config = ConsumerConfiguration(client, repo, pr["head"]["sha"])
+    evidence = collect(client, repo, pr, config_check=config.check_size)
+    evidence["consumer_context"] = collect_context(
+        client, repo, pr["head"]["sha"], config.tree
+    )
     return verdict_for(evidence, EXECUTION_POLICY, cache / "execution-gate", "execute")
