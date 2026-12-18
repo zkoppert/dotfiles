@@ -1,6 +1,7 @@
 """Source recovery accepts only complete, verified immutable Git evidence."""
 
 import base64
+import json
 import os
 import re
 import subprocess
@@ -10,7 +11,7 @@ from unittest import mock
 
 import dependency_review
 import dependency_sources as sources
-from dependabot_api import AutomationError
+from dependabot_api import MAX_GET_OUTPUT_BYTES, AutomationError
 from dependency_failures import ReviewBlocked
 
 REPO = "owner/repo"
@@ -583,6 +584,145 @@ class CollectPatchesTests(SourceTestCase):
                 after,
                 [row("a"), row("b")],
             )
+
+    @staticmethod
+    def bundle(size, tail):
+        """Build minified-bundle-like text of about `size` bytes ending in `tail`."""
+        line = "module.exports[{0}]=function(){{return {0}*{0};}};\n"
+        text = "".join(line.format(index) for index in range(size // 50))
+        return (text[: size - len(tail)].ljust(size - len(tail), "/") + tail).encode()
+
+    def test_large_bundle_with_a_small_change_is_collected(self):
+        # setup-ruby ships a 3.3 MB dist/index.js whose
+        # complete change is a few lines.
+        old, new = self.bundle(3_300_000, "v1\n"), self.bundle(3_300_000, "v2\n")
+        before, after = self.states({"dist/index.js": old}, {"dist/index.js": new})
+
+        [patch] = sources.collect_patches(
+            self.api, REPO, before, after, [row("dist/index.js")], expected=1
+        )
+
+        self.assertEqual(sources.apply_patch(old, patch["patch"]), new)
+        self.assertLess(len(patch["patch"]), 1000)
+
+    def test_scattered_edits_in_a_large_bundle_hold_once_the_patch_is_large(self):
+        # Edits spread through the file defeat the prefix/suffix trim, so the
+        # diff search runs. Both limits bind near 250 single-line edits: the
+        # 100 KB complete-patch cap, and about 188,000 of the 200,000 diff
+        # steps. Either way the file is held, never partly reviewed.
+        lines = self.bundle(3_300_000, "end\n").decode().splitlines(keepends=True)
+
+        def edited(count):
+            changed = list(lines)
+            for index in range(count):
+                changed[(index * len(lines)) // count + 1] = f"changed {index}\n"
+            return "".join(changed).encode()
+
+        before = self.api.commit({"dist/index.js": "".join(lines).encode()})
+        small = self.api.commit({"dist/index.js": edited(50)})
+        large = self.api.commit({"dist/index.js": edited(400)})
+
+        [patch] = sources.collect_patches(
+            self.api, REPO, before, small, [row("dist/index.js")], expected=1
+        )
+        self.assertEqual("recovered", patch["patch_source"])
+        self.assertLess(len(patch["patch"]), sources.MAX_PATCH_BYTES)
+        error = self.assertBlocked(
+            "large_review_required",
+            sources.collect_patches,
+            self.api,
+            REPO,
+            before,
+            large,
+            [row("dist/index.js")],
+        )
+        self.assertIn("complete patch exceeds", str(error))
+
+    def test_read_text_shares_the_four_megabyte_cap(self):
+        # Action metadata and workflow files reach review through read_text,
+        # which applies the same per-file limit as patch collection.
+        size = 4_000_000
+        self.assertEqual(size, sources.MAX_BLOB_BYTES)
+        commit = self.api.commit(
+            {"fits/action.yml": b"#" * size, "over/action.yml": b"#" * (size + 1)}
+        )
+
+        text = sources.read_text(self.api, REPO, commit, "fits/action.yml")
+        self.assertEqual(size, len(text))
+        self.assertBlocked(
+            "large_review_required",
+            sources.read_text,
+            self.api,
+            REPO,
+            commit,
+            "over/action.yml",
+        )
+
+    def test_blob_cap_is_inclusive_at_four_megabytes(self):
+        size = 4_000_000
+        self.assertEqual(size, sources.MAX_BLOB_BYTES)
+        old, new = self.bundle(size, "v1\n"), self.bundle(size, "v2\n")
+        before, after = self.states({"a.js": old}, {"a.js": new})
+        [patch] = sources.collect_patches(
+            self.api, REPO, before, after, [row("a.js")], expected=1
+        )
+        self.assertEqual(sources.apply_patch(old, patch["patch"]), new)
+
+        self.api.calls.clear()
+        before, after = self.states(
+            {"a.js": old}, {"a.js": self.bundle(size + 1, "v2\n")}
+        )
+        self.assertBlocked(
+            "large_review_required",
+            sources.collect_patches,
+            self.api,
+            REPO,
+            before,
+            after,
+            [row("a.js")],
+        )
+        self.assertFalse(any("/git/blobs/" in call for call in self.api.calls))
+
+    def test_codeql_sized_bundle_and_oversized_pairs_hold_without_fetching(self):
+        # codeql-action's lib/entry-points.js is 7.5 MB; three 3 MB pairs
+        # fit the per-file cap but together (18 MB) exceed the 16 MB fetch budget.
+        cases = {
+            "7.5 MB file": (
+                {"lib/entry-points.js": self.bundle(7_500_000, "v1\n")},
+                {"lib/entry-points.js": self.bundle(7_500_000, "v2\n")},
+                [row("lib/entry-points.js")],
+            ),
+            "pairs over 16 MB": (
+                {f"{n}.js": self.bundle(3_000_000, "v1\n") for n in "abc"},
+                {f"{n}.js": self.bundle(3_000_000, "v2\n") for n in "abc"},
+                [row(f"{n}.js") for n in "abc"],
+            ),
+        }
+        for name, (old, new, files) in cases.items():
+            with self.subTest(name):
+                self.api.calls.clear()
+                before, after = self.states(old, new)
+                self.assertBlocked(
+                    "large_review_required",
+                    sources.collect_patches,
+                    self.api,
+                    REPO,
+                    before,
+                    after,
+                    files,
+                )
+                self.assertFalse(any("/git/blobs/" in call for call in self.api.calls))
+
+    def test_largest_allowed_blob_fits_the_transport_output_cap(self):
+        # The transport base64-encodes the JSON body, whose content is already base64.
+        commit = self.api.commit({"big": self.bundle(sources.MAX_BLOB_BYTES, "x\n")})
+        value = self.api.request(
+            "GET", f"/repos/owner/repo/git/blobs/{self.api.blob_sha(commit, 'big')}"
+        )
+
+        wire = len(base64.b64encode(json.dumps(value).encode()))
+
+        self.assertLess(wire, MAX_GET_OUTPUT_BYTES)
 
     def test_complete_patch_above_inline_limit_requires_large_review(self):
         line = b"y" * 999 + b"\n"

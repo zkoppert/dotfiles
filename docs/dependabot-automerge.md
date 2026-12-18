@@ -87,7 +87,7 @@ For Actions, the collector derives changed paths from verified immutable Git tre
 It verifies blob identity and byte lengths, then checks that supplied or recovered patches rebuild the exact target bytes.
 This preserves CRLF, Unicode separators, and missing final newlines without executing dependency code.
 Truncated trees, missing objects, unaccounted paths, mode changes, symlinks, submodules, and binary changes still prevent approval.
-Each Action collection permits at most 400 uncached evidence requests and 200 changed references, with finite tree, object, byte and diff-work budgets. A blob above 1 MB or complete patches above 100 KB require manual review.
+Each Action collection permits at most 400 uncached evidence requests and 200 changed references, with finite tree, object, byte and diff-work budgets. A blob above 4 MB or complete patches above 100 KB require manual review.
 Automatic large-change review is not enabled. A checksum, filename or generated-file label never substitutes for source review.
 
 The one exception is the Docker digest rule, which has no source to review because the dependency graph shows no change.
