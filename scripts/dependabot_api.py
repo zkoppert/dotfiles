@@ -13,6 +13,10 @@ import time
 from pathlib import Path
 from typing import Any
 
+# A GET response reaches this process base64-encoded by `--jq @base64`, on top of
+# the base64 inside a Git blob body; dependency_sources sizes its blob cap from it.
+MAX_GET_OUTPUT_BYTES = 8_000_000
+
 
 class AutomationError(Exception):
     """Stop an action when configuration or GitHub evidence is incomplete."""
@@ -215,7 +219,7 @@ class GitHub:
                 result = run_command(
                     command,
                     input=json.dumps(payload) if payload is not None else None,
-                    max_output_bytes=8_000_000 if method == "GET" else None,
+                    max_output_bytes=MAX_GET_OUTPUT_BYTES if method == "GET" else None,
                 )
             except subprocess.TimeoutExpired as exc:
                 detail = (

@@ -16,7 +16,9 @@ from typing import Any
 
 from dependency_failures import ReviewBlocked
 
-MAX_BLOB_BYTES = 1_000_000
+# A 4 MB blob is about 7.4 MB on the wire (base64 in the blob body, base64 again
+# in the transport), which stays under dependabot_api.MAX_GET_OUTPUT_BYTES.
+MAX_BLOB_BYTES = 4_000_000
 MAX_PATCH_BYTES = 100_000
 # GitHub's compare response lists at most 300 files; at that size it may be truncated.
 MAX_COMPARE_FILES = 300

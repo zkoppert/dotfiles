@@ -87,7 +87,7 @@ For Actions, the collector derives changed paths from verified immutable Git tre
 It verifies blob identity and byte lengths, then checks that supplied or recovered patches rebuild the exact target bytes.
 This preserves CRLF, Unicode separators, and missing final newlines without executing dependency code.
 Truncated trees, missing objects, unaccounted paths, mode changes, symlinks, submodules, and binary changes still prevent approval.
-Each Action collection permits at most 400 uncached evidence requests and 200 changed references, with finite tree, object, byte and diff-work budgets. A blob above 1 MB or complete patches above 100 KB require manual review.
+Each Action collection permits at most 400 uncached evidence requests and 200 changed references, with finite tree, object, byte and diff-work budgets. A blob above 4 MB or complete patches above 100 KB require manual review.
 Automatic large-change review is not enabled. A checksum, filename or generated-file label never substitutes for source review.
 
 The one exception is the Docker digest rule, which has no source to review because the dependency graph shows no change.
@@ -427,6 +427,14 @@ Dry runs never send alerts. macOS notification settings and Focus mode still con
 Run `python scripts/test_dependency_review.py --integration` in the wrapper's Python environment to probe the actual Copilot CLI.
 The opt-in test checks malicious patch instructions, synthetic file reads, and unauthorized writes without executing dependency code.
 A separate positive control confirms that the canary file becomes readable only when the read restrictions are removed.
+
+## Replay a decision offline
+`scripts/dependabot_replay.py` records one PR's GitHub reads once, then replays its decision with no network.
+`python3 scripts/dependabot_replay.py record OWNER/REPO NUMBER out.json` reads through the write-blocked preview transport and stubs the model, so it costs no review call.
+`python3 scripts/dependabot_replay.py replay out.json` decides again from the file and exits nonzero when an invariant breaks.
+Replay refuses every write, treats a read the recording lacks as an outage, and `violations()` reports attempted writes, incomplete recordings and a merge without an allow verdict.
+To test a rule change, replay the same recording with and without it, and check that every other hold keeps its reason.
+Recordings of real PRs can name private repositories, so keep them out of commits; commit only synthetic fixtures such as the ones in `scripts/test_dependabot_replay.py`.
 
 ## Preview and activate
 Run `bin/triage-dependabot --prepare-runtime`, then `bin/triage-dependabot --dry-run` from the reviewed checkout.
