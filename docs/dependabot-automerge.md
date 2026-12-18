@@ -19,7 +19,7 @@ Missing, invalid, or empty scope stops processing.
 - Stable patch, minor, and major upgrades use the same checks, without a coverage-setting threshold.
 - At least one check must succeed, and all reported checks must pass or have a neutral or skipped conclusion.
 - Pending, missing, or failed checks prevent approval.
-- Human comments and reviews, unknown versions (except commit-id Action titles, which the review judges), prereleases, and existing deferred auto-merge prevent action.
+- Human comments and reviews, unknown versions (except same-tag Docker digest refreshes under the Docker digest rule and commit-id Action titles, which the review judges), prereleases, and existing deferred auto-merge prevent action.
 - Your manual comments and reviews also stop automation; only marked machine-generated activity is exempt.
 - The existing dependency exclusion still applies.
 - The runner requests a Dependabot rebase once for each head revision that needs one.
