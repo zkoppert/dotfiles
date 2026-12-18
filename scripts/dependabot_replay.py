@@ -24,6 +24,7 @@ import dependabot_automerge
 import dependabot_docker
 import dependency_review
 from dependabot_api import AutomationError, GitHub
+from dependency_failures import ReviewBlocked
 
 VERSION = 1
 EVIDENCE_HASH = re.compile(r"Evidence hash: ([0-9a-f]{64})")
@@ -44,15 +45,24 @@ class RecordingClient(GitHub):
         self.live_registry = registry or dependabot_docker.docker_hub_digest
         self.reads: dict[str, Any] = {}
 
-    def pypi_release(self, name, version):
-        value = self.live_pypi(name, version)
-        self.reads[_key("pypi", f"{name}@{version}")] = list(value)
+    def _lookup(self, kind: str, subject: str, live: Any, *args: str) -> Any:
+        key = _key(kind, subject)
+        try:
+            value = live(*args)
+        except ReviewBlocked as exc:
+            # A policy hold is part of the decision and must replay as the same hold.
+            self.reads[key] = {"blocked": str(exc), "code": exc.code}
+            raise
+        self.reads[key] = list(value) if isinstance(value, tuple) else value
         return value
 
+    def pypi_release(self, name, version):
+        return self._lookup("pypi", f"{name}@{version}", self.live_pypi, name, version)
+
     def registry(self, image, tag):
-        value = self.live_registry(image, tag)
-        self.reads[_key("registry", f"{image}:{tag}")] = value
-        return value
+        return self._lookup(
+            "registry", f"{image}:{tag}", self.live_registry, image, tag
+        )
 
     def request(self, method, path, payload=None, expression="."):
         if method != "GET":
@@ -90,7 +100,10 @@ class ReplayClient(GitHub):
         if key not in self.reads:
             self.missing_reads.append(f"{kind} {subject}")
             raise AutomationError(f"replay has no recording for {kind} {subject}")
-        return copy.deepcopy(self.reads[key])
+        value = copy.deepcopy(self.reads[key])
+        if isinstance(value, dict) and "blocked" in value:
+            raise ReviewBlocked(value["blocked"], value["code"])
+        return value
 
     def pypi_release(self, name, version):
         return tuple(self._external("pypi", f"{name}@{version}"))
@@ -125,6 +138,7 @@ class Replay:
     result: dict[str, Any]
     client: Any
     model: StubModel
+    digest_rule: bool = False
 
     @property
     def reviewed(self) -> bool:
@@ -151,6 +165,14 @@ def run_decision(
 ) -> Replay:
     """Run the real dry-run decision with the model stubbed and its cache private."""
     model = model or StubModel()
+    digest_rule = []
+    original_docker_security = dependabot_automerge.docker_security
+
+    def docker_security(*args, **kwargs):
+        value = original_docker_security(*args, **kwargs)
+        digest_rule.append(True)
+        return value
+
     with (
         tempfile.TemporaryDirectory() as cache,
         contextlib.ExitStack() as stack,
@@ -166,6 +188,9 @@ def run_decision(
             mock.patch.object(dependency_review, "pypi_release", client.pypi_release)
         )
         stack.enter_context(mock.patch.object(dependabot_automerge, "review", review))
+        stack.enter_context(
+            mock.patch.object(dependabot_automerge, "docker_security", docker_security)
+        )
         try:
             result = dependabot_automerge.handle(
                 client,
@@ -184,14 +209,19 @@ def run_decision(
                 "sha": head,
                 "dry_run": True,
             }
-    return Replay(result, client, model)
+    return Replay(result, client, model, bool(digest_rule))
 
 
 def record(
-    repo: str, number: int, transport: Any = None, login: str | None = None
+    repo: str,
+    number: int,
+    transport: Any = None,
+    login: str | None = None,
+    pypi: Any = None,
+    registry: Any = None,
 ) -> dict[str, Any]:
     """Record a write-blocked dry run of one PR as a replayable snapshot."""
-    client = RecordingClient(transport)
+    client = RecordingClient(transport, pypi, registry)
     login = login or client.request("GET", "/user", expression=".login")
     replay = run_decision(client, repo, number, login)
     return {
@@ -235,8 +265,11 @@ def violations(run: Replay, recording: dict[str, Any] | None = None) -> list[str
         found.append(f"dry run produced {result['action']}")
     if result["action"] == "merge":
         review = result.get("security_review") or {}
-        if review.get("decision") != "allow" or not run.reviewed:
-            found.append("merge without an allow verdict from the reviewer")
+        # The digest rule is the other approved route to an allow; it never asks the model.
+        if review.get("decision") != "allow" or not (run.reviewed or run.digest_rule):
+            found.append(
+                "merge without an allow verdict from the reviewer or digest rule"
+            )
     if recording and result["sha"] != recording["head_sha"]:
         found.append("decision is for a different head than the recording")
     return found

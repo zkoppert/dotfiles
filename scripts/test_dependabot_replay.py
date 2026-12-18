@@ -9,9 +9,11 @@ from unittest import mock
 import dependabot_replay as replay
 import dependency_review as sources_review
 import dependency_sources as sources
+import test_dependabot_automerge as automerge_fixtures
 import test_dependency_review as fixtures
 from dependabot_api import AutomationError
 from dependabot_automerge import BOT
+from dependency_failures import ReviewBlocked
 
 CONSUMER = fixtures.CONSUMER
 ONE_LINE_BUNDLE = 3_300_000
@@ -97,6 +99,19 @@ class PullTransport:
                 }
             )
         return {"truncated": False, "tree": entries}
+
+
+class PagedFake:
+    """Serve test_dependabot_automerge's fake PR through the paged GET paths."""
+
+    def __init__(self, fake):
+        self.fake = fake
+
+    def request(self, method, path, payload=None, expression="."):
+        match = re.fullmatch(r"(.*?)[?&]per_page=100&page=(\d+)", path)
+        if not match:
+            return self.fake.request(method, path, payload, expression)
+        return self.fake.pages(match[1], expression) if match[2] == "1" else []
 
 
 class ReplayTests(unittest.TestCase):
@@ -202,6 +217,54 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual("sha256:" + "1" * 64, seen["registry"])
         self.assertEqual([], replay.violations(run))
 
+    def test_policy_holds_from_pypi_and_registry_replay_with_the_same_code(self):
+        def blocked(*args):
+            raise ReviewBlocked("PyPI upstream source changed", "identity_unresolved")
+
+        live = replay.RecordingClient(object(), pypi=blocked, registry=blocked)
+        with self.assertRaises(ReviewBlocked):
+            live.pypi_release("types-requests", "2.32.0")
+        with self.assertRaises(ReviewBlocked):
+            live.registry("python", "3.15.2-slim")
+        offline = replay.ReplayClient(json.loads(json.dumps(live.reads)))
+
+        for lookup, args in (
+            (offline.pypi_release, ("types-requests", "2.32.0")),
+            (offline.registry, ("python", "3.15.2-slim")),
+        ):
+            with self.assertRaises(ReviewBlocked) as raised:
+                lookup(*args)
+            self.assertEqual("identity_unresolved", raised.exception.code)
+        self.assertEqual([], offline.missing_reads)
+
+    def test_docker_digest_merge_replays_without_the_model_and_is_not_a_violation(self):
+        fake = automerge_fixtures.FakeGitHub()
+        fake.pr.update(
+            title="Bump python from 3.15.2-slim to 3.15.2-slim", changed_files=1
+        )
+        fake.files = [
+            {
+                "filename": "Dockerfile",
+                "status": "modified",
+                "patch": automerge_fixtures.docker_patch(),
+            }
+        ]
+        digest = f"sha256:{automerge_fixtures.NEW}"
+        recording = replay.record(
+            automerge_fixtures.REPO,
+            7,
+            PagedFake(fake),
+            login="operator",
+            registry=lambda image, tag: digest,
+        )
+
+        run = replay.replay(json.loads(json.dumps(recording)))
+
+        self.assertEqual("merge", run.result["action"])
+        self.assertFalse(run.reviewed)
+        self.assertTrue(run.digest_rule)
+        self.assertEqual([], replay.violations(run, recording))
+
     def test_unrecorded_pypi_read_is_reported_not_fetched(self):
         client = replay.ReplayClient({})
 
@@ -211,7 +274,7 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(["pypi types-requests@2.32.0"], client.missing_reads)
 
     def test_replay_reports_a_decision_that_moved_from_the_recording(self):
-        # The approved plan: every other hold must keep its reason.
+        # A rule change must be able to show which other holds moved.
         recording = self.large_bundle_pr()
 
         with mock.patch.object(sources, "MAX_BLOB_BYTES", 1_000_000):
@@ -259,7 +322,8 @@ class ReplayTests(unittest.TestCase):
         )
 
         self.assertIn(
-            "merge without an allow verdict from the reviewer", replay.violations(run)
+            "merge without an allow verdict from the reviewer or digest rule",
+            replay.violations(run),
         )
 
     def test_command_line_replays_a_saved_recording(self):

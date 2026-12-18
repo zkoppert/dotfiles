@@ -605,10 +605,11 @@ class CollectPatchesTests(SourceTestCase):
         self.assertEqual(sources.apply_patch(old, patch["patch"]), new)
         self.assertLess(len(patch["patch"]), 1000)
 
-    def test_scattered_edits_in_a_large_bundle_are_bounded_by_the_patch_cap(self):
+    def test_scattered_edits_in_a_large_bundle_hold_once_the_patch_is_large(self):
         # Edits spread through the file defeat the prefix/suffix trim, so the
-        # diff search runs; measured, it finishes well inside MAX_DIFF_STEPS and
-        # the 100 KB complete-patch cap (about 250 spread edits) is what holds.
+        # diff search runs. Both limits bind near 250 single-line edits: the
+        # 100 KB complete-patch cap, and about 188,000 of the 200,000 diff
+        # steps. Either way the file is held, never partly reviewed.
         lines = self.bundle(3_300_000, "end\n").decode().splitlines(keepends=True)
 
         def edited(count):
