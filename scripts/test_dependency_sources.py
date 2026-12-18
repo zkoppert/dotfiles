@@ -1058,7 +1058,7 @@ class PackagePatchesTests(SourceTestCase):
             ):
                 self.collect(before, after, name)
 
-    def test_empty_file_outcomes_depend_on_whether_the_list_shows_it(self):
+    def test_an_added_or_removed_empty_file_holds_listed_or_not(self):
         empty_blob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
         old, new = self.stubs({"a.pyi": b"1\n"}), self.stubs(
             {"a.pyi": b"2\n", "empty.pyi": b""}
@@ -1098,6 +1098,26 @@ class PackagePatchesTests(SourceTestCase):
                     ReviewBlocked, "patch unavailable: stubs/pytz/b.pyi"
                 ):
                     self.collect(before, after, files=rows)
+
+    def test_a_full_size_list_that_names_every_folder_file_reviews(self):
+        before, after = self.states(
+            self.stubs({"a.pyi": b"1\n", "b.pyi": b"1\n"}),
+            self.stubs({"a.pyi": b"2\n", "b.pyi": b"2\n"}),
+        )
+        rows = [
+            {"filename": f"stubs/pytz/{n}.pyi", "status": "modified", "patch": "@@"}
+            for n in "ab"
+        ] + [
+            {"filename": f"other/{n}", "status": "modified", "patch": "@@"}
+            for n in range(sources.MAX_COMPARE_FILES - 2)
+        ]
+        self.assertEqual(len(rows), sources.MAX_COMPARE_FILES)
+
+        _, patches = self.collect(before, after, files=rows)
+
+        self.assertEqual(
+            ["stubs/pytz/a.pyi", "stubs/pytz/b.pyi"], [p["path"] for p in patches]
+        )
 
     def test_oversized_in_package_change_still_holds(self):
         before, after = self.states(

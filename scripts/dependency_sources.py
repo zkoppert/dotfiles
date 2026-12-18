@@ -629,7 +629,7 @@ def package_patches(
     never reach the reviewed artifact. Comparing folder trees directly also
     avoids the compare API's whole-repository file cap. `files` is that
     comparison's inventory: rows inside the folder must carry a patch and match
-    the trees, and below the cap every changed path must be listed. Any doubt
+    the trees, and every changed path in the folder must be listed, at any size. Any doubt
     about which folder publishes the package blocks the review.
     """
     distribution = _normalize(name)

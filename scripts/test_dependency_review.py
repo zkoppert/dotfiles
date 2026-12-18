@@ -514,7 +514,7 @@ class EvidenceTests(unittest.TestCase):
             response.geturl = lambda: url
             return response
 
-        # A whole-repository comparison at the API's 300-file cap must not matter.
+        # Reaching the API's 300-file cap alone must not hold a typeshed update.
         self.api.comparison["files"] = [
             {**copy.deepcopy(PATCH), "filename": f"stdlib/m{n}.pyi"} for n in range(300)
         ]
