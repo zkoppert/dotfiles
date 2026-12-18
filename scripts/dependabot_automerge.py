@@ -50,6 +50,7 @@ SHA_ONLY_TITLE = re.compile(
     re.IGNORECASE,
 )
 CI_FAILING = ("hold", "CI checks failing")
+COMMIT_ID_WAITS = "commit-id title waits for a current branch with passing checks"
 REPAIR_DISABLED = "repair disabled; repaired head needs manual review"
 REPAIR_CI_PENDING = "waiting for the original CI checks on the repaired head"
 REPAIR_NATIVE = "repaired head is under native pipeline custody"
@@ -171,18 +172,26 @@ def evaluate(
     # both pinned commits to be the targets of stable vX.Y.Z tags before an
     # allow verdict, so the title gate only defers to it here.
     sha_only = SHA_ONLY_TITLE.fullmatch(pr.get("title") or "") is not None
-    # A commit id can look like a prerelease suffix (3a5...), and Dependabot
-    # repeats the ids in the body, so only the title's own two ids are masked.
+    # A commit id can look like a prerelease suffix (3a5...). Only the title's
+    # two captured ids and whole-token echoes of them in the body are masked,
+    # so prerelease text that merely contains an id as a substring still holds.
     scanned = pr
     if sha_only:
         match = SHA_ONLY_TITLE.fullmatch(pr["title"])
+        spans = sorted(match.span(key) for key in ("old", "new"))
+        title, cursor = "", 0
+        for start, end in spans:
+            title += pr["title"][cursor:start] + "ID"
+            cursor = end
+        title += pr["title"][cursor:]
         ids = [match[key].strip("`") for key in ("old", "new")]
-        mask = re.compile("|".join(map(re.escape, ids)), re.IGNORECASE)
-        scanned = {
-            **pr,
-            "title": COMMIT_ID_TEXT.sub("ID", pr["title"]),
-            "body": mask.sub("ID", pr.get("body") or ""),
-        }
+        echo = re.compile(
+            r"(?<![A-Za-z0-9_-])(?<![A-Za-z0-9_-]\.)"
+            rf"(?:{'|'.join(map(re.escape, ids))})[0-9a-f]*"
+            r"(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9_-])",
+            re.IGNORECASE,
+        )
+        scanned = {**pr, "title": title, "body": echo.sub("ID", pr.get("body") or "")}
     if is_prerelease_target(scanned) or (
         not sha_only and not versioned(pr) and not dependabot_docker.is_candidate(pr)
     ):
@@ -211,8 +220,14 @@ def evaluate(
         ):
             return "hold", "human activity or requested changes"
     needs_rebase = pr.get("mergeable_state") in {"behind", "dirty"}
+    # The stable-tag check runs only in the review, after this gate. A commit-id
+    # title must not earn a rebase request or a repair attempt before it.
+    if sha_only and needs_rebase:
+        return "hold", COMMIT_ID_WAITS
     if not needs_rebase:
         checks = check_state(client, repo, pr["head"]["sha"])
+        if sha_only and checks == "failing":
+            return "hold", COMMIT_ID_WAITS
         if checks == "failing":
             comparison = client.request(
                 "GET",

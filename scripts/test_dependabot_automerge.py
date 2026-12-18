@@ -349,6 +349,61 @@ class SafetyTests(unittest.TestCase):
         }
         self.assertEqual("hold", self.handle(dry_run=True)["action"])
 
+    def test_prerelease_text_is_masked_only_where_it_is_a_title_id_echo(self):
+        # A title id inside a longer version token, or a hex run elsewhere in
+        # the title, is not an echo of the commit id and keeps its prerelease
+        # match.
+        self.review.return_value = action_allow("example/flow", FLOW_OLD, FLOW_NEW)
+        for title, body in (
+            ("build(deps): bump example/flow from 65a65fc to 1234b12", "to 1.2.1234b12"),
+            ("build(to 20251203-rc1): bump example/flow from 65a65fc to 1a2b3c4", ""),
+        ):
+            with self.subTest(title=title):
+                self.client.pr["title"] = title
+                self.client.pr["body"] = body
+                result = self.handle(dry_run=True)
+                self.assertEqual(
+                    ("hold", "prerelease or unknown upgrade"),
+                    (result["action"], result["reason"]),
+                )
+        self.client.pr["title"] = "build(deps): bump example/flow from 65a65fc to 1a2b3c4"
+        for body in (
+            "from 65a65fc to 1a2b3c4.",
+            "to 1a2b3c4" + "0" * 33 + ".",
+            "to `1a2b3c4`",
+        ):
+            with self.subTest(body=body):
+                self.client.pr["body"] = body
+                self.assertEqual("merge", self.handle(dry_run=True)["action"])
+
+    def test_commit_id_titles_wait_without_a_write_when_not_current_and_passing(self):
+        self.client.pr["title"] = (
+            "build(deps): bump example/flow from 65a65fc to 1a2b3c4"
+        )
+        self.review.return_value = action_allow("example/flow", FLOW_OLD, FLOW_NEW)
+        cases = {
+            "behind": lambda: self.client.pr.update(mergeable_state="behind"),
+            "dirty": lambda: self.client.pr.update(mergeable_state="dirty"),
+            "failing": lambda: self.client.checks[0].update(conclusion="failure"),
+            "failing on an older base": lambda: (
+                self.client.checks[0].update(conclusion="failure"),
+                setattr(self.client, "comparison_base", "older-base"),
+            ),
+        }
+        for name, change in cases.items():
+            with self.subTest(name=name):
+                self.setUp()
+                self.client.pr["title"] = (
+                    "build(deps): bump example/flow from 65a65fc to 1a2b3c4"
+                )
+                change()
+                result = self.handle()
+                self.assertEqual(
+                    ("hold", bot.COMMIT_ID_WAITS), (result["action"], result["reason"])
+                )
+                self.assertEqual([], self.client.writes)
+                self.review.assert_not_called()
+
     def test_commit_id_action_title_still_needs_the_review_to_allow_it(self):
         self.client.pr["title"] = (
             "build(deps): bump actions/checkout from `abcdef1` to `fedcba2`"
@@ -1296,6 +1351,18 @@ class RepairRoutingTests(unittest.TestCase):
             lane = FakeLane(held)
             self.assertNotEqual("automatic repair held: x", self.handle(lane)["reason"])
             self.assertEqual([], lane.attempts)
+
+    def test_commit_id_title_failing_ci_makes_no_repair_attempt(self):
+        self.client.pr["title"] = (
+            "build(deps): bump example/flow from 65a65fc to 1a2b3c4"
+        )
+        lane = FakeLane({"action": "repaired", "reason": "repair published"})
+        result = self.handle(lane)
+        self.assertEqual(
+            ("hold", bot.COMMIT_ID_WAITS), (result["action"], result["reason"])
+        )
+        self.assertEqual([], lane.attempts)
+        self.assertEqual([], self.client.writes)
 
     def test_unconfigured_repair_keeps_the_existing_failed_ci_hold(self):
         result = self.handle(FakeLane(None))
