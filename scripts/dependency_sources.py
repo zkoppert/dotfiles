@@ -635,7 +635,11 @@ def package_patches(
     distribution = _normalize(name)
     if not distribution.startswith("types-") or distribution == "types-":
         raise _incomplete("typeshed distribution name is not a stub package")
-    if not isinstance(files, list):
+    if (
+        not isinstance(files, list)
+        or len(files) > MAX_COMPARE_FILES
+        or not all(isinstance(i, dict) and isinstance(i.get("filename"), str) for i in files)
+    ):
         raise _incomplete("file comparison is malformed")
     objects = _Objects(client, repo)
     old_tree = _stub_folder(objects, before, folder, distribution)
@@ -651,12 +655,19 @@ def package_patches(
         ):
             raise _incomplete(f"executable file requires manual review: {path}")
     listed: set[str] = set()
-    for item in files:
-        if not isinstance(item, dict):
-            raise _incomplete("file comparison entry is malformed")
+    inside = [
+        item
+        for item in files
+        if any(
+            isinstance(n, str) and n.startswith(prefix)
+            for n in (item["filename"], item.get("previous_filename"))
+        )
+    ]
+    # Rows outside the folder stay unchecked, so a change elsewhere is ignored.
+    if inside:
+        _inventory(inside, None)
+    for item in inside:
         names = [item.get("filename"), item.get("previous_filename")]
-        if not any(isinstance(n, str) and n.startswith(prefix) for n in names):
-            continue
         patch = item.get("patch")
         if not isinstance(patch, str) or not patch:
             raise _unavailable(f"patch unavailable: {item.get('filename')}")

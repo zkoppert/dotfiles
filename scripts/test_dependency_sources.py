@@ -951,6 +951,30 @@ class PackagePatchesTests(SourceTestCase):
                         self.api, REPO, before, after, "types-pytz", "pytz", files
                     )
 
+    def test_comparison_rows_that_cannot_come_from_the_api_hold(self):
+        before = self.api.commit(self.stubs({"a.pyi": b"1\n", "b.pyi": b"1\n"}))
+        after = self.api.commit(self.stubs({"a.pyi": b"2\n", "b.pyi": b"2\n"}))
+        row_a = {"filename": "stubs/pytz/a.pyi", "status": "modified", "patch": "@@"}
+        row_b = {"filename": "stubs/pytz/b.pyi", "status": "modified", "patch": "@@"}
+        outside = {"filename": "other/x", "status": "modified", "patch": "@@"}
+        cap = sources.MAX_COMPARE_FILES
+
+        cases = {
+            "300 empty objects": [{}] * cap,
+            "a row without a filename": [outside, {"status": "modified"}, row_a, row_b],
+            "more rows than the API sends": [outside] * cap + [row_a, row_b],
+            "duplicate in-folder rows": [row_a, row_a, row_b],
+            # A modified row naming another changed file as its old name would
+            # otherwise stand in for that file's own missing row.
+            "an old name on a modified row": [dict(row_a, previous_filename="stubs/pytz/b.pyi")],
+        }
+        for name, files in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(ReviewBlocked):
+                    sources.package_patches(
+                        self.api, REPO, before, after, "types-pytz", "pytz", files
+                    )
+
     def test_below_the_cap_the_inventory_must_list_every_changed_path(self):
         body = b"one\ntwo\nthree\nfour\n"
         before = self.api.commit(self.stubs({"a.pyi": body}))
