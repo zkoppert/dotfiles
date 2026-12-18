@@ -663,7 +663,10 @@ class CollectPatchesTests(SourceTestCase):
         self.assertEqual(size, sources.MAX_BLOB_BYTES)
         old, new = self.bundle(size, "v1\n"), self.bundle(size, "v2\n")
         before, after = self.states({"a.js": old}, {"a.js": new})
-        sources.collect_patches(self.api, REPO, before, after, [row("a.js")])
+        [patch] = sources.collect_patches(
+            self.api, REPO, before, after, [row("a.js")], expected=1
+        )
+        self.assertEqual(sources.apply_patch(old, patch["patch"]), new)
 
         self.api.calls.clear()
         before, after = self.states(
@@ -682,7 +685,7 @@ class CollectPatchesTests(SourceTestCase):
 
     def test_codeql_sized_bundle_and_oversized_pairs_hold_without_fetching(self):
         # codeql-action's lib/entry-points.js is 7.5 MB; three 3 MB pairs
-        # fit the per-file cap but exceed the 16 MB fetch budget together.
+        # fit the per-file cap but together (18 MB) exceed the 16 MB fetch budget.
         cases = {
             "7.5 MB file": (
                 {"lib/entry-points.js": self.bundle(7_500_000, "v1\n")},
