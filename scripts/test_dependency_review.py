@@ -602,9 +602,9 @@ class EvidenceTests(unittest.TestCase):
             "nested directory": f"{sentence}[`stubs/pytz/sub`]({tree}pytz/sub)\n",
             "two declarations": TYPESHED_SOURCE + TYPESHED_SOURCE,
             "a second mention split across lines": TYPESHED_SOURCE
-            + "It can be\nfound in the\n[`stubs/other`](" + tree + "other) directory.\n",
+            + "It can be\nfound in the other directory.\n",
             "a second mention in another case": TYPESHED_SOURCE
-            + "It CAN BE FOUND IN the\n[`stubs/other`](" + tree + "other) directory.\n",
+            + "It CAN BE FOUND IN the other directory.\n",
             "a second tree link in other words": TYPESHED_SOURCE
             + "See also [`stubs/other`](" + tree + "other).\n",
             "a second mention elsewhere": TYPESHED_SOURCE
