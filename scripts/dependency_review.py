@@ -259,14 +259,15 @@ def pypi_release(name: str, version: str) -> tuple[str, str | None, str | None]:
         sources_found = re.findall(
             r"The\s+source\s+for\s+this\s+package\s+can\s+be\s+found\s+in\s+the\s+"
             r"\[`stubs/([A-Za-z0-9][A-Za-z0-9_.-]*)`\]"
-            r"\(https://github\.com/python/typeshed/tree/main/stubs/([^/\s)]+)\)",
+            r"\(https://github\.com/python/typeshed/tree/main/stubs/([^/\s)]+)\)"
+            r"\s+directory\.",
             description,
         )
         if (
             len(sources_found) != 1
             or sources_found[0][0] != sources_found[0][1]
             or len(re.findall(r"can\s+be\s+found\s+in", description, re.IGNORECASE)) != 1
-            or len(re.findall(r"github\.com/python/typeshed/tree/", description)) != 1
+            or len(re.findall(r"github\.com/python/typeshed/tree/", description, re.IGNORECASE)) != 1
         ):
             raise ReviewBlocked(
                 "PyPI typeshed source directory is missing or ambiguous",

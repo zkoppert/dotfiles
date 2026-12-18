@@ -605,6 +605,10 @@ class EvidenceTests(unittest.TestCase):
             + "It can be\nfound in the other directory.\n",
             "a second mention in another case": TYPESHED_SOURCE
             + "It CAN BE FOUND IN the other directory.\n",
+            "a second folder named in the source sentence": sentence
+            + "[`stubs/pytz`](" + tree + "pytz) and `stubs/PyYAML` directories.\n",
+            "a second tree link spelled in another case": TYPESHED_SOURCE
+            + "See also github.com/Python/typeshed/tree/main/stubs/other.\n",
             "a second tree link in other words": TYPESHED_SOURCE
             + "See also [`stubs/other`](" + tree + "other).\n",
             "a second mention elsewhere": TYPESHED_SOURCE
