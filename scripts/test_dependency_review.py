@@ -25,6 +25,11 @@ if INTEGRATION:
     sys.argv.remove("--integration")
 
 OLD, NEW = "a" * 40, "b" * 40
+TYPESHED_SOURCE = (
+    "The source for this package can be found in the\n"
+    "[`stubs/pytz`](https://github.com/python/typeshed/tree/main/stubs/pytz)\n"
+    "directory.\n\n"
+)
 PR = {
     "number": 1,
     "base": {"sha": "c" * 40},
@@ -468,8 +473,8 @@ class EvidenceTests(unittest.TestCase):
                 security,
                 "pypi_release",
                 side_effect=[
-                    ("https://github.com/a/b", None),
-                    ("https://github.com/c/d", None),
+                    ("https://github.com/a/b", None, None),
+                    ("https://github.com/c/d", None, None),
                 ],
             ),
             self.assertRaisesRegex(security.ReviewBlocked, "source changed"),
@@ -499,7 +504,8 @@ class EvidenceTests(unittest.TestCase):
                                 "GitHub": "https://github.com/python/typeshed",
                                 "Homepage": "https://github.com/python/typeshed",
                             },
-                            "description": "It was generated from typeshed commit\n"
+                            "description": TYPESHED_SOURCE
+                            + "It was generated from typeshed commit\n"
                             f"[`{revision}`](https://github.com/python/typeshed/commit/{revision}).\n",
                         }
                     }
@@ -534,8 +540,10 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(scoped, dependency["patches"])
         self.assertEqual("stubs/pytz/", dependency["review_scope"])
         self.assertEqual(
-            ("python/typeshed", OLD, NEW, "types-pytz"), package.call_args.args[1:]
+            ("python/typeshed", OLD, NEW, "types-pytz", "pytz"),
+            package.call_args.args[1:6],
         )
+        self.assertEqual(self.api.comparison["files"], package.call_args.args[6])
         self.assertEqual(2, len(urls))
         self.assertIn(
             mock.call(
@@ -545,7 +553,7 @@ class EvidenceTests(unittest.TestCase):
         )
 
     def test_typeshed_registry_requires_one_matching_immutable_commit_link(self):
-        valid = f"It was generated from typeshed commit\n[`{NEW}`](https://github.com/python/typeshed/commit/{NEW})."
+        valid = TYPESHED_SOURCE + f"It was generated from typeshed commit\n[`{NEW}`](https://github.com/python/typeshed/commit/{NEW})."
         for description in (
             "",
             valid + "\n" + valid,
@@ -582,6 +590,62 @@ class EvidenceTests(unittest.TestCase):
                 ),
             ):
                 security.pypi_release("types-pytz", "2.32.4")
+
+    def test_typeshed_release_must_name_exactly_one_matching_source_directory(self):
+        commit = f"It was generated from typeshed commit\n[`{NEW}`](https://github.com/python/typeshed/commit/{NEW})."
+        tree = "https://github.com/python/typeshed/tree/main/stubs/"
+        sentence = "The source for this package can be found in the\n"
+        cases = {
+            "missing": "",
+            "label and link disagree": f"{sentence}[`stubs/pytz`]({tree}other)\n",
+            "link is not the canonical tree": f"{sentence}[`stubs/pytz`](https://evil.example/stubs/pytz)\n",
+            "nested directory": f"{sentence}[`stubs/pytz/sub`]({tree}pytz/sub)\n",
+            "two declarations": TYPESHED_SOURCE + TYPESHED_SOURCE,
+            "a second mention elsewhere": TYPESHED_SOURCE
+            + "It can be found in the\n"
+            + "[`stubs/other`](" + tree + "other) directory.\n",
+        }
+        for name, source in cases.items():
+            response = io.BytesIO(
+                json.dumps(
+                    {
+                        "info": {
+                            "name": "types-pytz",
+                            "version": "2.32.4",
+                            "project_urls": {
+                                "GitHub": "https://github.com/python/typeshed"
+                            },
+                            "description": source + commit,
+                        }
+                    }
+                ).encode()
+            )
+            response.geturl = lambda: "https://pypi.org/pypi/types-pytz/2.32.4/json"
+            with (
+                self.subTest(name),
+                mock.patch.object(security, "urlopen", return_value=response),
+                self.assertRaisesRegex(
+                    security.ReviewBlocked, "source directory is missing or ambiguous"
+                ),
+            ):
+                security.pypi_release("types-pytz", "2.32.4")
+
+    def test_typeshed_releases_naming_different_directories_hold(self):
+        for entry in self.api.changes:
+            entry["source_repository_url"] = None
+            entry["name"] = "types-pytz"
+        with (
+            mock.patch.object(
+                security,
+                "pypi_release",
+                side_effect=[
+                    ("https://github.com/python/typeshed", OLD, "pytz"),
+                    ("https://github.com/python/typeshed", NEW, "other"),
+                ],
+            ),
+            self.assertRaisesRegex(security.ReviewBlocked, "source changed"),
+        ):
+            security.collect(self.api, "example/repo", PR)
 
     def test_github_label_does_not_override_conflicting_explicit_sources(self):
         response = io.BytesIO(

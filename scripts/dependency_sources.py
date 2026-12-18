@@ -583,12 +583,13 @@ def _reconstructs(old: bytes, new: bytes, patch: str) -> bool:
         return False
 
 
-def _stub_folder(
-    objects: _Objects, commit: str, folder: str, distribution: str
-) -> str:
+def _normalize(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _stub_folder(objects: _Objects, commit: str, folder: str, distribution: str) -> str:
     """Return the tree ID of stubs/<folder>, proving it publishes `distribution`."""
-    entries = objects.tree(objects.root_tree(commit))
-    stubs = entries.get("stubs")
+    stubs = objects.tree(objects.root_tree(commit)).get("stubs")
     if not stubs or stubs["type"] != "tree":
         raise _incomplete("typeshed stubs folder is missing")
     package = objects.tree(stubs["sha"]).get(folder)
@@ -601,6 +602,10 @@ def _stub_folder(
         declared = tomllib.loads(_text(objects.blob(metadata), "METADATA.toml"))
     except tomllib.TOMLDecodeError as exc:
         raise _incomplete("typeshed stub metadata is malformed") from exc
+    # Every real METADATA.toml carries a version, so its absence means the file
+    # is not usable evidence of what the folder publishes.
+    if not isinstance(declared.get("version"), str) or not declared["version"]:
+        raise _incomplete(f"typeshed stub metadata has no version: stubs/{folder}")
     # typeshed publishes stubs/<folder> as types-<folder> unless it says otherwise.
     published = declared.get("stub-distribution", f"types-{folder}")
     if not isinstance(published, str) or _normalize(published) != distribution:
@@ -608,49 +613,54 @@ def _stub_folder(
     return package["sha"]
 
 
-def _normalize(name: str) -> str:
-    return re.sub(r"[-_.]+", "-", name).lower()
-
-
 def package_patches(
-    client: Any, repo: str, before: str, after: str, name: str
+    client: Any,
+    repo: str,
+    before: str,
+    after: str,
+    name: str,
+    folder: str,
+    files: Any = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Return the folder and verified patches for one typeshed stub package.
 
-    The folder is the published package, so changes elsewhere in the repository
-    never reach the reviewed artifact. Comparing folder trees directly also avoids
-    the compare API's whole-repository file cap. Any doubt about which folder
-    publishes the package blocks the review.
+    `folder` is the directory the package's release names as its source. The
+    folder is the published package, so changes elsewhere in the repository
+    never reach the reviewed artifact. Comparing folder trees directly also
+    avoids the compare API's whole-repository file cap. `files` is that
+    comparison's inventory, which may be truncated: rows inside the folder must
+    carry a patch and match the trees, but absent rows prove nothing. Any doubt
+    about which folder publishes the package blocks the review.
     """
     distribution = _normalize(name)
     if not distribution.startswith("types-") or distribution == "types-":
         raise _incomplete("typeshed distribution name is not a stub package")
-    folder_name = distribution.removeprefix("types-")
+    _path_parts(folder)
+    if "/" in folder:
+        raise _incomplete("typeshed stub folder is not a single directory")
     objects = _Objects(client, repo)
-    # Folder names keep their published case and separators, so match them
-    # exactly in the listing instead of trusting the normalized name.
-    folders = set()
-    for commit in (before, after):
-        stubs = objects.tree(objects.root_tree(commit)).get("stubs")
-        if not stubs or stubs["type"] != "tree":
-            raise _incomplete("typeshed stubs folder is missing")
-        folders.add(
-            tuple(
-                sorted(
-                    item
-                    for item in objects.tree(stubs["sha"])
-                    if _normalize(item) == folder_name
-                )
-            )
-        )
-    if len(folders) != 1 or len(next(iter(folders))) != 1:
-        raise _incomplete(f"typeshed stub folder is missing or ambiguous: {name}")
-    folder = next(iter(folders))[0]
     old_tree = _stub_folder(objects, before, folder, distribution)
     new_tree = _stub_folder(objects, after, folder, distribution)
+    prefix = f"stubs/{folder}/"
     changes: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] = {}
-    _changed_files(objects, old_tree, new_tree, f"stubs/{folder}/", changes)
-    files = [
+    _changed_files(objects, old_tree, new_tree, prefix, changes)
+    # A moved file shows as a removal plus an addition, so a mode change that
+    # rides along with a rename can't be compared; stubs are never executable.
+    for path, (old, new) in changes.items():
+        if any(entry and entry["mode"] != "100644" for entry in (old, new)) and not (
+            old and new
+        ):
+            raise _incomplete(f"executable file requires manual review: {path}")
+    for item in files or []:
+        names = [item.get("filename"), item.get("previous_filename")]
+        if not any(isinstance(n, str) and n.startswith(prefix) for n in names):
+            continue
+        patch = item.get("patch")
+        if not isinstance(patch, str) or not patch:
+            raise _unavailable(f"patch unavailable: {item.get('filename')}")
+        if not all(n in changes for n in names if isinstance(n, str) and n):
+            raise _incomplete("file comparison does not match immutable trees")
+    inventory = [
         {
             "filename": path,
             "status": (
@@ -659,5 +669,5 @@ def package_patches(
         }
         for path, (old, new) in sorted(changes.items())
     ]
-    rows, covered = _inventory(files, None)
-    return f"stubs/{folder}/", _verified_patches(objects, rows, covered, changes)
+    rows, covered = _inventory(inventory, None)
+    return prefix, _verified_patches(objects, rows, covered, changes)
