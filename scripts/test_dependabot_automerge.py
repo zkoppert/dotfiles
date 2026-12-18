@@ -386,7 +386,7 @@ class SafetyTests(unittest.TestCase):
         self.review.return_value = action_allow(
             "example/flow", FLOW_OLD, "1234567" + "0" * 33
         )
-        result = self.handle(dry_run=True)
+        result = self.handle()
         self.assertEqual(
             ("hold", "prerelease or unknown upgrade"),
             (result["action"], result["reason"]),
