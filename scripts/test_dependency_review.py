@@ -598,6 +598,8 @@ class EvidenceTests(unittest.TestCase):
         cases = {
             "missing": "",
             "label and link disagree": f"{sentence}[`stubs/pytz`]({tree}PyTZ) directory.\n",
+            "label and link differ after the folder name": f"{sentence}[`stubs/pytz`]({tree}pytz+x) directory.\n",
+            "a continuation instead of the directory sentence end": f"{sentence}[`stubs/pytz`]({tree}pytz) and related directories.\n",
             "link is not the canonical tree": f"{sentence}[`stubs/pytz`](https://evil.example/stubs/pytz) directory.\n",
             "nested directory": f"{sentence}[`stubs/pytz/sub`]({tree}pytz/sub) directory.\n",
             "two declarations": TYPESHED_SOURCE + TYPESHED_SOURCE,
