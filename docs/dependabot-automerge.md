@@ -55,7 +55,9 @@ It checks reviewed, unreviewed, and malware advisories for each target version, 
 A tool-free Copilot reviewer examines the consuming PR patches and upstream code patches before approval.
 It also receives selected consumer configuration, workflow files, and CI results for the evaluated revision.
 The collector verifies each configuration file against its immutable Git blob identity.
-Configuration context has a separate 600 KB limit, checked both as the sum of selected file sizes and as the complete JSON context; the existing source-patch limit remains unchanged.
+Configuration context has a separate 600 KB limit.
+The reviewer checks it twice: as the sum of selected file sizes, and as the complete JSON context.
+The existing source-patch limit remains unchanged.
 The reviewer checks that limit against the head's file tree after the advisory lookups and before it compares upstream source, so an oversized configuration holds without downloading upstream files.
 The selected configuration is not a complete usage inventory.
 Compatibility findings must identify a changed contract and a reachable consumer failure.
