@@ -638,6 +638,26 @@ class CollectPatchesTests(SourceTestCase):
         )
         self.assertIn("complete patch exceeds", str(error))
 
+    def test_read_text_shares_the_four_megabyte_cap(self):
+        # Action metadata and workflow files reach review through read_text,
+        # which applies the same per-file limit as patch collection.
+        size = 4_000_000
+        self.assertEqual(size, sources.MAX_BLOB_BYTES)
+        commit = self.api.commit(
+            {"fits/action.yml": b"#" * size, "over/action.yml": b"#" * (size + 1)}
+        )
+
+        text = sources.read_text(self.api, REPO, commit, "fits/action.yml")
+        self.assertEqual(size, len(text))
+        self.assertBlocked(
+            "large_review_required",
+            sources.read_text,
+            self.api,
+            REPO,
+            commit,
+            "over/action.yml",
+        )
+
     def test_blob_cap_is_inclusive_at_four_megabytes(self):
         size = 4_000_000
         self.assertEqual(size, sources.MAX_BLOB_BYTES)
