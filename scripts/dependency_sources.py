@@ -620,7 +620,7 @@ def package_patches(
     after: str,
     name: str,
     folder: str,
-    files: Any = None,
+    files: Any,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Return the folder and verified patches for one typeshed stub package.
 
@@ -628,16 +628,15 @@ def package_patches(
     folder is the published package, so changes elsewhere in the repository
     never reach the reviewed artifact. Comparing folder trees directly also
     avoids the compare API's whole-repository file cap. `files` is that
-    comparison's inventory, which may be truncated: rows inside the folder must
-    carry a patch and match the trees, but absent rows prove nothing. Any doubt
+    comparison's inventory: rows inside the folder must carry a patch and match
+    the trees, and below the cap every changed path must be listed. Any doubt
     about which folder publishes the package blocks the review.
     """
     distribution = _normalize(name)
     if not distribution.startswith("types-") or distribution == "types-":
         raise _incomplete("typeshed distribution name is not a stub package")
-    _path_parts(folder)
-    if "/" in folder:
-        raise _incomplete("typeshed stub folder is not a single directory")
+    if not isinstance(files, list):
+        raise _incomplete("file comparison is malformed")
     objects = _Objects(client, repo)
     old_tree = _stub_folder(objects, before, folder, distribution)
     new_tree = _stub_folder(objects, after, folder, distribution)
@@ -651,7 +650,10 @@ def package_patches(
             old and new
         ):
             raise _incomplete(f"executable file requires manual review: {path}")
-    for item in files or []:
+    listed: set[str] = set()
+    for item in files:
+        if not isinstance(item, dict):
+            raise _incomplete("file comparison entry is malformed")
         names = [item.get("filename"), item.get("previous_filename")]
         if not any(isinstance(n, str) and n.startswith(prefix) for n in names):
             continue
@@ -660,6 +662,13 @@ def package_patches(
             raise _unavailable(f"patch unavailable: {item.get('filename')}")
         if not all(n in changes for n in names if isinstance(n, str) and n):
             raise _incomplete("file comparison does not match immutable trees")
+        listed.update(n for n in names if isinstance(n, str) and n)
+    # At the API's file cap the list is truncated, so omitted rows prove nothing;
+    # below it the list is complete and must account for every changed path.
+    if len(files) < MAX_COMPARE_FILES and not changes.keys() <= listed:
+        raise _unavailable(
+            f"patch unavailable: {sorted(changes.keys() - listed)[0]}"
+        )
     inventory = [
         {
             "filename": path,

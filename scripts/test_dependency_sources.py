@@ -787,6 +787,12 @@ class PackagePatchesTests(SourceTestCase):
         return self.api.commit(old), self.api.commit(new)
 
     def collect(self, before, after, name="types-pytz", folder="pytz", files=None):
+        # By default the inventory is at the API's cap, where omitted rows prove nothing.
+        if files is None:
+            files = [
+                {"filename": f"other/{n}", "status": "modified", "patch": "@@"}
+                for n in range(sources.MAX_COMPARE_FILES)
+            ]
         return sources.package_patches(
             self.api, REPO, before, after, name, folder, files
         )
@@ -927,6 +933,53 @@ class PackagePatchesTests(SourceTestCase):
         self.assertBlocked(
             "source_incomplete", self.collect, before, after, "types-pytz", "pytz", files
         )
+
+    def test_a_missing_or_malformed_inventory_holds(self):
+        before = self.api.commit(self.stubs({"a.pyi": b"1\n"}))
+        after = self.api.commit(self.stubs({"a.pyi": b"2\n"}))
+        row = {"filename": "other/x", "status": "modified", "patch": "@@"}
+
+        for name, files in (
+            ("none", None),
+            ("empty", []),
+            ("not a list", "files"),
+            ("malformed row", [row, "x"]),
+        ):
+            with self.subTest(name):
+                with self.assertRaises(ReviewBlocked):
+                    sources.package_patches(
+                        self.api, REPO, before, after, "types-pytz", "pytz", files
+                    )
+
+    def test_below_the_cap_the_inventory_must_list_every_changed_path(self):
+        body = b"one\ntwo\nthree\nfour\n"
+        before = self.api.commit(self.stubs({"a.pyi": body}))
+        after = self.api.commit(self.stubs({"b.pyi": body + b"five\n"}))
+        unrelated = {"filename": "other/x", "status": "modified", "patch": "@@"}
+        rename = {
+            "filename": "stubs/pytz/b.pyi",
+            "previous_filename": "stubs/pytz/a.pyi",
+            "status": "renamed",
+            "patch": "@@",
+        }
+        added = {"filename": "stubs/pytz/b.pyi", "status": "added", "patch": "@@"}
+
+        # Both names of a rename must appear, so the new name alone holds.
+        for files in ([unrelated], [unrelated, added]):
+            with self.subTest(files=files):
+                self.assertBlocked(
+                    "source_unavailable",
+                    self.collect,
+                    before,
+                    after,
+                    "types-pytz",
+                    "pytz",
+                    files,
+                )
+        scope, patches = self.collect(
+            before, after, "types-pytz", "pytz", [unrelated, rename]
+        )
+        self.assertEqual(("stubs/pytz/", 2), (scope, len(patches)))
 
     def test_a_declared_folder_that_is_not_one_directory_holds(self):
         before, after = self.states(self.stubs({"a": b"1\n"}), self.stubs({"a": b"2\n"}))

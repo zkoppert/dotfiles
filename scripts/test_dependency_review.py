@@ -601,6 +601,12 @@ class EvidenceTests(unittest.TestCase):
             "link is not the canonical tree": f"{sentence}[`stubs/pytz`](https://evil.example/stubs/pytz)\n",
             "nested directory": f"{sentence}[`stubs/pytz/sub`]({tree}pytz/sub)\n",
             "two declarations": TYPESHED_SOURCE + TYPESHED_SOURCE,
+            "a second mention split across lines": TYPESHED_SOURCE
+            + "It can be\nfound in the\n[`stubs/other`](" + tree + "other) directory.\n",
+            "a second mention in another case": TYPESHED_SOURCE
+            + "It CAN BE FOUND IN the\n[`stubs/other`](" + tree + "other) directory.\n",
+            "a second tree link in other words": TYPESHED_SOURCE
+            + "See also [`stubs/other`](" + tree + "other).\n",
             "a second mention elsewhere": TYPESHED_SOURCE
             + "It can be found in the\n"
             + "[`stubs/other`](" + tree + "other) directory.\n",

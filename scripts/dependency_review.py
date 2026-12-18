@@ -265,7 +265,8 @@ def pypi_release(name: str, version: str) -> tuple[str, str | None, str | None]:
         if (
             len(sources_found) != 1
             or sources_found[0][0] != sources_found[0][1]
-            or description.count("can be found in") != 1
+            or len(re.findall(r"can\s+be\s+found\s+in", description, re.IGNORECASE)) != 1
+            or len(re.findall(r"github\.com/python/typeshed/tree/", description)) != 1
         ):
             raise ReviewBlocked(
                 "PyPI typeshed source directory is missing or ambiguous",
