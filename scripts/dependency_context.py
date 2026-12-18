@@ -10,9 +10,7 @@ from typing import Any
 
 from dependabot_api import AutomationError, latest_statuses
 
-# Sized for a 43-file, 527,193-byte configuration selection (about 553 KB as
-# JSON) that the previous 64,000-byte limit held; the sum and the complete-JSON
-# checks below both apply this one bound.
+# Fits a known 527,193-byte workflow selection (about 553 KB as JSON) with headroom.
 MAX_CONTEXT_BYTES = 600_000
 CONFIGURATION = {
     "Makefile",

@@ -183,29 +183,30 @@ class ContextTests(unittest.TestCase):
         ):
             self.collect()
 
-    def test_a_43_file_527_kb_selection_fits_and_one_over_the_limit_is_held(self):
-        # A real 43-file configuration selection totals 527,193 bytes.
-        sizes = [170_000, 90_000, 70_000] + [197_193 // 40] * 40
-        sizes[-1] += 197_193 - sum(sizes[3:])
-        self.assertEqual((43, 527_193), (len(sizes), sum(sizes)))
+    def test_selection_is_held_one_byte_over_the_limit(self):
+        def tree(first_size):
+            return {
+                "truncated": False,
+                "tree": [
+                    {
+                        "path": path,
+                        "type": "blob",
+                        "mode": "100644",
+                        "size": size,
+                        "sha": sha * 40,
+                    }
+                    for path, size, sha in [
+                        (".github/workflows/a.yml", first_size, "a"),
+                        ("Makefile", 600_000 - 300_000, "b"),
+                    ]
+                ],
+            }
 
-        def tree(extra=0):
-            entries = [
-                {
-                    "path": f".github/workflows/w{i}.yml",
-                    "type": "blob",
-                    "mode": "100644",
-                    "size": size,
-                    "sha": f"{i:040x}",
-                }
-                for i, size in enumerate(sizes)
-            ]
-            entries[0]["size"] += extra
-            return {"truncated": False, "tree": entries}
-
-        self.assertEqual(43, len(list(context.selected_configuration(tree()))))
-        with self.assertRaisesRegex(ValueError, "review limit"):
-            list(context.selected_configuration(tree(600_000 - 527_193 + 1)))
+        self.assertEqual(
+            2, len(list(context.selected_configuration(tree(300_000))))
+        )
+        with self.assertRaises(context.ConfigurationTooLarge):
+            list(context.selected_configuration(tree(300_001)))
 
 
 if __name__ == "__main__":

@@ -116,7 +116,7 @@ It doesn't verify published package archives, signatures, or package-to-source p
 It checks the PR author, but it doesn't verify who pushed each commit or validate commit signatures.
 The base branch can advance after revalidation. GitHub's configured branch rules decide whether that requires new checks.
 Source patches and selected consumer configuration enter the authenticated Copilot service.
-A repository with large workflows can send up to 600 KB of private configuration to the service in each review, so the prompt can be about 31 times larger than one limited to the changed workflows.
+A repository with large workflows can send up to 600 KB of private configuration to the service in each review.
 Private JSON reports omit raw evidence payloads but retain reviewer summaries and findings verbatim.
 Reviewer text can quote source or configuration, so the private report is not a redacted document.
 Help gists use fixed reason summaries, not reviewer text or raw evidence.
