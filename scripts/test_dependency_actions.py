@@ -768,6 +768,29 @@ class DependencyActionsTests(unittest.TestCase):
         )
         self.assertEqual(".github/workflows/b.yml", nested["manifest"])
 
+    def test_nested_pin_names_every_caller_of_that_workflow(self):
+        self._add_tags(self.NESTED, "v4.0.0", self.NESTED_SHA)
+        self._add_tags(self.NESTED, "v4.0.1", self.NESTED_NEW)
+        self.set_metadata(self.NESTED, self.NESTED_SHA, self.NESTED_NEW)
+        self.set_called(new_text=self.called_with(f"{self.NESTED}@{self.NESTED_NEW}"))
+        graph = []
+        manifests = (".github/workflows/a.yml", ".github/workflows/b.yml")
+        for manifest in manifests:
+            self.set_workflow(
+                manifest,
+                f"jobs:\n  call:\n    uses: {REPO}/{self.CALLED}@{OLD}\n",
+                f"jobs:\n  call:\n    uses: {REPO}/{self.CALLED}@{NEW}\n",
+            )
+            rows = self.graph_row(manifest, REPO, OLD, NEW)
+            for entry in rows:
+                entry["name"] += "/" + self.CALLED
+            graph += rows
+        pairs, _ = self.resolve(graph, [self.workflow_patch(m) for m in manifests])
+        nested = next(new for _, new in pairs if new["name"] == self.NESTED)
+        self.assertEqual(
+            list(manifests), sorted(ref["manifest"] for ref in nested["references"])
+        )
+
     def test_missing_called_workflow_holds(self):
         self.set_called()
         del self.source_store[(REPO, NEW, self.CALLED)]

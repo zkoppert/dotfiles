@@ -938,18 +938,19 @@ def resolve(
                 }
                 nested["manifests"].update(callers)
                 nested["missing_graph"] = True
-                nested["references"].append(
-                    {
-                        "manifest": sorted(callers)[0],
-                        "selector": f"nested:{action_repo}/{subpath}",
-                        "subpath": nested_path,
-                        "old_sha": old,
-                        "new_sha": new,
-                        "old_version_hint": None,
-                        "new_version_hint": None,
-                        "graph_status": "missing",
-                    }
-                )
+                for caller in sorted(callers):
+                    nested["references"].append(
+                        {
+                            "manifest": caller,
+                            "selector": f"nested:{action_repo}/{subpath}",
+                            "subpath": nested_path,
+                            "old_sha": old,
+                            "new_sha": new,
+                            "old_version_hint": None,
+                            "new_version_hint": None,
+                            "graph_status": "missing",
+                        }
+                    )
 
     if not grouped or len(grouped) > 10:
         _blocked(
