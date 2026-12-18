@@ -238,9 +238,12 @@ class SafetyTests(unittest.TestCase):
     def test_commit_id_action_titles_reach_review_but_other_unknowns_hold(self):
         # SCR-339 change 2: a pin with no version comment has no semver to read.
         for title in (
-            "Bump actions/checkout from abcdef1 to fedcba2",
+            "build(deps): bump peter-evans/create-issue-from-file from "
+            "c7bfcaa41a0dac97aa46625b35ca8cf979ae0f90 to "
+            "317443de07254248210a7c9e4ecd6633ed4822fa",
+            "chore(deps): bump example/flow from `65a65fc` to `08a4c22`",
             "Bump example/flow/.github/workflows/x.yml from abcdef1234 to 0123456789ab",
-            "Bump actions/checkout from 4a5b6c7 to 8d9e0f1 in /.github/workflows",
+            "Bump actions/checkout from abcdef1 to fedcba2 in /.github/workflows",
         ):
             with self.subTest(title=title):
                 self.client.pr["title"] = title
@@ -251,6 +254,8 @@ class SafetyTests(unittest.TestCase):
             "Bump package to the latest",
             "Bump the actions group with 2 updates",
             "Bump actions/checkout from abcdef1 to fedcba2 and more",
+            "build(deps): bump python from `65a65fc to `08a4c22`",
+            "bump package from 65a65fc to 08a4c22 (rc1)",
             "Bump package from abcdefg to fedcba2",
         ):
             with self.subTest(title=title):
@@ -262,7 +267,9 @@ class SafetyTests(unittest.TestCase):
                 )
 
     def test_commit_id_action_title_still_needs_the_review_to_allow_it(self):
-        self.client.pr["title"] = "Bump actions/checkout from abcdef1 to fedcba2"
+        self.client.pr["title"] = (
+            "build(deps): bump actions/checkout from `abcdef1` to `fedcba2`"
+        )
         self.review.side_effect = bot.ReviewBlocked(
             "stable version identity is unresolved", "identity_unresolved"
         )

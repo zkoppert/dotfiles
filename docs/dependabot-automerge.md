@@ -19,7 +19,7 @@ Missing, invalid, or empty scope stops processing.
 - Stable patch, minor, and major upgrades use the same checks, without a coverage-setting threshold.
 - At least one check must succeed, and all reported checks must pass or have a neutral or skipped conclusion.
 - Pending, missing, or failed checks prevent approval.
-- Human comments and reviews, unknown versions, prereleases, and existing deferred auto-merge prevent action.
+- Human comments and reviews, unknown versions (except commit-id Action titles, which the review judges), prereleases, and existing deferred auto-merge prevent action.
 - Your manual comments and reviews also stop automation; only marked machine-generated activity is exempt.
 - The existing dependency exclusion still applies.
 - The runner requests a Dependabot rebase once for each head revision that needs one.
@@ -97,11 +97,11 @@ Docker Hub's official library must serve the image, the tag must be a stable rel
 The registry answer is checked against the hash of the manifest bytes it returns.
 CI must pass on the exact head and still match at approval and merge. Anything missing or ambiguous keeps the manual hold.
 Stable tag-referenced Action updates and other package ecosystems retain their existing version-based collection path.
-The commit-pin recovery lane does not interpret mutable major aliases or reusable workflow updates as verified SHA replacements.
+The commit-pin recovery lane does not interpret mutable major aliases or reusable workflow updates as verified SHA replacements. The security review reads reusable-workflow pins separately, below.
 The review reads job-level reusable-workflow pins (`jobs.<id>.uses` at a 40-character SHA) like step pins.
 It reads the called workflow at both commits from immutable source. Every nested `uses:` must be SHA-pinned and identical at both commits; otherwise the update needs manual review.
 Edits to the caller's `secrets:` block or other workflow fields still need manual review.
-A Dependabot title that names only commit ids (`Bump owner/repo from abc1234 to def5678`) reaches the review without a semver check. The review still holds it unless both pinned commits are the targets of stable `vX.Y.Z` tags.
+A Dependabot title that names only commit ids (`build(deps): bump owner/repo from <40-character id> to <40-character id>`, or short ids in backticks) reaches the review without a semver check. The review still holds it unless both pinned commits are the targets of stable `vX.Y.Z` tags.
 The graph supplies dependency mappings; the model cross-checks the full covered manifest patch against that list.
 This is not an independent deterministic parser for every manifest format.
 Findings, invalid model responses, and reviewer failures also prevent approval.

@@ -39,9 +39,13 @@ DEFAULT_CONFIG = Path.home() / ".config/dependabot-automerge/config.yml"
 DEFAULT_REPORT = Path.home() / "Library/Logs/dependabot-automerge.json"
 BOT = "dependabot[bot]"
 NAME = r"[a-z0-9][a-z0-9_.-]*"
-# Dependabot names an Action pin without a version comment by short commit ids.
+# Titles of Action pins without a version: "bump owner/repo from <id> to <id>",
+# with an optional conventional-commit prefix. Ids are 40 characters or short
+# and backticked; both occur.
+COMMIT_ID = r"`?[0-9a-f]{7,40}`?"
 SHA_ONLY_TITLE = re.compile(
-    r"Bump [\w.-]+/[\w./-]+ from [0-9a-f]{7,40} to [0-9a-f]{7,40}(?: in \S+)?",
+    rf"(?:[a-z]+(?:\([^)]*\))?!?: )?bump [\w.-]+/[\w./-]+ from {COMMIT_ID} to {COMMIT_ID}"
+    r"(?: in \S+)?",
     re.IGNORECASE,
 )
 CI_FAILING = ("hold", "CI checks failing")
