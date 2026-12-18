@@ -20,6 +20,10 @@ import dependabot_alerts as alerts
 REAL_RUN = subprocess.run
 REAL_LINT = alerts.lint_report
 GIST_URL = "https://gist.github.com/operator/" + "a" * 32
+NETWORK_DOWN = (
+    "GET /user: attempt 1: exit status 1\n"
+    "dial tcp: lookup api.github.com: network is unreachable (ENETUNREACH)"
+)
 
 
 def scope_policy(excluded=()):
@@ -168,8 +172,9 @@ class AlertTests(unittest.TestCase):
         self.assertNotIn("-open", self.run.call_args.args[0])
         self.gist.side_effect = None
         alerts.publish(report(), self.path)
-        self.assertEqual(2, self.run.call_count)
-        self.assertIn(GIST_URL, self.run.call_args.args[0])
+        self.assertEqual(3, self.run.call_count)
+        self.assertIn(GIST_URL, self.run.call_args_list[1].args[0])
+        self.assertIn("recovered", self.banners()[-1])
         self.assertFalse(json.loads(self.path.read_text())["notification_pending"])
 
     def test_publication_fallback_identifies_startup_failure_and_suppresses_duplicate_help(
@@ -202,6 +207,66 @@ class AlertTests(unittest.TestCase):
                     "stopped" if started else "couldn't start",
                     command[command.index("-message") + 1],
                 )
+
+    def banners(self):
+        return [
+            call.args[0][call.args[0].index("-message") + 1]
+            for call in self.run.call_args_list
+        ]
+
+    def outage_report(self, detail=NETWORK_DOWN):
+        return {"decisions": [], "errors": [detail], "scope_confirmed": False}
+
+    def clean_report(self):
+        return {
+            "decisions": [],
+            "errors": [],
+            "scope_confirmed": True,
+            "scope": scope_policy(),
+        }
+
+    def test_hourly_outage_sends_one_banner_then_one_recovery_line(self):
+        """SCR-339 part 4: 28 unreachable runs sent 28 banners and 28 failed gist publishes."""
+        self.gist.side_effect = alerts.AutomationError(NETWORK_DOWN)
+        for _ in range(28):
+            alerts.publish(self.outage_report(), self.path)
+        self.assertEqual(1, len(self.banners()))
+        self.assertIn("couldn't publish", self.banners()[0])
+        self.assertEqual(1, self.gist.call_count)
+        self.gist.side_effect = None
+        alerts.publish(self.clean_report(), self.path)
+        alerts.publish(self.clean_report(), self.path)
+        # The gist-backed alert for the error missed during the outage is
+        # delivered by the first clean run, before the recovery line.
+        self.assertEqual(3, len(self.banners()))
+        self.assertIn("attention", self.banners()[1])
+        self.assertEqual(1, sum("recovered" in text for text in self.banners()))
+        self.assertIn("recovered", self.banners()[2])
+        self.assertFalse(alerts.outage_path(self.path).exists())
+
+    def test_new_failure_kind_during_an_outage_sends_a_new_banner(self):
+        self.gist.side_effect = alerts.AutomationError(NETWORK_DOWN)
+        alerts.publish(self.outage_report(), self.path)
+        self.gist.side_effect = alerts.AutomationError("gist quota exceeded")
+        for _ in range(3):
+            alerts.publish(self.outage_report("example/repo: unexpected response"), self.path)
+        self.assertEqual(2, len(self.banners()))
+        self.assertEqual(
+            ["github-unreachable", "publication"],
+            alerts.outage_kinds(self.path),
+        )
+
+    def test_failed_recovery_line_is_retried_by_the_next_clean_run(self):
+        self.gist.side_effect = alerts.AutomationError(NETWORK_DOWN)
+        alerts.publish(self.outage_report(), self.path)
+        self.gist.side_effect = None
+        self.run.side_effect = subprocess.CalledProcessError(1, "terminal-notifier")
+        alerts.publish(self.clean_report(), self.path)
+        self.assertTrue(alerts.outage_path(self.path).exists())
+        self.run.side_effect = None
+        alerts.publish(self.clean_report(), self.path)
+        self.assertIn("recovered", self.banners()[-1])
+        self.assertFalse(alerts.outage_path(self.path).exists())
 
     def test_excluded_previous_holds_are_not_published_during_an_unrelated_scan_error(
         self,
