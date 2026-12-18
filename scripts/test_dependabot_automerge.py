@@ -309,7 +309,7 @@ class SafetyTests(unittest.TestCase):
                 )
 
     def test_commit_id_titles_keep_the_prerelease_check_and_need_action_evidence(self):
-        # 1a2b3c4 reads like a prerelease suffix (digits, b, digit) in the
+        # 1a2b3c4 reads like a prerelease suffix (digits, a, digit) in the
         # title and in the body Dependabot writes.
         title = "build(deps): bump example/flow from 65a65fc to 1a2b3c4"
         self.client.pr["title"] = title

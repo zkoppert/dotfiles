@@ -766,6 +766,7 @@ class DependencyActionsTests(unittest.TestCase):
             [".github/workflows/b.yml"],
             [ref["manifest"] for ref in nested["references"]],
         )
+        self.assertEqual(".github/workflows/b.yml", nested["manifest"])
 
     def test_missing_called_workflow_holds(self):
         self.set_called()
