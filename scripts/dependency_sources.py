@@ -602,7 +602,7 @@ def _stub_folder(
     except tomllib.TOMLDecodeError as exc:
         raise _incomplete("typeshed stub metadata is malformed") from exc
     # typeshed publishes stubs/<folder> as types-<folder> unless it says otherwise.
-    published = declared.get("stub_distribution", f"types-{folder}")
+    published = declared.get("stub-distribution", f"types-{folder}")
     if not isinstance(published, str) or _normalize(published) != distribution:
         raise _incomplete(f"typeshed folder does not publish {distribution}")
     return package["sha"]

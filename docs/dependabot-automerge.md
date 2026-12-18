@@ -43,13 +43,12 @@ Both releases must identify the same GitHub source repository and match the requ
 The collector accepts the `GitHub` source label and checks it against other declared source links.
 Typeshed packages use the exact source commit from each release's metadata instead of nonexistent version tags.
 Both commit links must use the canonical typeshed repository and match their displayed full commit identities.
-For these packages the review covers only the `stubs/<folder>/` directory that publishes the package, compared as verified immutable trees between the two commits, so changes elsewhere in typeshed are not collected. Every changed file in the folder is reviewed in full. A missing, duplicated or unconfirmed folder (checked against `METADATA.toml`; a `stub_distribution` rename is not followed), a folder with no changes, a symlink, submodule, mode change, binary file, or a blob or patch over the limits requires manual review.
+For these packages the review covers only the `stubs/<folder>/` directory that publishes the package, compared as verified immutable trees between the two commits, so changes elsewhere in typeshed are not collected. Every changed file in the folder is reviewed in full. A missing, duplicated or unconfirmed folder (checked against `METADATA.toml`; a `stub-distribution` rename is not followed), a folder with no changes, a symlink, submodule, mode change, binary file, or a blob or patch over the limits requires manual review.
 Missing, conflicting, redirected, oversized, or unavailable metadata still prevents approval.
 The collector reads up to ten upstream comparison pages, covering at most 1,000 commits.
 Every page must retain the same source history and supply the expected number of unique commits.
 Divergent history, missing pages, and a mismatched final commit still prevent approval.
-The first page supplies the file inventory. Reaching GitHub's 300-file limit requires manual review.
-Typeshed packages still require complete upstream changes, not only the package's stub directory.
+The first page supplies the file inventory. Reaching GitHub's 300-file limit requires manual review, except for typeshed packages, which skip the comparison's file list.
 Consumer patches also come from an immutable base/head comparison, not the live PR-files endpoint.
 Immutable Git trees supply file modes. Mode changes, symlinks, submodules, and incomplete tree data require manual review.
 It checks reviewed, unreviewed, and malware advisories for each target version, independently of CI.
@@ -98,7 +97,7 @@ Each patch must replace exactly one `FROM image:tag@sha256:...` line with the sa
 Docker Hub's official library must serve the image, the tag must be a stable release, and the new digest must equal the registry's digest for that tag.
 The registry answer is checked against the hash of the manifest bytes it returns.
 CI must pass on the exact head and still match at approval and merge. Anything missing or ambiguous keeps the manual hold.
-Stable tag-referenced Action updates and other package ecosystems retain their existing version-based collection path.
+Stable tag-referenced Action updates and other package ecosystems (except typeshed stub packages) retain their existing version-based collection path.
 The commit-pin recovery lane does not interpret mutable major aliases or reusable workflow updates as verified SHA replacements.
 The graph supplies dependency mappings; the model cross-checks the full covered manifest patch against that list.
 This is not an independent deterministic parser for every manifest format.

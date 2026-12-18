@@ -772,7 +772,7 @@ class CollectPatchesTests(SourceTestCase):
 
 
 class PackagePatchesTests(SourceTestCase):
-    """SCR-339 part 3: a typeshed stub package is exactly its own folder."""
+    """A typeshed stub package is exactly its own folder."""
 
     META = b'version = "1.0.*"\n'
 
@@ -826,7 +826,7 @@ class PackagePatchesTests(SourceTestCase):
         self.assertEqual("stubs/PyYAML/", scope)
 
     def test_renamed_stub_distribution_holds(self):
-        meta = b'stub_distribution = "types-renamed"\n'
+        meta = b'stub-distribution = "types-renamed"\n'
         base = {"stubs/pytz/METADATA.toml": meta}
         before = self.api.commit({**base, "stubs/pytz/a.pyi": b"1\n"})
         after = self.api.commit({**base, "stubs/pytz/a.pyi": b"2\n"})

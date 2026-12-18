@@ -508,6 +508,10 @@ class EvidenceTests(unittest.TestCase):
             response.geturl = lambda: url
             return response
 
+        # A whole-repository comparison at the API's 300-file cap must not matter.
+        self.api.comparison["files"] = [
+            {**copy.deepcopy(PATCH), "filename": f"stdlib/m{n}.pyi"} for n in range(300)
+        ]
         request = self.api.request
         scoped = [{**PATCH, "path": "stubs/pytz/a.pyi", "previous_path": ""}]
         with (
@@ -526,7 +530,7 @@ class EvidenceTests(unittest.TestCase):
             (OLD, NEW, "python/typeshed"),
             tuple(dependency[key] for key in ("old_sha", "new_sha", "repository")),
         )
-        # SCR-339 part 3: the package folder, not the whole comparison, is reviewed.
+        # The package folder, not the whole comparison, is reviewed.
         self.assertEqual(scoped, dependency["patches"])
         self.assertEqual("stubs/pytz/", dependency["review_scope"])
         self.assertEqual(
