@@ -28,7 +28,9 @@ from dependency_failures import ReviewBlocked
 
 VERSION = 1
 # For a PR people already merged or closed: replay its immutable head and base as
-# if it were still open, so the review path runs. The recording says it did this.
+# if it were still open. Human reviews and comments stay in the recording, so a PR
+# a person reviewed or commented on still holds at "human activity or requested
+# changes" before any review. The recording says it did this.
 ASSUMED_OPEN = {
     "state": "open",
     "draft": False,
