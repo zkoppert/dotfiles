@@ -959,7 +959,14 @@ class PackagePatchesTests(SourceTestCase):
         outside = {"filename": "other/x", "status": "modified", "patch": "@@"}
         cap = sources.MAX_COMPARE_FILES
 
+        renamed = {
+            "filename": "stubs/pytz/a.pyi",
+            "previous_filename": "stubs/pytz/b.pyi",
+            "status": "renamed",
+            "patch": "@@",
+        }
         cases = {
+            "a rename whose old file only changed in place": [renamed],
             "300 empty objects": [{}] * cap,
             "a row without a filename": [outside, {"status": "modified"}, row_a, row_b],
             "more rows than the API sends": [outside] * cap + [row_a, row_b],
@@ -974,6 +981,33 @@ class PackagePatchesTests(SourceTestCase):
                     sources.package_patches(
                         self.api, REPO, before, after, "types-pytz", "pytz", files
                     )
+
+    def test_a_rename_row_whose_new_file_was_added_holds_when_the_old_one_only_changed(self):
+        before = self.api.commit(self.stubs({"b.pyi": b"1\n"}))
+        after = self.api.commit(self.stubs({"a.pyi": b"1\n", "b.pyi": b"2\n"}))
+        renamed = {
+            "filename": "stubs/pytz/a.pyi",
+            "previous_filename": "stubs/pytz/b.pyi",
+            "status": "renamed",
+            "patch": "@@",
+        }
+        with self.assertRaisesRegex(ReviewBlocked, "does not match immutable trees"):
+            self.collect(before, after, files=[renamed])
+
+    def test_a_real_rename_still_reviews(self):
+        body = b"one\ntwo\nthree\nfour\n"
+        before = self.api.commit(self.stubs({"a.pyi": body}))
+        after = self.api.commit(self.stubs({"b.pyi": body}))
+        renamed = {
+            "filename": "stubs/pytz/b.pyi",
+            "previous_filename": "stubs/pytz/a.pyi",
+            "status": "renamed",
+            "patch": "@@",
+        }
+        _, patches = self.collect(before, after, files=[renamed])
+        self.assertEqual(
+            sorted(p["path"] for p in patches), ["stubs/pytz/a.pyi", "stubs/pytz/b.pyi"]
+        )
 
     def test_below_the_cap_the_inventory_must_list_every_changed_path(self):
         body = b"one\ntwo\nthree\nfour\n"

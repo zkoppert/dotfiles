@@ -654,7 +654,10 @@ def package_patches(
             old and new
         ):
             raise _incomplete(f"executable file requires manual review: {path}")
-    listed: set[str] = set()
+    kinds = {
+        path: "added" if old is None else "removed" if new is None else "modified"
+        for path, (old, new) in changes.items()
+    }
     inside = [
         item
         for item in files
@@ -664,30 +667,23 @@ def package_patches(
         )
     ]
     # Rows outside the folder stay unchecked, so a change elsewhere is ignored.
-    if inside:
-        _inventory(inside, None)
+    listed = _inventory(inside, None)[1] if inside else {}
     for item in inside:
-        names = [item.get("filename"), item.get("previous_filename")]
         patch = item.get("patch")
         if not isinstance(patch, str) or not patch:
             raise _unavailable(f"patch unavailable: {item.get('filename')}")
-        if not all(n in changes for n in names if isinstance(n, str) and n):
-            raise _incomplete("file comparison does not match immutable trees")
-        listed.update(n for n in names if isinstance(n, str) and n)
+    # Paths and kinds must both match: a renamed row can't stand in for the
+    # separate row of a file that only changed in place.
+    if not listed.items() <= kinds.items():
+        raise _incomplete("file comparison does not match immutable trees")
     # At the API's file cap the list is truncated, so omitted rows prove nothing;
     # below it the list is complete and must account for every changed path.
-    if len(files) < MAX_COMPARE_FILES and not changes.keys() <= listed:
+    if len(files) < MAX_COMPARE_FILES and not changes.keys() <= listed.keys():
         raise _unavailable(
-            f"patch unavailable: {sorted(changes.keys() - listed)[0]}"
+            f"patch unavailable: {sorted(changes.keys() - listed.keys())[0]}"
         )
     inventory = [
-        {
-            "filename": path,
-            "status": (
-                "added" if old is None else "removed" if new is None else "modified"
-            ),
-        }
-        for path, (old, new) in sorted(changes.items())
+        {"filename": path, "status": kinds[path]} for path in sorted(changes)
     ]
     rows, covered = _inventory(inventory, None)
     return prefix, _verified_patches(objects, rows, covered, changes)
