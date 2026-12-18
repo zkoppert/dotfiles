@@ -39,7 +39,17 @@ DEFAULT_CONFIG = Path.home() / ".config/dependabot-automerge/config.yml"
 DEFAULT_REPORT = Path.home() / "Library/Logs/dependabot-automerge.json"
 BOT = "dependabot[bot]"
 NAME = r"[a-z0-9][a-z0-9_.-]*"
+# Titles of Action pins without a version: "bump owner/repo from <id> to <id>",
+# with an optional conventional-commit prefix. Ids are 40 characters or short
+# and backticked; both occur.
+COMMIT_ID = r"(?:`[0-9a-f]{7,40}`|[0-9a-f]{7,40})"
+SHA_ONLY_TITLE = re.compile(
+    r"(?:[a-z]+(?:\([^)]*\))?!?: )?bump (?P<name>[\w.-]+/[\w./-]+) "
+    rf"from (?P<old>{COMMIT_ID}) to (?P<new>{COMMIT_ID})(?: in \S+)?",
+    re.IGNORECASE,
+)
 CI_FAILING = ("hold", "CI checks failing")
+COMMIT_ID_WAITS = "commit-id title waits for a current branch with passing checks"
 REPAIR_DISABLED = "repair disabled; repaired head needs manual review"
 REPAIR_CI_PENDING = "waiting for the original CI checks on the repaired head"
 REPAIR_NATIVE = "repaired head is under native pipeline custody"
@@ -95,6 +105,25 @@ def discover(client: GitHub, config: dict[str, Any]) -> list[str]:
     return sorted(repo for repo in repos if in_scope(repo, config))
 
 
+def names_direct_action_pair(title: str, dependencies: list[dict[str, Any]]) -> bool:
+    """Whether review evidence has a direct Action pair the commit-id title names."""
+    match = SHA_ONLY_TITLE.fullmatch(title)
+    if match is None or any(item.get("ecosystem") != "actions" for item in dependencies):
+        return False
+    name = "/".join(match["name"].lower().split("/")[:2])
+    old, new = (match[key].strip("`").lower() for key in ("old", "new"))
+    return any(
+        str(item.get("name", "")).lower() == name
+        and str(item.get("old_sha", "")).startswith(old)
+        and str(item.get("new_sha", "")).startswith(new)
+        and any(
+            not str(ref.get("selector", "")).startswith("nested:")
+            for ref in item.get("references", [])
+        )
+        for item in dependencies
+    )
+
+
 def check_state(client: GitHub, repo: str, sha: str) -> str:
     checks = client.pages(
         f"/repos/{repo}/commits/{sha}/check-runs?filter=latest", ".check_runs"
@@ -138,8 +167,33 @@ def evaluate(
         return "hold", "base repository does not match policy"
     if skipped_dependency_match(pr):
         return "hold", "dependency excluded by existing safety policy"
-    if is_prerelease_target(pr) or (
-        not versioned(pr) and not dependabot_docker.is_candidate(pr)
+    # A commit-id title has no semver to classify. The review still requires
+    # both pinned commits to be the targets of stable vX.Y.Z tags before an
+    # allow verdict, so the title gate only defers to it here.
+    match = SHA_ONLY_TITLE.fullmatch(pr.get("title") or "")
+    sha_only = match is not None
+    # A commit id can look like a prerelease suffix (3a5...). Only the title's
+    # two captured ids and echoes of them in the body are masked, and an echo
+    # must be followed by whitespace, the end, or closing punctuation then
+    # either. Any other continuation (+build, ~1, .dev1) is part of a version.
+    scanned = pr
+    if sha_only:
+        spans = sorted(match.span(key) for key in ("old", "new"))
+        title, cursor = "", 0
+        for start, end in spans:
+            title += pr["title"][cursor:start] + "ID"
+            cursor = end
+        title += pr["title"][cursor:]
+        ids = [match[key].strip("`") for key in ("old", "new")]
+        echo = re.compile(
+            r"(?<![A-Za-z0-9_-])(?<![A-Za-z0-9_-]\.)"
+            rf"(?:{'|'.join(map(re.escape, ids))})"
+            r"(?=[`'\")\],.;:!?]*(?:\s|$))",
+            re.IGNORECASE,
+        )
+        scanned = {**pr, "title": title, "body": echo.sub("ID", pr.get("body") or "")}
+    if is_prerelease_target(scanned) or (
+        not sha_only and not versioned(pr) and not dependabot_docker.is_candidate(pr)
     ):
         return "hold", "prerelease or unknown upgrade"
     root = f"/repos/{repo}"
@@ -166,8 +220,14 @@ def evaluate(
         ):
             return "hold", "human activity or requested changes"
     needs_rebase = pr.get("mergeable_state") in {"behind", "dirty"}
+    # The stable-tag check runs only in the review, after this gate. A commit-id
+    # title must not earn a rebase request or a repair attempt before it.
+    if sha_only and needs_rebase:
+        return "hold", COMMIT_ID_WAITS
     if not needs_rebase:
         checks = check_state(client, repo, pr["head"]["sha"])
+        if sha_only and checks == "failing":
+            return "hold", COMMIT_ID_WAITS
         if checks == "failing":
             comparison = client.request(
                 "GET",
@@ -299,7 +359,19 @@ def handle(
                 {key: value for key, value in dependency.items() if key != "patches"}
                 for dependency in security.get("evidence", {}).get("dependencies", [])
             ]
-            if security["decision"] != "allow":
+            dependencies = security.get("evidence", {}).get("dependencies", [])
+            # A commit-id title skips the semver gate only for the Action pin it
+            # names; the version lane must never approve it on other evidence.
+            if (
+                security["decision"] == "allow"
+                and SHA_ONLY_TITLE.fullmatch(pr.get("title") or "")
+                and not names_direct_action_pair(pr["title"], dependencies)
+            ):
+                result.update(
+                    action="hold",
+                    reason="commit-id title needs Action-only review evidence",
+                )
+            elif security["decision"] != "allow":
                 result.update(
                     action="hold",
                     reason="security review: "
@@ -316,6 +388,7 @@ def handle(
         current["head"]["sha"] != sha
         or current["base"].get("sha") != pr["base"].get("sha")
         or current.get("state") != "open"
+        or current.get("title") != pr.get("title")
     ):
         result.update(action="wait", reason="PR changed during evaluation")
         return result
@@ -363,6 +436,7 @@ def handle(
         ready["head"]["sha"] != sha
         or ready["base"].get("sha") != pr["base"].get("sha")
         or ready.get("state") != "open"
+        or ready.get("title") != pr.get("title")
     ):
         raise AutomationError(f"PR changed after approval: {repo}#{number}")
     final_action, final_reason = evaluate(client, repo, ready, login)
