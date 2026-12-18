@@ -366,11 +366,14 @@ def _check_metadata_security(
                     )
 
 
-def _nested_references(text: str) -> list[tuple[str, str, str, bool]]:
+def _nested_references(
+    text: str,
+) -> list[tuple[tuple[str, int | None], str, str, str, bool]]:
     """Return every uses: of a called workflow, requiring each to be SHA-pinned.
 
-    The last item says whether the reference is a job-level reusable workflow.
-    Occurrences are kept in document order, so a swap or a count change shows.
+    Each item is (location, name, subpath, sha, reusable). The location is the
+    job id and the step index, or None for a job-level reusable workflow, so a
+    pin that moves between jobs or steps is seen as a move at both places.
     """
     _validate_yaml_events(text)
     try:
@@ -386,14 +389,19 @@ def _nested_references(text: str) -> list[tuple[str, str, str, bool]]:
     # hide a job from this scan.
     if any(not isinstance(key, str) for key in workflow["jobs"]):
         _blocked("reusable workflow job ids must be strings", "reference_unsupported")
-    found: list[tuple[str, str, str, bool]] = []
-    for job in workflow["jobs"].values():
+    found: list[tuple[tuple[str, int | None], str, str, str, bool]] = []
+    for job_id, job in workflow["jobs"].items():
         if not isinstance(job, dict):
             _blocked("reusable workflow job is invalid", "reference_unsupported")
         steps = job.get("steps", [])
         if not isinstance(steps, list):
             _blocked("reusable workflow steps are invalid", "reference_unsupported")
-        for node in [job, *[step for step in steps if isinstance(step, dict)]]:
+        nodes = [((job_id, None), job)] + [
+            ((job_id, index), step)
+            for index, step in enumerate(steps)
+            if isinstance(step, dict)
+        ]
+        for location, node in nodes:
             if "uses" not in node:
                 continue
             parsed = _parse_action_ref(node["uses"]) if isinstance(
@@ -404,7 +412,9 @@ def _nested_references(text: str) -> list[tuple[str, str, str, bool]]:
                     "reusable workflow delegates to an unpinned or local reference",
                     "external_execution",
                 )
-            found.append((parsed[0].lower(), parsed[1], parsed[2], node is job))
+            found.append(
+                (location, parsed[0].lower(), parsed[1], parsed[2], location[1] is None)
+            )
     return found
 
 
@@ -418,51 +428,42 @@ def _check_reusable_workflow(
 ) -> list[tuple[str, str, str, str, int]]:
     """Read the called workflow at both commits from immutable source.
 
-    Returns each nested Action whose pin moved as (repo, subpath, old, new,
-    occurrences);
-    the caller reviews each as its own update. Anything else that changes in
-    the nested set would run code no one read, so it holds.
+    Pins are paired by job and step. Returns each nested Action whose pin moved
+    as (repo, subpath, old, new, occurrences); the caller reviews each as its
+    own update. Anything else that changes in the nested set would run code no
+    one read, so it holds.
     """
     old_refs, new_refs = (
-        _nested_references(_read_text(source, client, repo, commit, workflow_path))
+        {
+            ref[0]: ref[1:]
+            for ref in _nested_references(
+                _read_text(source, client, repo, commit, workflow_path)
+            )
+        }
         for commit in (old_sha, new_sha)
     )
-    moved: list[tuple[str, str, str, str, int]] = []
-
-    def by_identity(refs: list[tuple[str, str, str, bool]]) -> dict[Any, list[str]]:
-        grouped: dict[Any, list[str]] = {}
-        for name, subpath, sha, reusable in refs:
-            grouped.setdefault((name, subpath, reusable), []).append(sha)
-        return grouped
-
-    old_by, new_by = by_identity(old_refs), by_identity(new_refs)
-    if old_by.keys() != new_by.keys():
+    if old_refs.keys() != new_refs.keys():
         _blocked(
-            "reusable workflow adds or removes a nested Action",
+            "reusable workflow adds, removes or relocates a nested Action",
             "external_execution",
         )
-    for identity, old_list in sorted(old_by.items()):
-        new_list = new_by[identity]
-        if old_list == new_list:
-            continue
-        name, subpath, reusable = identity
-        old_shas, new_shas = set(old_list), set(new_list)
-        # Pins are compared in document order: a changed count, or any change
-        # to an Action with several distinct pins, cannot be paired per job.
-        if (
-            reusable
-            or len(old_list) != len(new_list)
-            or len(old_shas) != 1
-            or len(new_shas) != 1
-        ):
+    moved: dict[tuple[str, str, str, str], int] = {}
+    for location, (name, subpath, old, reusable) in sorted(old_refs.items()):
+        new_name, new_subpath, new, new_reusable = new_refs[location]
+        if (name, subpath, reusable) != (new_name, new_subpath, new_reusable):
             _blocked(
-                "reusable workflow moves a nested workflow or ambiguous Action pin",
+                "reusable workflow adds, removes or relocates a nested Action",
                 "external_execution",
             )
-        moved.append(
-            (name, subpath, next(iter(old_shas)), next(iter(new_shas)), len(old_list))
-        )
-    return moved
+        if old == new:
+            continue
+        if reusable:
+            _blocked(
+                "reusable workflow moves a nested workflow", "external_execution"
+            )
+        key = (name, subpath, old, new)
+        moved[key] = moved.get(key, 0) + 1
+    return [(*key, count) for key, count in sorted(moved.items())]
 
 
 def _normalize_graph_pairs(

@@ -637,43 +637,37 @@ class DependencyActionsTests(unittest.TestCase):
                     self.resolve_caller(self.caller(OLD), self.caller(NEW))
                 self.assertEqual("external_execution", caught.exception.code)
 
-    def test_moved_nested_workflow_and_ambiguous_nested_pins_hold(self):
-        other = "example/other"
-        workflow = f"{other}/.github/workflows/x.yml"
-        two = "on: workflow_call\njobs:\n  run:\n    steps:\n"
-        cases = {
-            "moved-nested-workflow": (
-                f"on: workflow_call\njobs:\n  run:\n    uses: {workflow}@{self.NESTED_SHA}\n",
-                f"on: workflow_call\njobs:\n  run:\n    uses: {workflow}@{self.NESTED_NEW}\n",
-            ),
-            # Old {x@a, x@b} to new {x@a, x@c} must not pair a with a.
-            "one-action-at-two-pins": (
-                two
-                + f"      - uses: {self.NESTED}@{self.NESTED_SHA}\n"
-                + f"      - uses: {self.NESTED}@{'1' * 40}\n",
-                two
-                + f"      - uses: {self.NESTED}@{self.NESTED_SHA}\n"
-                + f"      - uses: {self.NESTED}@{self.NESTED_NEW}\n",
-            ),
-        }
-        for name, (old_body, new_body) in cases.items():
-            with self.subTest(name=name):
-                self.set_called(old_text=old_body, new_text=new_body)
-                with self.assertRaises(ReviewBlocked) as caught:
-                    self.resolve_caller(self.caller(OLD), self.caller(NEW))
-                self.assertEqual("external_execution", caught.exception.code)
-
-    def test_repeated_nested_pins_cannot_hide_a_move_behind_equal_sets(self):
-        # {a, a, b} to {a, b, b} has equal sets but changes one occurrence.
-        def body(*shas):
-            steps = "".join(f"      - uses: {self.NESTED}@{sha}\n" for sha in shas)
-            return "on: workflow_call\njobs:\n  run:\n    steps:\n" + steps
-
-        a, b = self.NESTED_SHA, self.NESTED_NEW
-        self.set_called(old_text=body(a, a, b), new_text=body(a, b, b))
+    def test_moved_nested_workflow_holds(self):
+        workflow = "example/other/.github/workflows/x.yml"
+        self.set_called(
+            old_text=f"on: workflow_call\njobs:\n  run:\n    uses: {workflow}@{self.NESTED_SHA}\n",
+            new_text=f"on: workflow_call\njobs:\n  run:\n    uses: {workflow}@{self.NESTED_NEW}\n",
+        )
         with self.assertRaises(ReviewBlocked) as caught:
             self.resolve_caller(self.caller(OLD), self.caller(NEW))
         self.assertEqual("external_execution", caught.exception.code)
+
+    def moved(self, old_text, new_text):
+        self.set_called(old_text=old_text, new_text=new_text)
+        return dependency_actions._check_reusable_workflow(
+            self, self.client, REPO, self.CALLED, OLD, NEW
+        )
+
+    @staticmethod
+    def jobs(*rows):
+        """Build a called workflow with one job per (job id, step uses) row."""
+        body = "".join(
+            f"  {job}:\n    steps:\n" + "".join(f"      - uses: {uses}\n" for uses in steps)
+            for job, steps in rows
+        )
+        return "on: workflow_call\njobs:\n" + body
+
+    def test_repeated_pin_moves_only_the_step_that_changed(self):
+        a, b = f"{self.NESTED}@{self.NESTED_SHA}", f"{self.NESTED}@{self.NESTED_NEW}"
+        result = self.moved(
+            self.jobs(("run", (a, a, b))), self.jobs(("run", (a, b, b)))
+        )
+        self.assertEqual([(self.NESTED, "", self.NESTED_SHA, self.NESTED_NEW, 1)], result)
 
     def test_yaml_boolean_job_ids_cannot_hide_an_unpinned_nested_reference(self):
         # PyYAML loads yes and on as the same True key, so one job would vanish.
@@ -709,24 +703,44 @@ class DependencyActionsTests(unittest.TestCase):
             self.resolve_caller(self.caller(OLD), self.caller(NEW))
         self.assertEqual("external_execution", caught.exception.code)
 
-    def test_swapped_or_resized_nested_pins_hold(self):
-        a, b = self.NESTED_SHA, self.NESTED_NEW
+    def test_swapped_jobs_review_each_move_as_its_own_update(self):
+        a, b = f"{self.NESTED}@{self.NESTED_SHA}", f"{self.NESTED}@{self.NESTED_NEW}"
+        result = self.moved(
+            self.jobs(("build", (a,)), ("publish", (b,))),
+            self.jobs(("build", (b,)), ("publish", (a,))),
+        )
+        self.assertEqual(
+            [
+                (self.NESTED, "", self.NESTED_SHA, self.NESTED_NEW, 1),
+                (self.NESTED, "", self.NESTED_NEW, self.NESTED_SHA, 1),
+            ],
+            result,
+        )
 
-        def body(*shas):
-            jobs = "".join(
-                f"  j{i}:\n    steps:\n      - uses: {self.NESTED}@{sha}\n"
-                for i, sha in enumerate(shas)
-            )
-            return "on: workflow_call\njobs:\n" + jobs
+    def test_reordered_jobs_keep_their_pins(self):
+        a, b = f"{self.NESTED}@{self.NESTED_SHA}", f"{self.NESTED}@{self.NESTED_NEW}"
+        result = self.moved(
+            self.jobs(("build", (a,)), ("publish", (b,))),
+            self.jobs(("publish", (b,)), ("build", (a,))),
+        )
+        self.assertEqual([], result)
 
+    def test_nested_changes_that_cannot_be_paired_hold(self):
+        a, b = f"{self.NESTED}@{self.NESTED_SHA}", f"{self.NESTED}@{self.NESTED_NEW}"
+        other = f"example/other@{self.NESTED_SHA}"
         cases = {
-            "swap": ((a, b), (b, a)),
-            "one to two": ((a,), (b, b)),
-            "one to many": ((a,), (b,) * 201),
+            "one to two": (self.jobs(("j0", (a,))), self.jobs(("j0", (b,)), ("j1", (b,)))),
+            "one to many": (self.jobs(("j0", (a,))), self.jobs(("j0", (b,) * 201))),
+            "job renamed": (self.jobs(("build", (a,))), self.jobs(("make", (a,)))),
+            "steps reordered": (
+                self.jobs(("run", (a, other))),
+                self.jobs(("run", (other, a))),
+            ),
+            "action replaced": (self.jobs(("run", (a,))), self.jobs(("run", (other,)))),
         }
         for name, (old, new) in cases.items():
             with self.subTest(name=name):
-                self.set_called(old_text=body(*old), new_text=body(*new))
+                self.set_called(old_text=old, new_text=new)
                 with self.assertRaises(ReviewBlocked) as caught:
                     self.resolve_caller(self.caller(OLD), self.caller(NEW))
                 self.assertEqual("external_execution", caught.exception.code)
