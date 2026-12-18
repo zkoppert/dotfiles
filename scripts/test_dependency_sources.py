@@ -1014,8 +1014,49 @@ class PackagePatchesTests(SourceTestCase):
     def test_non_stub_distribution_names_hold(self):
         before, after = self.states(self.stubs({"a": b"1\n"}), self.stubs({"a": b"2\n"}))
         for name in ("pytz", "types-", "types"):
-            with self.subTest(name), self.assertRaises(ReviewBlocked):
+            with self.subTest(name), self.assertRaisesRegex(
+                ReviewBlocked, "not a stub package"
+            ):
                 self.collect(before, after, name)
+
+    def test_empty_file_outcomes_depend_on_whether_the_list_shows_it(self):
+        empty_blob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        old, new = self.stubs({"a.pyi": b"1\n"}), self.stubs(
+            {"a.pyi": b"2\n", "empty.pyi": b""}
+        )
+        before, after = self.states(old, new)
+        listed = [
+            {"filename": "stubs/pytz/a.pyi", "status": "modified", "patch": "@@"},
+            {"filename": "stubs/pytz/empty.pyi", "status": "added"},
+        ]
+        with self.assertRaisesRegex(ReviewBlocked, "patch unavailable"):
+            self.collect(before, after, files=listed)
+
+        # At the API's cap an omitted row proves nothing, so the verified trees decide.
+        for name, (old, new) in {
+            "addition": (old, new),
+            "removal": (new, old),
+        }.items():
+            with self.subTest(name):
+                before, after = self.states(old, new)
+                patches = {p["path"]: p for p in self.collect(before, after)[1]}
+                empty = patches["stubs/pytz/empty.pyi"]
+                self.assertEqual(empty["patch"], "")
+                self.assertEqual(empty["new_blob" if name == "addition" else "old_blob"], empty_blob)
+
+    def test_a_list_one_short_of_the_cap_must_show_every_changed_path(self):
+        before, after = self.states(
+            self.stubs({"a.pyi": b"1\n", "b.pyi": b"1\n"}),
+            self.stubs({"a.pyi": b"2\n", "b.pyi": b"2\n"}),
+        )
+        shown = {"filename": "stubs/pytz/a.pyi", "status": "modified", "patch": "@@"}
+        rows = [shown] + [
+            {"filename": f"other/{n}", "status": "modified", "patch": "@@"}
+            for n in range(sources.MAX_COMPARE_FILES - 2)
+        ]
+        self.assertEqual(len(rows), sources.MAX_COMPARE_FILES - 1)
+        with self.assertRaisesRegex(ReviewBlocked, "patch unavailable"):
+            self.collect(before, after, files=rows)
 
     def test_oversized_in_package_change_still_holds(self):
         before, after = self.states(
