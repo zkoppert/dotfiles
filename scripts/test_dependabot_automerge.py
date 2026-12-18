@@ -776,6 +776,37 @@ class SafetyTests(unittest.TestCase):
         self.assertEqual({}, alerts.actionable({"decisions": [result], "errors": []}))
         self.assertEqual([], self.client.writes)
 
+    def test_title_change_between_evaluation_and_refresh_stops_all_writes(self):
+        original = self.client.request
+        calls = 0
+
+        def request(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            result = original(*args, **kwargs)
+            if calls == 2:
+                result["title"] = "build(deps): bump example/flow from 65a65fc to 1a2b3c4"
+            return result
+
+        self.client.request = request
+        result = self.handle()
+        self.assertEqual("wait", result["action"])
+        self.assertEqual([], self.client.writes)
+
+    def test_title_change_after_approval_never_reaches_merge(self):
+        original = self.client.request
+
+        def request(method, path, *args, **kwargs):
+            value = original(method, path, *args, **kwargs)
+            if method == "GET" and self.client.writes:
+                value["title"] = "Bump something else"
+            return value
+
+        self.client.request = request
+        with self.assertRaises(bot.AutomationError):
+            self.handle()
+        self.assertEqual(["POST"], [method for method, _, _ in self.client.writes])
+
     def test_pending_ci_during_review_refresh_waits_without_an_alert(self):
         original = self.client.request
         calls = 0

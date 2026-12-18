@@ -370,7 +370,7 @@ def _nested_references(text: str) -> list[tuple[str, str, str, bool]]:
     """Return every uses: of a called workflow, requiring each to be SHA-pinned.
 
     The last item says whether the reference is a job-level reusable workflow.
-    Repeated occurrences are kept, so moving one of several equal pins shows.
+    Occurrences are kept in document order, so a swap or a count change shows.
     """
     _validate_yaml_events(text)
     try:
@@ -433,7 +433,7 @@ def _check_reusable_workflow(
         grouped: dict[Any, list[str]] = {}
         for name, subpath, sha, reusable in refs:
             grouped.setdefault((name, subpath, reusable), []).append(sha)
-        return {key: sorted(shas) for key, shas in grouped.items()}
+        return grouped
 
     old_by, new_by = by_identity(old_refs), by_identity(new_refs)
     if old_by.keys() != new_by.keys():
@@ -447,7 +447,14 @@ def _check_reusable_workflow(
             continue
         name, subpath, reusable = identity
         old_shas, new_shas = set(old_list), set(new_list)
-        if reusable or old_shas == new_shas or len(old_shas) != 1 or len(new_shas) != 1:
+        # Pins are compared in document order: a changed count, or any change
+        # to an Action with several distinct pins, cannot be paired per job.
+        if (
+            reusable
+            or len(old_list) != len(new_list)
+            or len(old_shas) != 1
+            or len(new_shas) != 1
+        ):
             _blocked(
                 "reusable workflow moves a nested workflow or ambiguous Action pin",
                 "external_execution",
@@ -923,11 +930,17 @@ def resolve(
                 nested = grouped.setdefault((name, old, new), _new_bucket())
                 nested["subpaths"].add(nested_path)
                 nested["step_subpaths"].add(nested_path)
-                nested["manifests"].update(bucket["manifests"])
+                callers = {
+                    ref["manifest"]
+                    for ref in bucket["references"]
+                    if ref["subpath"] == subpath
+                    and not ref["selector"].startswith("nested:")
+                }
+                nested["manifests"].update(callers)
                 nested["missing_graph"] = True
                 nested["references"].append(
                     {
-                        "manifest": sorted(bucket["manifests"])[0],
+                        "manifest": sorted(callers)[0],
                         "selector": f"nested:{action_repo}/{subpath}",
                         "subpath": nested_path,
                         "old_sha": old,

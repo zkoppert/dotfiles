@@ -373,6 +373,7 @@ def handle(
         current["head"]["sha"] != sha
         or current["base"].get("sha") != pr["base"].get("sha")
         or current.get("state") != "open"
+        or current.get("title") != pr.get("title")
     ):
         result.update(action="wait", reason="PR changed during evaluation")
         return result
@@ -420,6 +421,7 @@ def handle(
         ready["head"]["sha"] != sha
         or ready["base"].get("sha") != pr["base"].get("sha")
         or ready.get("state") != "open"
+        or ready.get("title") != pr.get("title")
     ):
         raise AutomationError(f"PR changed after approval: {repo}#{number}")
     final_action, final_reason = evaluate(client, repo, ready, login)

@@ -709,6 +709,64 @@ class DependencyActionsTests(unittest.TestCase):
             self.resolve_caller(self.caller(OLD), self.caller(NEW))
         self.assertEqual("external_execution", caught.exception.code)
 
+    def test_swapped_or_resized_nested_pins_hold(self):
+        a, b = self.NESTED_SHA, self.NESTED_NEW
+
+        def body(*shas):
+            jobs = "".join(
+                f"  j{i}:\n    steps:\n      - uses: {self.NESTED}@{sha}\n"
+                for i, sha in enumerate(shas)
+            )
+            return "on: workflow_call\njobs:\n" + jobs
+
+        cases = {
+            "swap": ((a, b), (b, a)),
+            "one to two": ((a,), (b, b)),
+            "one to many": ((a,), (b,) * 201),
+        }
+        for name, (old, new) in cases.items():
+            with self.subTest(name=name):
+                self.set_called(old_text=body(*old), new_text=body(*new))
+                with self.assertRaises(ReviewBlocked) as caught:
+                    self.resolve_caller(self.caller(OLD), self.caller(NEW))
+                self.assertEqual("external_execution", caught.exception.code)
+
+    def test_nested_pin_is_credited_to_the_caller_of_that_workflow(self):
+        other = ".github/workflows/other.yml"
+        quiet = "on: workflow_call\njobs:\n  run:\n    runs-on: x\n    steps: []\n"
+        self._add_tags(self.NESTED, "v4.0.0", self.NESTED_SHA)
+        self._add_tags(self.NESTED, "v4.0.1", self.NESTED_NEW)
+        self.set_metadata(self.NESTED, self.NESTED_SHA, self.NESTED_NEW)
+        self.set_called(new_text=self.called_with(f"{self.NESTED}@{self.NESTED_NEW}"))
+        self.source_store[(REPO, OLD, other)] = quiet
+        self.source_store[(REPO, NEW, other)] = quiet
+        graph = []
+        for manifest, called in (
+            (".github/workflows/a.yml", other),
+            (".github/workflows/b.yml", self.CALLED),
+        ):
+            self.set_workflow(
+                manifest,
+                f"jobs:\n  call:\n    uses: {REPO}/{called}@{OLD}\n",
+                f"jobs:\n  call:\n    uses: {REPO}/{called}@{NEW}\n",
+            )
+            rows = self.graph_row(manifest, REPO, OLD, NEW)
+            for entry in rows:
+                entry["name"] += "/" + called
+            graph += rows
+        pairs, _ = self.resolve(
+            graph,
+            [
+                self.workflow_patch(".github/workflows/a.yml"),
+                self.workflow_patch(".github/workflows/b.yml"),
+            ],
+        )
+        nested = next(new for _, new in pairs if new["name"] == self.NESTED)
+        self.assertEqual(
+            [".github/workflows/b.yml"],
+            [ref["manifest"] for ref in nested["references"]],
+        )
+
     def test_missing_called_workflow_holds(self):
         self.set_called()
         del self.source_store[(REPO, NEW, self.CALLED)]
