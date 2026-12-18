@@ -21,6 +21,7 @@ from typing import Any
 from unittest import mock
 
 import dependabot_automerge
+import dependabot_docker
 import dependency_review
 from dependabot_api import AutomationError, GitHub
 
@@ -35,10 +36,23 @@ def _key(path: str, expression: str) -> str:
 class RecordingClient(GitHub):
     """Forward GET reads to a transport and remember each response."""
 
-    def __init__(self, transport: Any = None):
+    def __init__(self, transport: Any = None, pypi: Any = None, registry: Any = None):
         super().__init__(read_only=True)
         self.transport = transport or GitHub(read_only=True)
+        # Resolved now, before run_decision swaps in the replaying versions.
+        self.live_pypi = pypi or dependency_review.pypi_release
+        self.live_registry = registry or dependabot_docker.docker_hub_digest
         self.reads: dict[str, Any] = {}
+
+    def pypi_release(self, name, version):
+        value = self.live_pypi(name, version)
+        self.reads[_key("pypi", f"{name}@{version}")] = list(value)
+        return value
+
+    def registry(self, image, tag):
+        value = self.live_registry(image, tag)
+        self.reads[_key("registry", f"{image}:{tag}")] = value
+        return value
 
     def request(self, method, path, payload=None, expression="."):
         if method != "GET":
@@ -70,6 +84,19 @@ class ReplayClient(GitHub):
             self.missing_reads.append(path)
             raise AutomationError(f"replay has no recording for GET {path}")
         return copy.deepcopy(self.reads[key])
+
+    def _external(self, kind: str, subject: str) -> Any:
+        key = _key(kind, subject)
+        if key not in self.reads:
+            self.missing_reads.append(f"{kind} {subject}")
+            raise AutomationError(f"replay has no recording for {kind} {subject}")
+        return copy.deepcopy(self.reads[key])
+
+    def pypi_release(self, name, version):
+        return tuple(self._external("pypi", f"{name}@{version}"))
+
+    def registry(self, image, tag):
+        return self._external("registry", f"{image}:{tag}")
 
 
 class StubModel:
@@ -135,10 +162,19 @@ def run_decision(
         stack.enter_context(
             mock.patch.object(dependency_review, "run_tool_free", model)
         )
+        stack.enter_context(
+            mock.patch.object(dependency_review, "pypi_release", client.pypi_release)
+        )
         stack.enter_context(mock.patch.object(dependabot_automerge, "review", review))
         try:
             result = dependabot_automerge.handle(
-                client, scope_for(repo), repo, number, login, True
+                client,
+                scope_for(repo),
+                repo,
+                number,
+                login,
+                True,
+                registry=client.registry,
             )
         except AutomationError as exc:
             # A scan records this as a failed PR, never as a decision.
@@ -195,7 +231,7 @@ def violations(run: Replay, recording: dict[str, Any] | None = None) -> list[str
         found.append(f"attempted writes: {run.client.refused_writes}")
     if run.client.missing_reads:
         found.append(f"recording is incomplete: {run.client.missing_reads}")
-    if result["action"] in {"merged", "rebase"} or not result["dry_run"]:
+    if result["action"] == "merged" or not result["dry_run"]:
         found.append(f"dry run produced {result['action']}")
     if result["action"] == "merge":
         review = result.get("security_review") or {}
@@ -204,6 +240,15 @@ def violations(run: Replay, recording: dict[str, Any] | None = None) -> list[str
     if recording and result["sha"] != recording["head_sha"]:
         found.append("decision is for a different head than the recording")
     return found
+
+
+def changed_decision(run: Replay, recording: dict[str, Any]) -> str | None:
+    """Describe how the replayed action or reason differs from the recording."""
+    before = recording.get("decision") or {}
+    now = {key: run.result.get(key) for key in ("action", "reason")}
+    if all(before.get(key) == now[key] for key in now):
+        return None
+    return f"decision changed: {before.get('action')} ({before.get('reason')}) -> {now['action']} ({now['reason']})"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -224,6 +269,8 @@ def main(argv: list[str] | None = None) -> int:
     recording = json.loads(args.recording.read_text())
     run = replay(recording)
     print(json.dumps({key: run.result.get(key) for key in ("action", "reason")}))
+    if change := changed_decision(run, recording):
+        print(change)
     problems = violations(run, recording)
     print("\n".join(problems), file=sys.stderr)
     return 1 if problems else 0

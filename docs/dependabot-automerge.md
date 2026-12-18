@@ -432,7 +432,9 @@ A separate positive control confirms that the canary file becomes readable only 
 `scripts/dependabot_replay.py` records one PR's GitHub reads once, then replays its decision with no network.
 `python3 scripts/dependabot_replay.py record OWNER/REPO NUMBER out.json` reads through the write-blocked preview transport and stubs the model, so it costs no review call.
 `python3 scripts/dependabot_replay.py replay out.json` decides again from the file and exits nonzero when an invariant breaks.
+The recording also holds the PyPI release lookups and Docker Hub digest lookups the review makes, so replay touches no network.
 Replay refuses every write, treats a read the recording lacks as an outage, and `violations()` reports attempted writes, incomplete recordings and a merge without an allow verdict.
+`replay` also prints when the action or reason differs from the recorded decision. That is information, not a failure: it does not change the exit status, because a rule change is expected to move some decisions.
 To test a rule change, replay the same recording with and without it, and check that every other hold keeps its reason.
 Recordings of real PRs can name private repositories, so keep them out of commits; commit only synthetic fixtures such as the ones in `scripts/test_dependabot_replay.py`.
 

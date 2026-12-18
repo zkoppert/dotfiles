@@ -3,11 +3,11 @@
 import copy
 import json
 import re
-import subprocess
 import unittest
 from unittest import mock
 
 import dependabot_replay as replay
+import dependency_review as sources_review
 import dependency_sources as sources
 import test_dependency_review as fixtures
 from dependabot_api import AutomationError
@@ -115,7 +115,7 @@ class ReplayTests(unittest.TestCase):
         return recording
 
     def test_recording_replays_to_the_recorded_decision_through_the_review(self):
-        # SCR-339 shared harness: a 3.3 MB bundle with a one-line change reaches review.
+        # A 3.3 MB bundle with a one-line change reaches review.
         recording = self.large_bundle_pr()
 
         run = replay.replay(json.loads(json.dumps(recording)))
@@ -149,20 +149,77 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual("hold", run.result["action"])
         self.assertTrue(run.result["reason"].startswith("security review:"))
 
-    def test_replay_refuses_writes_and_never_retries_them(self):
+    def test_replay_refuses_a_write_and_violations_reports_it(self):
         client = replay.ReplayClient({})
 
-        for _ in range(2):
-            with self.assertRaisesRegex(AutomationError, "refuses GitHub writes"):
-                client.request("POST", "/repos/example/repo/issues/1/comments", {})
+        with self.assertRaisesRegex(AutomationError, "refuses GitHub writes"):
+            client.request("POST", "/repos/example/repo/issues/1/comments", {})
 
-        self.assertEqual(2, len(client.refused_writes))
+        self.assertEqual(
+            [("POST", "/repos/example/repo/issues/1/comments")], client.refused_writes
+        )
         run = replay.Replay(
             {"action": "hold", "dry_run": True, "sha": "x"},
             client,
             replay.StubModel(),
         )
         self.assertIn("attempted writes", replay.violations(run)[0])
+
+    def test_a_dry_run_rebase_is_a_normal_decision_not_a_violation(self):
+        run = replay.Replay(
+            {"action": "rebase", "dry_run": True, "sha": "x"},
+            replay.ReplayClient({}),
+            replay.StubModel(),
+        )
+
+        self.assertEqual([], replay.violations(run))
+
+    def test_pypi_and_registry_reads_are_recorded_then_served_without_network(self):
+        live = replay.RecordingClient(
+            object(),
+            pypi=lambda name, version: ("https://github.com/o/r", "abc"),
+            registry=lambda image, tag: "sha256:" + "1" * 64,
+        )
+        live.pypi_release("types-requests", "2.32.0")
+        live.registry("python", "3.15.2-slim")
+        offline = replay.ReplayClient(json.loads(json.dumps(live.reads)))
+        seen = {}
+
+        def decide(client, config, repo, number, login, dry_run, **kwargs):
+            seen["pypi"] = sources_review.pypi_release("types-requests", "2.32.0")
+            seen["registry"] = kwargs["registry"]("python", "3.15.2-slim")
+            return {"action": "hold", "dry_run": True, "sha": "x"}
+
+        with (
+            mock.patch.object(replay.dependabot_automerge, "handle", decide),
+            mock.patch.object(
+                sources_review, "urlopen", side_effect=AssertionError("network")
+            ),
+        ):
+            run = replay.run_decision(offline, "example/repo", 1, "bot")
+
+        self.assertEqual(("https://github.com/o/r", "abc"), seen["pypi"])
+        self.assertEqual("sha256:" + "1" * 64, seen["registry"])
+        self.assertEqual([], replay.violations(run))
+
+    def test_unrecorded_pypi_read_is_reported_not_fetched(self):
+        client = replay.ReplayClient({})
+
+        with self.assertRaisesRegex(AutomationError, "no recording for pypi"):
+            client.pypi_release("types-requests", "2.32.0")
+
+        self.assertEqual(["pypi types-requests@2.32.0"], client.missing_reads)
+
+    def test_replay_reports_a_decision_that_moved_from_the_recording(self):
+        # The approved plan: every other hold must keep its reason.
+        recording = self.large_bundle_pr()
+
+        with mock.patch.object(sources, "MAX_BLOB_BYTES", 1_000_000):
+            run = replay.replay(recording)
+
+        change = replay.changed_decision(run, recording)
+        self.assertIn("merge (stable upgrade with passing checks) -> hold", change)
+        self.assertIsNone(replay.changed_decision(replay.replay(recording), recording))
 
     def test_unrecorded_reads_fail_closed_and_are_reported(self):
         recording = self.large_bundle_pr()

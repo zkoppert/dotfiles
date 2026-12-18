@@ -593,7 +593,7 @@ class CollectPatchesTests(SourceTestCase):
         return (text[: size - len(tail)].ljust(size - len(tail), "/") + tail).encode()
 
     def test_large_bundle_with_a_small_change_is_collected(self):
-        # SCR-339 change 1: setup-ruby ships a 3.3 MB dist/index.js whose
+        # setup-ruby ships a 3.3 MB dist/index.js whose
         # complete change is a few lines.
         old, new = self.bundle(3_300_000, "v1\n"), self.bundle(3_300_000, "v2\n")
         before, after = self.states({"dist/index.js": old}, {"dist/index.js": new})
@@ -604,6 +604,38 @@ class CollectPatchesTests(SourceTestCase):
 
         self.assertEqual(sources.apply_patch(old, patch["patch"]), new)
         self.assertLess(len(patch["patch"]), 1000)
+
+    def test_scattered_edits_in_a_large_bundle_are_bounded_by_the_patch_cap(self):
+        # Edits spread through the file defeat the prefix/suffix trim, so the
+        # diff search runs; measured, it finishes well inside MAX_DIFF_STEPS and
+        # the 100 KB complete-patch cap (about 250 spread edits) is what holds.
+        lines = self.bundle(3_300_000, "end\n").decode().splitlines(keepends=True)
+
+        def edited(count):
+            changed = list(lines)
+            for index in range(count):
+                changed[(index * len(lines)) // count + 1] = f"changed {index}\n"
+            return "".join(changed).encode()
+
+        before = self.api.commit({"dist/index.js": "".join(lines).encode()})
+        small = self.api.commit({"dist/index.js": edited(50)})
+        large = self.api.commit({"dist/index.js": edited(400)})
+
+        [patch] = sources.collect_patches(
+            self.api, REPO, before, small, [row("dist/index.js")], expected=1
+        )
+        self.assertEqual("recovered", patch["patch_source"])
+        self.assertLess(len(patch["patch"]), sources.MAX_PATCH_BYTES)
+        error = self.assertBlocked(
+            "large_review_required",
+            sources.collect_patches,
+            self.api,
+            REPO,
+            before,
+            large,
+            [row("dist/index.js")],
+        )
+        self.assertIn("complete patch exceeds", str(error))
 
     def test_blob_cap_is_inclusive_at_four_megabytes(self):
         size = 4_000_000
