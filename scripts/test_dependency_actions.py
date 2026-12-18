@@ -533,8 +533,6 @@ class DependencyActionsTests(unittest.TestCase):
         return self.resolve(graph, [self.workflow_patch(path)])
 
     def test_job_level_reusable_workflow_pin_update_is_reviewable(self):
-        # SCR-339 change 2: this pair held as "edits outside Action pin
-        # substitutions" before job-level uses were read.
         self.set_called()
         pairs, manifests = self.resolve_caller(
             self.caller(OLD, comment=" # v1.2.3"), self.caller(NEW, comment=" # v1.2.4")
@@ -589,7 +587,6 @@ class DependencyActionsTests(unittest.TestCase):
                 self.assertEqual("external_execution", caught.exception.code)
 
     def test_moved_nested_pin_is_reviewed_as_its_own_action_update(self):
-        # The captain chose to review each moved inner Action, not to hold.
         self._add_tags(self.NESTED, "v4.0.0", self.NESTED_SHA)
         self._add_tags(self.NESTED, "v4.0.1", self.NESTED_NEW)
         self.set_metadata(self.NESTED, self.NESTED_SHA, self.NESTED_NEW)
@@ -636,6 +633,32 @@ class DependencyActionsTests(unittest.TestCase):
         }.items():
             with self.subTest(name=name):
                 self.set_called(new_text=new_body)
+                with self.assertRaises(ReviewBlocked) as caught:
+                    self.resolve_caller(self.caller(OLD), self.caller(NEW))
+                self.assertEqual("external_execution", caught.exception.code)
+
+    def test_moved_nested_workflow_and_ambiguous_nested_pins_hold(self):
+        other = "example/other"
+        workflow = f"{other}/.github/workflows/x.yml"
+        two = "on: workflow_call\njobs:\n  run:\n    steps:\n"
+        cases = {
+            "moved-nested-workflow": (
+                f"on: workflow_call\njobs:\n  run:\n    uses: {workflow}@{self.NESTED_SHA}\n",
+                f"on: workflow_call\njobs:\n  run:\n    uses: {workflow}@{self.NESTED_NEW}\n",
+            ),
+            # Old {x@a, x@b} to new {x@a, x@c} must not pair a with a.
+            "one-action-at-two-pins": (
+                two
+                + f"      - uses: {self.NESTED}@{self.NESTED_SHA}\n"
+                + f"      - uses: {self.NESTED}@{'1' * 40}\n",
+                two
+                + f"      - uses: {self.NESTED}@{self.NESTED_SHA}\n"
+                + f"      - uses: {self.NESTED}@{self.NESTED_NEW}\n",
+            ),
+        }
+        for name, (old_body, new_body) in cases.items():
+            with self.subTest(name=name):
+                self.set_called(old_text=old_body, new_text=new_body)
                 with self.assertRaises(ReviewBlocked) as caught:
                     self.resolve_caller(self.caller(OLD), self.caller(NEW))
                 self.assertEqual("external_execution", caught.exception.code)

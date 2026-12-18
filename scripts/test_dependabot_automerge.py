@@ -236,7 +236,7 @@ class SafetyTests(unittest.TestCase):
         self.assertEqual([], self.client.writes)
 
     def test_commit_id_action_titles_reach_review_but_other_unknowns_hold(self):
-        # SCR-339 change 2: a pin with no version comment has no semver to read.
+        # A pin with no version comment has no semver to read.
         for title in (
             "build(deps): bump peter-evans/create-issue-from-file from "
             "c7bfcaa41a0dac97aa46625b35ca8cf979ae0f90 to "
