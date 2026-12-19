@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from typing import Optional
 from pathlib import Path
 from unittest.mock import patch
 
@@ -96,9 +97,9 @@ class DotfilesSyncTests(unittest.TestCase):
         binary.chmod(0o755)
         return binary, capture
 
-    def invoke_installed(self, worker: Path, *extra: str, poison: bool = False) -> subprocess.CompletedProcess:
+    def invoke_installed(self, worker: Path, *extra: str, poison: bool = False, env: Optional[dict] = None) -> subprocess.CompletedProcess:
         binary, capture = self.notifier()
-        environment = {**os.environ, "NOTIFIER_CAPTURE": str(capture)}
+        environment = {**os.environ, "NOTIFIER_CAPTURE": str(capture), **(env or {})}
         if poison:
             environment["PYTHONPATH"] = str(self.repo)
         return subprocess.run(
@@ -128,6 +129,27 @@ class DotfilesSyncTests(unittest.TestCase):
         arguments = (self.root / "notification.args").read_bytes().decode().split("\0")
         self.assertEqual(arguments[arguments.index("-open") + 1], self.repo.as_uri())
         self.assertIn("not clean", arguments[arguments.index("-message") + 1])
+
+    def test_skip_alert_goes_through_the_router_in_the_job_home_as_a_failure(self) -> None:
+        worker = self.installed_runtime()
+        self.add_skill("later")
+        self.publish()
+        (self.repo / "scripts/stray.txt").write_text("local work\n")
+        router = self.home / ".local/bin/job-alert"
+        router.parent.mkdir(parents=True)
+        router.write_text('#!/bin/sh\nprintf "%s\\0" "$@" > "$ROUTER_CAPTURE"\n')
+        router.chmod(0o755)
+        capture = self.root / "router.args"
+        result = self.invoke_installed(worker, env={"ROUTER_CAPTURE": str(capture)})
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIs(json.loads(result.stdout)["notification_sent"], True)
+        arguments = capture.read_bytes().decode().split("\0")
+        self.assertEqual(arguments[arguments.index("--source") + 1], "dotfiles-sync")
+        self.assertEqual(arguments[arguments.index("--kind") + 1], "failure")
+        self.assertRegex(arguments[arguments.index("--id") + 1], r"^dirty_checkout-\d{4}-\d{2}-\d{2}$")
+        native = arguments[arguments.index("--") + 1:]
+        self.assertEqual(native[native.index("-open") + 1], self.repo.as_uri())
+        self.assertEqual(native[native.index("-sound") + 1], "default")
 
     def test_installed_worker_does_not_execute_code_from_another_branch(self) -> None:
         worker = self.installed_runtime()
