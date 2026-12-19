@@ -183,6 +183,31 @@ class ContextTests(unittest.TestCase):
         ):
             self.collect()
 
+    def test_selection_is_held_one_byte_over_the_limit(self):
+        def tree(first_size):
+            return {
+                "truncated": False,
+                "tree": [
+                    {
+                        "path": path,
+                        "type": "blob",
+                        "mode": "100644",
+                        "size": size,
+                        "sha": sha * 40,
+                    }
+                    for path, size, sha in [
+                        (".github/workflows/a.yml", first_size, "a"),
+                        ("Makefile", 600_000 - 300_000, "b"),
+                    ]
+                ],
+            }
+
+        self.assertEqual(
+            2, len(list(context.selected_configuration(tree(300_000))))
+        )
+        with self.assertRaises(context.ConfigurationTooLarge):
+            list(context.selected_configuration(tree(300_001)))
+
 
 if __name__ == "__main__":
     unittest.main()

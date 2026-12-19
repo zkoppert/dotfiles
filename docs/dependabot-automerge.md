@@ -55,7 +55,9 @@ It checks reviewed, unreviewed, and malware advisories for each target version, 
 A tool-free Copilot reviewer examines the consuming PR patches and upstream code patches before approval.
 It also receives selected consumer configuration, workflow files, and CI results for the evaluated revision.
 The collector verifies each configuration file against its immutable Git blob identity.
-Configuration context has a separate 64 KB limit; the existing source-patch limit remains unchanged.
+Configuration context has a separate 600 KB limit.
+The reviewer checks it twice: as the sum of selected file sizes, and as the complete JSON context.
+The existing source-patch limit remains unchanged.
 The reviewer checks that limit against the head's file tree after the advisory lookups and before it compares upstream source, so an oversized configuration holds without downloading upstream files.
 The selected configuration is not a complete usage inventory.
 Compatibility findings must identify a changed contract and a reachable consumer failure.
@@ -120,6 +122,7 @@ It doesn't verify published package archives, signatures, or package-to-source p
 It checks the PR author, but it doesn't verify who pushed each commit or validate commit signatures.
 The base branch can advance after revalidation. GitHub's configured branch rules decide whether that requires new checks.
 Source patches and selected consumer configuration enter the authenticated Copilot service.
+A repository with large workflows can send up to 600 KB of private configuration to the service in each review.
 Private JSON reports omit raw evidence payloads but retain reviewer summaries and findings verbatim.
 Reviewer text can quote source or configuration, so the private report is not a redacted document.
 Help gists use fixed reason summaries, not reviewer text or raw evidence.

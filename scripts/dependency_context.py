@@ -10,7 +10,8 @@ from typing import Any
 
 from dependabot_api import AutomationError, latest_statuses
 
-MAX_CONTEXT_BYTES = 64_000
+# Fits a known 527,193-byte workflow selection (about 553 KB as JSON) with headroom.
+MAX_CONTEXT_BYTES = 600_000
 CONFIGURATION = {
     "Makefile",
     "Dockerfile",
