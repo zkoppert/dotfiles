@@ -19,6 +19,7 @@ from typing import Iterator, Optional
 
 RUNTIME_DIRECTORY = Path(__file__).resolve().parent
 NOTIFICATION_GROUP = "dotfiles-sync-attention"
+ROUTER_TIMEOUT_SECONDS = 90
 
 
 class SyncError(RuntimeError):
@@ -50,7 +51,7 @@ def notify_skipped(repository: Path, message: str, notifier: Path, home: Path, r
         # The date keeps a skip on a later day from being dropped as a repeat: the inbox records a request id once.
         alert_id = f"{reason}-{dt.date.today().isoformat()}"
         attempts.append(([str(router), "--source", "dotfiles-sync", "--id", alert_id, "--kind", "failure",
-                          "--title", title, "--message", text, "--url", url, "--", *native], 90))
+                          "--title", title, "--message", text, "--url", url, "--", *native], ROUTER_TIMEOUT_SECONDS))
     attempts.append((native, 10))
     for command, timeout in attempts:
         try:
