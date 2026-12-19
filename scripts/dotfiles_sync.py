@@ -19,6 +19,7 @@ from typing import Iterator, Optional
 
 RUNTIME_DIRECTORY = Path(__file__).resolve().parent
 NOTIFICATION_GROUP = "dotfiles-sync-attention"
+ROUTER_TIMEOUT_SECONDS = 90
 
 
 class SyncError(RuntimeError):
@@ -37,17 +38,30 @@ def skill_metadata_errors(manifests: dict, repository: Path) -> dict:
     return helper["skill_metadata_errors"](manifests, wrapper_path=repository / "bin/pi-treehouse")
 
 
-def notify_skipped(repository: Path, message: str, notifier: Path) -> bool:
-    try:
-        result = subprocess.run(
-            [str(notifier), "-title", "Dotfiles sync needs attention", "-message",
-             message + " Click to open the checkout.", "-group", NOTIFICATION_GROUP,
-             "-open", repository.expanduser().resolve().as_uri(), "-sound", "default"],
-            stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=False,
-        )
-        return result.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+def notify_skipped(repository: Path, message: str, notifier: Path, home: Path, reason: str) -> bool:
+    title = "Dotfiles sync needs attention"
+    text = message + " Click to open the checkout."
+    url = repository.expanduser().resolve().as_uri()
+    native = [str(notifier), "-title", title, "-message", text, "-group", NOTIFICATION_GROUP,
+              "-open", url, "-sound", "default"]
+    # The router sits under the --home the job was given, so a test home never reaches the real one.
+    router = home.expanduser() / ".local/bin/job-alert"
+    attempts = []
+    if router.is_file():
+        # The date keeps a skip on a later day from being dropped as a repeat: the inbox records a request id once.
+        alert_id = f"{reason}-{dt.date.today().isoformat()}"
+        attempts.append(([str(router), "--source", "dotfiles-sync", "--id", alert_id, "--kind", "failure",
+                          "--title", title, "--message", text, "--url", url, "--", *native], ROUTER_TIMEOUT_SECONDS))
+    attempts.append((native, 10))
+    for command, timeout in attempts:
+        try:
+            result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, check=False)
+            return result.returncode == 0
+        except OSError:
+            continue
+        except subprocess.SubprocessError:
+            return False
+    return False
 
 
 def install_runtime(repository: Path, home: Path, branch: str, *, runtime_root: Optional[Path] = None) -> dict:
@@ -268,7 +282,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     except CheckoutNotReady as error:
         sent = False
         if not args.check and not args.install_runtime:
-            sent = notify_skipped(args.repository, str(error), args.notifier)
+            sent = notify_skipped(args.repository, str(error), args.notifier, args.home, error.reason)
         result = {"status": "skipped", "reason": error.reason, "message": str(error), "notification_sent": sent}
         code = 0 if sent else 1
     except (OSError, ValueError, SyncError) as error:

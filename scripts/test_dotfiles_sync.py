@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import plistlib
@@ -11,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from typing import Optional
 from pathlib import Path
 from unittest.mock import patch
 
@@ -92,13 +95,13 @@ class DotfilesSyncTests(unittest.TestCase):
     def notifier(self) -> tuple:
         capture = self.root / "notification.args"
         binary = self.root / "notifier"
-        binary.write_text('#!/bin/sh\nprintf "%s\\0" "$@" > "$NOTIFIER_CAPTURE"\n')
+        binary.write_text('#!/bin/sh\nprintf "%s\\0" "$@" >> "$NOTIFIER_CAPTURE"\n')
         binary.chmod(0o755)
         return binary, capture
 
-    def invoke_installed(self, worker: Path, *extra: str, poison: bool = False) -> subprocess.CompletedProcess:
+    def invoke_installed(self, worker: Path, *extra: str, poison: bool = False, env: Optional[dict] = None) -> subprocess.CompletedProcess:
         binary, capture = self.notifier()
-        environment = {**os.environ, "NOTIFIER_CAPTURE": str(capture)}
+        environment = {**os.environ, "NOTIFIER_CAPTURE": str(capture), **(env or {})}
         if poison:
             environment["PYTHONPATH"] = str(self.repo)
         return subprocess.run(
@@ -128,6 +131,69 @@ class DotfilesSyncTests(unittest.TestCase):
         arguments = (self.root / "notification.args").read_bytes().decode().split("\0")
         self.assertEqual(arguments[arguments.index("-open") + 1], self.repo.as_uri())
         self.assertIn("not clean", arguments[arguments.index("-message") + 1])
+
+    def dirty_worker(self) -> Path:
+        worker = self.installed_runtime()
+        (self.repo / "scripts/stray.txt").write_text("local work\n")
+        return worker
+
+    def job_alert(self, script: str, mode: int = 0o755) -> None:
+        router = self.home / ".local/bin/job-alert"
+        router.parent.mkdir(parents=True)
+        router.write_text(script)
+        router.chmod(mode)
+
+    def test_skip_alert_goes_through_the_router_in_the_job_home_as_a_failure(self) -> None:
+        worker = self.dirty_worker()
+        self.job_alert('#!/bin/sh\nprintf "%s\\0" "$@" > "$ROUTER_CAPTURE"\n')
+        capture = self.root / "router.args"
+        result = self.invoke_installed(worker, env={"ROUTER_CAPTURE": str(capture)})
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIs(json.loads(result.stdout)["notification_sent"], True)
+        arguments = capture.read_bytes().decode().split("\0")
+        self.assertEqual(arguments[arguments.index("--source") + 1], "dotfiles-sync")
+        self.assertEqual(arguments[arguments.index("--kind") + 1], "failure")
+        self.assertRegex(arguments[arguments.index("--id") + 1], r"^dirty_checkout-\d{4}-\d{2}-\d{2}$")
+        native = arguments[arguments.index("--") + 1:]
+        self.assertEqual(native[native.index("-open") + 1], self.repo.as_uri())
+        self.assertEqual(native[native.index("-sound") + 1], "default")
+        # The router owns the native call it was handed; a second one here would show the alert twice.
+        self.assertFalse((self.root / "notification.args").exists())
+
+    def test_router_that_cannot_start_falls_back_to_one_native_alert(self) -> None:
+        worker = self.dirty_worker()
+        self.job_alert('#!/bin/sh\ntouch "$ROUTER_CAPTURE"\n', mode=0o644)
+        capture = self.root / "router.args"
+        result = self.invoke_installed(worker, env={"ROUTER_CAPTURE": str(capture)})
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIs(json.loads(result.stdout)["notification_sent"], True)
+        self.assertFalse(capture.exists())
+        arguments = (self.root / "notification.args").read_bytes().decode().split("\0")
+        self.assertEqual(arguments.count("-title"), 1)
+        self.assertEqual(arguments[arguments.index("-open") + 1], self.repo.as_uri())
+
+    def test_router_failure_reports_the_alert_unsent_without_a_native_alert(self) -> None:
+        worker = self.dirty_worker()
+        self.job_alert("#!/bin/sh\nexit 3\n")
+        result = self.invoke_installed(worker)
+        self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+        self.assertIs(json.loads(result.stdout)["notification_sent"], False)
+        self.assertFalse((self.root / "notification.args").exists())
+
+    def test_router_timeout_reports_the_alert_unsent_without_a_native_alert(self) -> None:
+        (self.repo / "stray.txt").write_text("local work\n")
+        self.job_alert("#!/bin/sh\nexec sleep 30\n")
+        binary, capture = self.notifier()
+        output = io.StringIO()
+        with patch.dict(os.environ, {"NOTIFIER_CAPTURE": str(capture)}), \
+                patch.object(sync, "ROUTER_TIMEOUT_SECONDS", 1), contextlib.redirect_stdout(output):
+            code = sync.main(["--repository", str(self.repo), "--branch", "main", "--home", str(self.home),
+                              "--pi-agent-dir", str(self.home / ".pi/agent"), "--notifier", str(binary)])
+        self.assertEqual(code, 1, output.getvalue())
+        payload = json.loads(output.getvalue())
+        self.assertEqual(payload["reason"], "dirty_checkout")
+        self.assertIs(payload["notification_sent"], False)
+        self.assertFalse(capture.exists())
 
     def test_installed_worker_does_not_execute_code_from_another_branch(self) -> None:
         worker = self.installed_runtime()
