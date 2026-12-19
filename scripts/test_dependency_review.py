@@ -631,6 +631,24 @@ class EvidenceTests(unittest.TestCase):
             + "Also includes `stubs/pytz(other)`.\n",
             "a code span whose path continues into brackets": TYPESHED_SOURCE
             + "Also includes `stubs/pytz[other]`.\n",
+            "a quoted path that ends in a period": TYPESHED_SOURCE
+            + 'Also contains "stubs/pytz.".\n',
+            "a single-quoted path that ends in a period": TYPESHED_SOURCE
+            + "Also contains 'stubs/pytz.'.\n",
+            "a bracketed path that ends in a period": TYPESHED_SOURCE
+            + "Also contains [stubs/pytz.].\n",
+            "a quoted path that continues into parentheses": TYPESHED_SOURCE
+            + 'Also contains "stubs/pytz(other)".\n',
+            "plain prose naming a longer folder": TYPESHED_SOURCE
+            + "Also includes stubs/pytz+other.\n",
+            "a double-backtick path that ends in a period": TYPESHED_SOURCE
+            + "Also includes ``stubs/pytz.``.\n",
+            "a double-backtick path that continues into parentheses": TYPESHED_SOURCE
+            + "Also includes ``stubs/pytz(other)``.\n",
+            "a code span whose path continues on the next line": TYPESHED_SOURCE
+            + "Also includes `stubs/pytz\n(other)`.\n",
+            "a path followed by a run of periods": TYPESHED_SOURCE
+            + "Also contains stubs/pytz...\n",
             "a link that differs from its label only by a trailing period": sentence
             + "[`stubs/pytz`](" + tree + "pytz.) directory.\n",
             "a second tree link in other words": TYPESHED_SOURCE
@@ -672,6 +690,8 @@ class EvidenceTests(unittest.TestCase):
             "comma": "See stubs/pytz, which is the folder.\n",
             "parentheses": "The folder (stubs/pytz) is the source.\n",
             "a code span with the exact folder": "Also includes `stubs/pytz`.\n",
+            "a closing mark then a period": "It is in (stubs/pytz).\n",
+            "a quoted exact folder then a comma": 'The folder "stubs/pytz", which is it.\n',
         }.items():
             response = io.BytesIO(
                 json.dumps(

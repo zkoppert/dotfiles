@@ -256,13 +256,13 @@ def pypi_release(name: str, version: str) -> tuple[str, str | None, str | None]:
         revision = revisions[0]
         # The release names the one folder that publishes it; the collector
         # cross-checks that folder against the verified source trees.
-        sources_found = re.findall(
+        declaration = re.compile(
             r"The\s+source\s+for\s+this\s+package\s+can\s+be\s+found\s+in\s+the\s+"
             r"\[`stubs/([A-Za-z0-9][A-Za-z0-9_.-]*)`\]"
             r"\(https://github\.com/python/typeshed/tree/main/stubs/([^/\s)]+)\)"
-            r"\s+directory\.",
-            description,
+            r"\s+directory\."
         )
+        sources_found = declaration.findall(description)
         if (
             len(sources_found) != 1
             or sources_found[0][0] != sources_found[0][1]
@@ -274,20 +274,24 @@ def pypi_release(name: str, version: str) -> tuple[str, str | None, str | None]:
                 "source_unavailable",
             )
         folder = sources_found[0][0]
-        # Any other stubs/<name> anywhere in the release text is a second folder;
-        # tree paths are case-sensitive, so STUBS/other matches the token but
-        # stubs/PYTZ is not stubs/pytz. The token runs to the next space, quote,
-        # bracket or parenthesis, so stubs/pytz+other and stubs/.other can't hide
-        # behind a valid prefix; sentence punctuation after a name is not part of
-        # it, except inside a code span, where the whole text is the path.
-        prose = re.findall(r"stubs/([^\s`\[\]()<>\"']+)", description, re.IGNORECASE)
-        literal = [
-            name
-            for span in re.findall(r"`([^`]*)`", description)
-            for name in re.findall(r"stubs/(.*)", span, re.IGNORECASE)
-        ]
-        if any(name.rstrip(".,;:!?") != folder for name in prose) or any(
-            name != folder for name in literal
+        # Any other stubs/<name> in the release text must be the declared folder
+        # (tree paths are case-sensitive), and what follows must be unambiguous:
+        # the closing mark of the delimiter it opened with, if any, then optional
+        # sentence punctuation, then a space or the end. Anything else, such as
+        # stubs/pytz+x, stubs/pytz." or a name split across lines, can't be told
+        # from part of another folder's name, so it holds.
+        mentions = declaration.sub(" ", description)
+        closers = {"`": "`", '"': '"', "'": "'", "[": "]", "(": ")", "<": ">"}
+        if any(
+            not (
+                mentions.startswith(folder, m.end())
+                and re.match(
+                    re.escape(closers.get(mentions[m.start() - 1 : m.start()], ""))
+                    + r"[.,;:!?]?(\s|$)",
+                    mentions[m.end() + len(folder) :],
+                )
+            )
+            for m in re.finditer(r"stubs/", mentions, re.IGNORECASE)
         ):
             raise ReviewBlocked(
                 "PyPI typeshed source directory is missing or ambiguous",
