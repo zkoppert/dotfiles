@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -527,6 +528,27 @@ class OwnershipTests(unittest.TestCase):
         notify.assert_called_once_with(["-title", "PR notification filter", "-message", gate.WARNING,
                                         "-group", gate.HEALTH_GROUP], timeout=1)
         self.assertTrue(json.loads((self.root / "health.json").read_text())["warned"])
+
+    def test_slow_router_still_leaves_the_original_alert_inside_the_producer_deadline(self):
+        # README: the notifier adapter sends the warning and the original alert within the producer's ten-second deadline.
+        (self.root / "claims/bad.json").write_text("null")
+        log = self.root / "native.jsonl"
+        notifier = self.root / "terminal-notifier"
+        notifier.write_text(f"#!{sys.executable}\nimport json,sys\nopen({str(log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n")
+        notifier.chmod(0o755)
+        router = self.root / "job-alert"
+        router.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(30)\n")
+        router.chmod(0o755)
+        args = ["notifier", "-title", "Original PR alert", "-message", PR]
+        with mock.patch.object(gate, "JOB_ALERT", router), mock.patch.object(gate, "NATIVE", str(notifier)), mock.patch.object(gate, "ROOT", self.root):
+            started = time.monotonic()
+            self.assertEqual(gate.main(args), 0)
+            elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 10)
+        self.assertEqual([json.loads(line) for line in log.read_text().splitlines()], [args[1:]])
+        health = json.loads((self.root / "health.json").read_text())
+        self.assertFalse(health["warned"])
+        self.assertIn("timed out", health["delivery_error"])
 
     def test_warning_cleanup_timeout_preserves_valid_ownership_and_the_original_error(self):
         self.claim()

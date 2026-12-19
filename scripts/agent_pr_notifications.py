@@ -26,7 +26,6 @@ DEFER = 75
 MAX_AGE = 180
 LOOKUP_BUDGET = 5
 NOTIFIER_LOOKUP_BUDGET = 2
-ROUTER_TIMEOUT = 30
 HEALTH_GROUP = 'agent-pr-notifications-health'
 HEALTH_LABEL = 'com.zkoppert.agent-activity-health'
 UNCONDITIONAL = object()
@@ -237,6 +236,8 @@ def route_alert(args, kind, alert_id, title, message, *, timeout):
     """Run a health alert's native call through job-alert, which runs it in mac and both modes.
 
     Without the router, or when it cannot be started, the native call runs directly.
+    The router gets the native call's time limit: the notifier adapter sends this warning before the
+    original PR alert, and both must fit the producer's ten-second deadline.
     The inbox records a request id once, so each outage and each clear has its own id.
     """
     router = JOB_ALERT
@@ -245,7 +246,7 @@ def route_alert(args, kind, alert_id, title, message, *, timeout):
             return subprocess.run(
                 [str(router), "--source", "agent-activity-health", "--id", alert_id, "--kind", kind,
                  "--title", title, "--message", message, "--", str(native_path()), *args],
-                check=False, timeout=ROUTER_TIMEOUT,
+                check=False, timeout=timeout,
             ).returncode
         except OSError:
             pass
