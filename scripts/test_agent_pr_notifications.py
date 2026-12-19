@@ -1,5 +1,4 @@
 import fcntl
-import hashlib
 import json
 import os
 import plistlib
@@ -180,7 +179,8 @@ class OwnershipTests(unittest.TestCase):
         with mock.patch.object(gate.time, "strftime", return_value="claims-idle-backup-frozen-"):
             one = self.prune(apply=True)
             second = self.legacy_idle(str(self.root / "one.jsonl"))
-            second.write_text(second.read_text().replace(str(self.pid), str(self.pid + 1)))
+            record = json.loads(second.read_text())
+            second.write_text(json.dumps({**record, "pid": self.pid + 1}))
             second_bytes = second.read_bytes()
             two = self.prune(apply=True)
         self.assertNotEqual(one["backup"], two["backup"])
@@ -296,8 +296,9 @@ class OwnershipTests(unittest.TestCase):
                    "lone surrogate": template.replace(str(self.root / "good.jsonl"), "/\\ud800"),
                    "deep nesting": '[' * 10000 + ']' * 10000}
         planted = []
-        for name, text in samples.items():
-            path = self.root / "claims" / (hashlib.sha256(name.encode()).hexdigest() + ".json")
+        # Names of 63 zeros sort before any hash, so the valid record is always scanned last.
+        for index, text in enumerate(samples.values(), 1):
+            path = self.root / "claims" / ("0" * 63 + str(index) + ".json")
             path.write_text(text)
             planted.append(path)
         for apply in (False, True):
@@ -319,7 +320,59 @@ class OwnershipTests(unittest.TestCase):
         shutil.rmtree(self.root / "claims")
         gate.update(self.root, self.session, self.pid, "heartbeat", state="idle")
         self.assertEqual(list((self.root / "claims").iterdir()), [])
-        self.assertTrue(gate.check(self.root, PR, report=False) is False)
+        self.assertEqual(gate.active_prs(self.root), set())
+
+    def test_prune_idle_keeps_identity_values_the_writer_cannot_produce(self):
+        kept = []
+        for index, change in enumerate(({"started": "   "}, {"started": "\ud800"}, {"started": "a\x00b"})):
+            session = str(self.root / f"identity-{index}.jsonl")
+            path = self.legacy_idle(session)
+            path.write_text(json.dumps({**json.loads(path.read_text()), **change}))
+            kept.append(path)
+        nul_session = "/abc\x00d"
+        path = gate.record_path(self.root, nul_session)
+        path.write_text(json.dumps({"version": 1, "session": nul_session, "pid": self.pid, "started": "x",
+                                    "state": "idle", "prs": [], "updated_at": 1.5}))
+        kept.append(path)
+        good = self.legacy_idle(str(self.root / "good-identity.jsonl"))
+        before = {p: p.read_bytes() for p in kept}
+        for apply in (False, True):
+            result = self.prune(apply=apply)
+            self.assertEqual((result["pruned"], result["kept"]), (1, 4))
+        for path, data in before.items():
+            self.assertEqual(path.read_bytes(), data)
+        self.assertFalse(good.exists())
+
+    def test_claim_recreated_during_a_failed_read_is_skipped_not_a_lookup_failure(self):
+        self.claim()
+        other = self.session + ".two"
+        gate.update(self.root, other, self.pid, "claim", PR + "9")
+        target = gate.record_path(self.root, other)
+        real = Path.read_text
+        fired = []
+
+        def interleave(path, *args, **kwargs):
+            if path == target and not fired:
+                fired.append(True)
+                gate.update(self.root, other, self.pid, "heartbeat", state="idle")
+                gate.update(self.root, other, self.pid, "claim", PR + "9")
+                raise FileNotFoundError(str(path))
+            return real(path, *args, **kwargs)
+        with mock.patch.object(Path, "read_text", interleave), mock.patch.object(gate, "native", return_value=0) as notify:
+            self.assertTrue(gate.check(self.root, PR))
+        self.assertEqual(fired, [True])
+        notify.assert_not_called()
+
+    def test_prune_idle_cli_apply_moves_the_record_and_keeps_its_bytes(self):
+        idle = self.legacy_idle(str(self.root / "apply.jsonl"))
+        original = idle.read_bytes()
+        env = {**os.environ, "HOME": str(self.root)}
+        out = subprocess.run([sys.executable, str(Path(gate.__file__)), "--state-root", str(self.root), "prune-idle", "--apply"],
+                             check=True, capture_output=True, text=True, env=env).stdout
+        result = json.loads(out)
+        self.assertEqual(result["pruned"], 1)
+        self.assertFalse(idle.exists())
+        self.assertEqual((Path(result["backup"]) / idle.name).read_bytes(), original)
 
     def test_prune_idle_cli_defaults_to_preview(self):
         idle = self.legacy_idle(str(self.root / "cli.jsonl"))

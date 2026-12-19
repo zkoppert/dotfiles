@@ -122,9 +122,11 @@ def _legacy_idle(root, path):
                 and type(record["version"]) is int and record["version"] == 1
                 and record["state"] == "idle" and type(record["prs"]) is list and record["prs"] == []
                 and type(record["pid"]) is int and record["pid"] > 0
-                and isinstance(record["started"], str) and bool(record["started"])
+                and isinstance(record["started"], str) and bool(record["started"].strip())
+                # The writer takes started from ps output, so a NUL or an unencodable surrogate marks an unknown file.
+                and "\x00" not in record["started"] and record["started"].encode("utf-8") is not None
                 and type(record["updated_at"]) in {int, float} and math.isfinite(record["updated_at"])
-                and isinstance(record["session"], str) and Path(record["session"]).is_absolute()
+                and isinstance(record["session"], str) and "\x00" not in record["session"] and Path(record["session"]).is_absolute()
                 and record_path(root, record["session"]).name == path.name)
     except (OSError, ValueError, OverflowError, RecursionError):
         return False
@@ -187,8 +189,8 @@ def active_prs(root, *, now=None, budget=LOOKUP_BUDGET):
             record = json.loads(path.read_text())
         except FileNotFoundError:
             # A heartbeat can delete a record between the directory listing and this read.
-            # A dangling link is unreadable state, not a vanished record.
-            if not directory.is_dir() or os.path.lexists(path):
+            # A dangling link is unreadable state; a regular file that reappeared is a newer record, not a failure.
+            if not directory.is_dir() or path.is_symlink():
                 raise
             continue
         if (record.get("version") != 1 or record.get("state") not in {"active", "idle"}

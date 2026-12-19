@@ -89,7 +89,7 @@ Ownership state lives in `~/.local/state/agent-pr-notifications`. Runtime files 
 
 Earlier versions left one idle record for each past session. The `prune-idle` command removes them once.
 
-1. Install the new helper first: `python3 scripts/agent_pr_notifications.py install --backend-only`. An old helper keeps writing idle records and can fail a scan.
+1. Install the new helper first: `python3 scripts/agent_pr_notifications.py install --backend-only`. An old helper keeps writing idle records, which slow every scan.
 2. Preview with `agent-pr-notifications prune-idle`. A preview takes no lock and writes nothing.
 3. Run `agent-pr-notifications prune-idle --apply` while no agent turn is running. It locks one record at a time.
 
