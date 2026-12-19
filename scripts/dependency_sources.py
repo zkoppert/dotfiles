@@ -279,6 +279,28 @@ def _changed_files(
             raise _large("immutable trees change too many files for inline review")
 
 
+def _reject_special_entries(objects: _Objects, tree: str, prefix: str) -> None:
+    """Hold on any symlink or submodule anywhere in a package folder.
+
+    `_changed_files` skips entries that are equal at both commits, so an
+    unchanged link could point outside the folder without showing in the patch.
+    Reading the whole folder keeps "changes inside the folder describe the
+    package" true.
+    """
+    pending = [(tree, prefix)]
+    while pending:
+        sha, where = pending.pop()
+        if where.count("/") > MAX_PATH_DEPTH:
+            raise _large("typeshed stub folder is nested too deeply for review")
+        for name, entry in objects.tree(sha).items():
+            if entry["type"] == "tree":
+                pending.append((entry["sha"], f"{where}{name}/"))
+            elif entry["mode"] not in REGULAR:
+                raise _incomplete(
+                    f"symlinks and submodules require manual review: {where}{name}"
+                )
+
+
 def _inventory(
     files: Any, expected: int | None
 ) -> tuple[list[tuple[dict[str, Any], str, str]], dict[str, str]]:
@@ -645,6 +667,8 @@ def package_patches(
     old_tree = _stub_folder(objects, before, folder, distribution)
     new_tree = _stub_folder(objects, after, folder, distribution)
     prefix = f"stubs/{folder}/"
+    for tree in (old_tree, new_tree):
+        _reject_special_entries(objects, tree, prefix)
     changes: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] = {}
     _changed_files(objects, old_tree, new_tree, prefix, changes)
     # A moved file shows as a removal plus an addition, so a mode change that

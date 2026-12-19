@@ -619,6 +619,12 @@ class EvidenceTests(unittest.TestCase):
             + "See also github.com/Python/typeshed/tree/main/stubs/other.\n",
             "a second tree link for the same folder at another ref": TYPESHED_SOURCE
             + "See also https://github.com/Python/typeshed/tree/other/stubs/pytz\n",
+            "a second folder whose name continues past a plus sign": TYPESHED_SOURCE
+            + "It also draws on `stubs/pytz+other`.\n",
+            "a second folder whose name starts with a dot": TYPESHED_SOURCE
+            + "It also draws on `stubs/.other`.\n",
+            "a second folder whose name starts with a hyphen": TYPESHED_SOURCE
+            + "It also draws on `stubs/-other`.\n",
             "a second tree link in other words": TYPESHED_SOURCE
             + "See also [`stubs/other`](" + tree + "other).\n",
             "a second mention elsewhere": TYPESHED_SOURCE
@@ -649,6 +655,36 @@ class EvidenceTests(unittest.TestCase):
                 ),
             ):
                 security.pypi_release("types-pytz", "2.32.4")
+
+    def test_a_same_folder_mention_with_sentence_punctuation_still_reviews(self):
+        # Positive control for the token scan: only a complete, different name holds.
+        commit = f"It was generated from typeshed commit\n[`{NEW}`](https://github.com/python/typeshed/commit/{NEW})."
+        for name, mention in {
+            "sentence end": "See stubs/pytz.\n",
+            "comma": "See stubs/pytz, which is the folder.\n",
+            "parentheses": "The folder (stubs/pytz) is the source.\n",
+        }.items():
+            response = io.BytesIO(
+                json.dumps(
+                    {
+                        "info": {
+                            "name": "types-pytz",
+                            "version": "2.32.4",
+                            "project_urls": {
+                                "GitHub": "https://github.com/python/typeshed"
+                            },
+                            "description": TYPESHED_SOURCE + mention + commit,
+                        }
+                    }
+                ).encode()
+            )
+            response.geturl = lambda: "https://pypi.org/pypi/types-pytz/2.32.4/json"
+            with (
+                self.subTest(name),
+                mock.patch.object(security, "urlopen", return_value=response),
+            ):
+                _, _, folder = security.pypi_release("types-pytz", "2.32.4")
+            self.assertEqual("pytz", folder)
 
     def test_typeshed_releases_naming_different_directories_hold(self):
         for entry in self.api.changes:

@@ -276,11 +276,13 @@ def pypi_release(name: str, version: str) -> tuple[str, str | None, str | None]:
         folder = sources_found[0][0]
         # Any other stubs/<name> anywhere in the release text is a second folder;
         # tree paths are case-sensitive, so STUBS/other matches the token but
-        # stubs/PYTZ is not stubs/pytz.
+        # stubs/PYTZ is not stubs/pytz. The token runs to the next space, quote,
+        # bracket or parenthesis, so stubs/pytz+other and stubs/.other can't hide
+        # behind a valid prefix; sentence punctuation after a name is not part of it.
         if any(
-            name != folder
+            name.rstrip(".,;:!?") != folder
             for name in re.findall(
-                r"stubs/([A-Za-z0-9][A-Za-z0-9_.-]*)", description, re.IGNORECASE
+                r"stubs/([^\s`\[\]()<>\"']+)", description, re.IGNORECASE
             )
         ):
             raise ReviewBlocked(

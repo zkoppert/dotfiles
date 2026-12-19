@@ -879,6 +879,58 @@ class PackagePatchesTests(SourceTestCase):
                 with self.assertRaises(ReviewBlocked):
                     self.collect(before, after)
 
+    def test_an_unchanged_symlink_or_submodule_anywhere_in_the_folder_holds(self):
+        # The link is equal at both commits, so only a walk of the whole folder
+        # sees it; one regular file changes, as in a normal release.
+        target = "a" * 40
+        cases = {
+            "symlink at the top": {"shared.pyi": ("120000", b"../shared/x.pyi")},
+            "symlink in a subfolder": {"sub/deep/l.pyi": ("120000", b"../../a.pyi")},
+            "submodule": {"vendor": ("160000", target)},
+        }
+        for name, extra in cases.items():
+            with self.subTest(name):
+                before = self.api.commit(self.stubs({"a.pyi": b"1\n", **extra}))
+                after = self.api.commit(self.stubs({"a.pyi": b"2\n", **extra}))
+
+                self.assertBlocked("source_incomplete", self.collect, before, after)
+
+    def test_an_unchanged_symlinked_metadata_file_holds(self):
+        # TOML-valid link bytes, unchanged at both commits, and a changed stub:
+        # nothing but the metadata mode check can hold this.
+        link = {"stubs/pytz/METADATA.toml": ("120000", self.META)}
+        before = self.api.commit({**link, "stubs/pytz/a.pyi": b"1\n"})
+        after = self.api.commit({**link, "stubs/pytz/a.pyi": b"2\n"})
+
+        self.assertBlocked("source_incomplete", self.collect, before, after)
+
+    def test_a_metadata_path_that_is_a_directory_holds(self):
+        # The folder walk accepts a directory, so only the metadata check can
+        # refuse one standing where the metadata file should be.
+        files = {"stubs/pytz/METADATA.toml/inner": self.META}
+        before = self.api.commit({**files, "stubs/pytz/a.pyi": b"1\n"})
+        after = self.api.commit({**files, "stubs/pytz/a.pyi": b"2\n"})
+
+        self.assertBlocked("source_incomplete", self.collect, before, after)
+
+    def test_the_old_commits_metadata_must_prove_the_same_distribution(self):
+        # The new commit is fine; only the old one is wrong, so only the
+        # before-side check can hold each case.
+        new = self.stubs({"a.pyi": b"2\n"})
+        cases = {
+            "another distribution": b'version = "1"\nstub-distribution = "types-other"\n',
+            "no version": b"",
+            "malformed": b"= nope",
+        }
+        for name, meta in cases.items():
+            with self.subTest(name):
+                before = self.api.commit(
+                    {"stubs/pytz/METADATA.toml": meta, "stubs/pytz/a.pyi": b"1\n"}
+                )
+                after = self.api.commit(new)
+
+                self.assertBlocked("source_incomplete", self.collect, before, after)
+
     def test_a_rename_that_changes_the_mode_holds(self):
         # Git sees a 73 percent rename plus a mode change; the trees see a
         # removal and an addition, and the executable addition must hold.
