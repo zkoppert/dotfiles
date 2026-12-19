@@ -25,7 +25,9 @@ class OwnershipTests(unittest.TestCase):
         self.session = str(self.root / "session.jsonl")
         self.pid = os.getpid()
         # A test must never reach the router installed on the machine running it.
-        self.enterContext(mock.patch.object(gate, "JOB_ALERT", self.root / "no-router"))
+        no_router = mock.patch.object(gate, "JOB_ALERT", self.root / "no-router")
+        no_router.start()
+        self.addCleanup(no_router.stop)
 
     def claim(self, url=PR):
         gate.update(self.root, self.session, self.pid, "claim", url)
