@@ -517,6 +517,17 @@ class OwnershipTests(unittest.TestCase):
         self.assertEqual(failure[failure.index("--id") + 1], "failure-1000")
         self.assertEqual(recovered[recovered.index("--id") + 1], "recovered-failure-1000")
 
+    def test_router_that_cannot_start_sends_the_warning_natively_once(self):
+        # route_alert's contract: a router that cannot be started falls back to the native call.
+        router = self.root / "job-alert"
+        router.write_text("#!/bin/sh\nexit 0\n")
+        router.chmod(0o644)
+        with mock.patch.object(gate, "JOB_ALERT", router), mock.patch.object(gate, "native", return_value=0) as notify:
+            gate.health(self.root, "lookup failed")
+        notify.assert_called_once_with(["-title", "PR notification filter", "-message", gate.WARNING,
+                                        "-group", gate.HEALTH_GROUP], timeout=1)
+        self.assertTrue(json.loads((self.root / "health.json").read_text())["warned"])
+
     def test_warning_cleanup_timeout_preserves_valid_ownership_and_the_original_error(self):
         self.claim()
         gate.atomic_json(self.root / 'health.json', {'warned': True, 'error': 'previous lookup failed', 'checked_at': 1})
