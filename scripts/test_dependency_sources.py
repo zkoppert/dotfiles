@@ -890,6 +890,16 @@ class PackagePatchesTests(SourceTestCase):
 
         self.assertBlocked("source_incomplete", self.collect, before, after)
 
+    def test_a_removed_executable_file_holds(self):
+        # A removal adds no code, but its mode still cannot be compared to a
+        # rename partner, so the hold covers the old side too.
+        before = self.api.commit(
+            self.stubs({"a.pyi": ("100755", b"one\n"), "b.pyi": b"1\n"})
+        )
+        after = self.api.commit(self.stubs({"b.pyi": b"1\n"}))
+
+        self.assertBlocked("source_incomplete", self.collect, before, after)
+
     def test_a_plain_rename_still_reviews_both_paths(self):
         body = b"one\ntwo\nthree\nfour\n"
         before = self.api.commit(self.stubs({"a.pyi": body}))
