@@ -21,14 +21,17 @@ from pathlib import Path
 
 ROOT = Path.home() / ".local/state/agent-pr-notifications"
 NATIVE = "/opt/homebrew/bin/terminal-notifier"
+JOB_ALERT = Path.home() / ".local/bin/job-alert"
 DEFER = 75
 MAX_AGE = 180
 LOOKUP_BUDGET = 5
 NOTIFIER_LOOKUP_BUDGET = 2
+ROUTER_TIMEOUT = 30
 HEALTH_GROUP = 'agent-pr-notifications-health'
 HEALTH_LABEL = 'com.zkoppert.agent-activity-health'
 UNCONDITIONAL = object()
 WARNING = "Agent activity check failed. PR notifications remain enabled."
+RECOVERED = "Agent activity check recovered."
 LOGGER = logging.getLogger("agent-pr-notifications")
 
 
@@ -218,12 +221,35 @@ def active_prs(root, *, now=None, budget=LOOKUP_BUDGET):
     return active
 
 
-def native(args, *, timeout=5):
+def native_path():
     adapter = Path.home() / ".local/share/agent-pr-notifications/bin/terminal-notifier"
     for path in (Path(NATIVE), Path("/usr/local/bin/terminal-notifier")):
         if path.is_file() and os.access(path, os.X_OK) and path.resolve() != adapter.resolve():
-            return subprocess.run([str(path), *args], check=False, timeout=timeout).returncode
+            return path
     raise FileNotFoundError("Native terminal-notifier is unavailable in either Homebrew location")
+
+
+def native(args, *, timeout=5):
+    return subprocess.run([str(native_path()), *args], check=False, timeout=timeout).returncode
+
+
+def route_alert(args, kind, alert_id, title, message, *, timeout):
+    """Run a health alert's native call through job-alert, which runs it in mac and both modes.
+
+    Without the router, or when it cannot be started, the native call runs directly.
+    The inbox records a request id once, so each outage and each clear has its own id.
+    """
+    router = JOB_ALERT
+    if router.is_file():
+        try:
+            return subprocess.run(
+                [str(router), "--source", "agent-activity-health", "--id", alert_id, "--kind", kind,
+                 "--title", title, "--message", message, "--", str(native_path()), *args],
+                check=False, timeout=ROUTER_TIMEOUT,
+            ).returncode
+        except OSError:
+            pass
+    return native(args, timeout=timeout)
 
 
 def health(root, error, *, expected=UNCONDITIONAL):
@@ -240,22 +266,32 @@ def health(root, error, *, expected=UNCONDITIONAL):
         last_error = error or previous.get('last_error') or previous.get('error', '')
         last_error_at = checked if error else previous.get('last_error_at', previous.get('checked_at'))
         cleanup_pending = previous.get('cleanup_pending', False)
+        alert_id = previous.get('alert_id', '')
         delivery_error = cleanup_error = ''
         if error and not warned:
             try:
-                warned = native(["-title", "PR notification filter", "-message", WARNING,
-                                 "-group", HEALTH_GROUP], timeout=1) == 0
+                sent_id = f"failure-{int(checked)}"
+                warned = route_alert(["-title", "PR notification filter", "-message", WARNING,
+                                      "-group", HEALTH_GROUP], "failure", sent_id,
+                                     "PR notification filter", WARNING, timeout=1) == 0
+                if warned:
+                    alert_id = sent_id
             except (OSError, subprocess.SubprocessError) as failure:
                 delivery_error = str(failure)
         if not error and (warned or cleanup_pending or previous.get('error')):
             try:
-                cleanup_pending = native(['-remove', HEALTH_GROUP], timeout=1) != 0
+                # The clear names the failure it clears; the last error time moves on every failed check,
+                # so it would not match when an outage lasts more than one check.
+                cleanup_pending = route_alert(['-remove', HEALTH_GROUP], "recovered",
+                                              f"recovered-{alert_id}" if alert_id else f"recovered-{int(last_error_at or checked)}",
+                                              "PR notification filter", RECOVERED, timeout=1) != 0
             except (OSError, subprocess.SubprocessError) as failure:
                 cleanup_pending = True
                 cleanup_error = str(failure)
             if not cleanup_pending:
                 warned = False
-        atomic_json(path, {"error": error, "warned": warned, "checked_at": checked,
+                alert_id = ''
+        atomic_json(path, {"error": error, "warned": warned, "checked_at": checked, 'alert_id': alert_id,
                            'last_error': last_error, 'last_error_at': last_error_at,
                            'cleanup_pending': cleanup_pending, 'cleanup_error': cleanup_error,
                            'delivery_error': delivery_error})

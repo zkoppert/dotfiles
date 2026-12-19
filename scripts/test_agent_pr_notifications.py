@@ -24,6 +24,8 @@ class OwnershipTests(unittest.TestCase):
         (self.root / "claims").mkdir()
         self.session = str(self.root / "session.jsonl")
         self.pid = os.getpid()
+        # A test must never reach the router installed on the machine running it.
+        self.enterContext(mock.patch.object(gate, "JOB_ALERT", self.root / "no-router"))
 
     def claim(self, url=PR):
         gate.update(self.root, self.session, self.pid, "claim", url)
@@ -474,6 +476,44 @@ class OwnershipTests(unittest.TestCase):
         self.assertFalse(data['warned'])
         self.assertEqual(data['last_error'], 'lookup timed out')
         self.assertEqual(notify.call_count, 2)
+
+    def install_fake_router(self):
+        capture = self.root / "router.jsonl"
+        router = self.root / "job-alert"
+        router.write_text(f"#!{sys.executable}\nimport json,sys\nopen({str(capture)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n")
+        router.chmod(0o755)
+        notifier = self.root / "terminal-notifier"
+        notifier.write_text("#!/bin/sh\nexit 0\n")
+        notifier.chmod(0o755)
+        return capture, mock.patch.object(gate, "JOB_ALERT", router), mock.patch.object(gate, "NATIVE", str(notifier)), notifier
+
+    def test_outage_alerts_as_failure_and_the_clear_as_recovered_through_the_router(self):
+        capture, router, native_patch, notifier = self.install_fake_router()
+        with router, native_patch:
+            gate.health(self.root, "lookup failed")
+            gate.health(self.root, "")
+        failure, recovered = [json.loads(line) for line in capture.read_text().splitlines()]
+        self.assertEqual(failure[failure.index("--kind") + 1], "failure")
+        self.assertEqual(failure[failure.index("--source") + 1], "agent-activity-health")
+        self.assertRegex(failure[failure.index("--id") + 1], r"^failure-\d+$")
+        self.assertEqual(failure[failure.index("--") + 1:][0], str(notifier))
+        self.assertIn(gate.WARNING, failure)
+        self.assertEqual(recovered[recovered.index("--kind") + 1], "recovered")
+        self.assertRegex(recovered[recovered.index("--id") + 1], r"^recovered-failure-\d+$")
+        self.assertEqual(recovered[recovered.index("--") + 1:], [str(notifier), "-remove", gate.HEALTH_GROUP])
+        self.assertNotEqual(failure[failure.index("--id") + 1], recovered[recovered.index("--id") + 1])
+        self.assertFalse(json.loads((self.root / "health.json").read_text())["warned"])
+
+    def test_recovered_id_matches_the_failure_after_a_multi_check_outage(self):
+        capture, router, native_patch, notifier = self.install_fake_router()
+        with router, native_patch, mock.patch.object(gate.time, "time", side_effect=[1000.0, 1060.0, 1120.0, 1180.0]):
+            gate.health(self.root, "lookup failed")
+            gate.health(self.root, "lookup failed")
+            gate.health(self.root, "lookup failed")
+            gate.health(self.root, "")
+        failure, recovered = [json.loads(line) for line in capture.read_text().splitlines()]
+        self.assertEqual(failure[failure.index("--id") + 1], "failure-1000")
+        self.assertEqual(recovered[recovered.index("--id") + 1], "recovered-failure-1000")
 
     def test_warning_cleanup_timeout_preserves_valid_ownership_and_the_original_error(self):
         self.claim()
