@@ -278,12 +278,16 @@ def pypi_release(name: str, version: str) -> tuple[str, str | None, str | None]:
         # tree paths are case-sensitive, so STUBS/other matches the token but
         # stubs/PYTZ is not stubs/pytz. The token runs to the next space, quote,
         # bracket or parenthesis, so stubs/pytz+other and stubs/.other can't hide
-        # behind a valid prefix; sentence punctuation after a name is not part of it.
-        if any(
-            name.rstrip(".,;:!?") != folder
-            for name in re.findall(
-                r"stubs/([^\s`\[\]()<>\"']+)", description, re.IGNORECASE
-            )
+        # behind a valid prefix; sentence punctuation after a name is not part of
+        # it, except inside a code span, where the whole text is the path.
+        prose = re.findall(r"stubs/([^\s`\[\]()<>\"']+)", description, re.IGNORECASE)
+        literal = [
+            name
+            for span in re.findall(r"`([^`]*)`", description)
+            for name in re.findall(r"stubs/(.*)", span, re.IGNORECASE)
+        ]
+        if any(name.rstrip(".,;:!?") != folder for name in prose) or any(
+            name != folder for name in literal
         ):
             raise ReviewBlocked(
                 "PyPI typeshed source directory is missing or ambiguous",

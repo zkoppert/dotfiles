@@ -625,6 +625,14 @@ class EvidenceTests(unittest.TestCase):
             + "It also draws on `stubs/.other`.\n",
             "a second folder whose name starts with a hyphen": TYPESHED_SOURCE
             + "It also draws on `stubs/-other`.\n",
+            "a code span whose path ends in a period": TYPESHED_SOURCE
+            + "Also includes `stubs/pytz.`.\n",
+            "a code span whose path continues into parentheses": TYPESHED_SOURCE
+            + "Also includes `stubs/pytz(other)`.\n",
+            "a code span whose path continues into brackets": TYPESHED_SOURCE
+            + "Also includes `stubs/pytz[other]`.\n",
+            "a link that differs from its label only by a trailing period": sentence
+            + "[`stubs/pytz`](" + tree + "pytz.) directory.\n",
             "a second tree link in other words": TYPESHED_SOURCE
             + "See also [`stubs/other`](" + tree + "other).\n",
             "a second mention elsewhere": TYPESHED_SOURCE
@@ -663,6 +671,7 @@ class EvidenceTests(unittest.TestCase):
             "sentence end": "See stubs/pytz.\n",
             "comma": "See stubs/pytz, which is the folder.\n",
             "parentheses": "The folder (stubs/pytz) is the source.\n",
+            "a code span with the exact folder": "Also includes `stubs/pytz`.\n",
         }.items():
             response = io.BytesIO(
                 json.dumps(
