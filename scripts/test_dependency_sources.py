@@ -896,13 +896,15 @@ class PackagePatchesTests(SourceTestCase):
                 self.assertBlocked("source_incomplete", self.collect, before, after)
 
     def test_an_unchanged_symlinked_metadata_file_holds(self):
-        # TOML-valid link bytes, unchanged at both commits, and a changed stub:
-        # nothing but the metadata mode check can hold this.
+        # TOML-valid link bytes, unchanged at both commits, and a changed stub.
+        # The folder link walk would also hold this later, so the message
+        # shows the metadata check refused it first.
         link = {"stubs/pytz/METADATA.toml": ("120000", self.META)}
         before = self.api.commit({**link, "stubs/pytz/a.pyi": b"1\n"})
         after = self.api.commit({**link, "stubs/pytz/a.pyi": b"2\n"})
 
-        self.assertBlocked("source_incomplete", self.collect, before, after)
+        blocked = self.assertBlocked("source_incomplete", self.collect, before, after)
+        self.assertIn("metadata is missing", str(blocked))
 
     def test_a_metadata_path_that_is_a_directory_holds(self):
         # The folder walk accepts a directory, so only the metadata check can
