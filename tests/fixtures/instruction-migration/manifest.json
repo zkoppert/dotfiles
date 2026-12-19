@@ -2,7 +2,7 @@
   "schema_version": 2,
   "baseline": {
     "path": "tests/fixtures/instruction-migration/global-instructions-2026-11-06.txt",
-    "sha256": "c210a8daed7347de6175a53e22e4bbb68915f8532b9efbd764fcf81e16d7914e"
+    "sha256": "0e9df35dc737803af5a0210006b9cec4b1936dab032d6676fcc83450067013e2"
   },
   "blocks": [
     {
@@ -47,97 +47,97 @@
     },
     {
       "id": "Pull Requests",
-      "sha256": "b5405c63ff0bfdc9fb87f8b0faf03a3163ed3de9dc0038ad4491b68f6cdf9ba6",
+      "sha256": "fc6152fc2fb60e929eda1d47805ba83a4d6f689b5dbe7a15f68fc647e848d930",
       "source_start_line": 93,
-      "source_end_line": 129,
+      "source_end_line": 130,
       "destination": ".copilot/skills/pull-request-workflow/SKILL.md",
       "scope": "Every pull request operation and PR-bound draft."
     },
     {
       "id": "Code Review Workflow",
       "sha256": "0a199368f1fb2baa390dd799d7c0049612f1e19b38229e9c53c303691af1cc78",
-      "source_start_line": 130,
-      "source_end_line": 253,
+      "source_start_line": 131,
+      "source_end_line": 254,
       "destination": ".copilot/skills/code-review-workflow/SKILL.md",
       "scope": "Every plan, code, security, self, and PR-description review."
     },
     {
       "id": "Code Style & Languages",
       "sha256": "76d536123fdec7cc62b26eea5bea9e956d731dd990fdbd3e9c699405882b0928",
-      "source_start_line": 254,
-      "source_end_line": 290,
+      "source_start_line": 255,
+      "source_end_line": 291,
       "destination": ".copilot/skills/engineering-practices/SKILL.md",
       "scope": "Every code, test, configuration, and React implementation or review."
     },
     {
       "id": "Platform & System Design",
       "sha256": "ebbe27c731a8a4cffc6c04bc0de33d7adbcf350013782c8557c9c336070773b1",
-      "source_start_line": 291,
-      "source_end_line": 300,
+      "source_start_line": 292,
+      "source_end_line": 301,
       "destination": ".copilot/skills/engineering-practices/SKILL.md",
       "scope": "Every architecture and system-design task."
     },
     {
       "id": "GitHub CLI & API",
       "sha256": "7def4a7d3097dead34c169e676e0d2a09e2daa3b9619fc9b3ff0352ab7fef44f",
-      "source_start_line": 301,
-      "source_end_line": 309,
+      "source_start_line": 302,
+      "source_end_line": 310,
       "destination": ".copilot/skills/github-operations/SKILL.md",
       "scope": "Every GitHub read and write, after loading gh-axi."
     },
     {
       "id": "GitHub Actions Best Practices",
       "sha256": "431e27380be42c06badc1cdb80319a72ed10a48fde61a761d90bc615d6095a9f",
-      "source_start_line": 310,
-      "source_end_line": 317,
+      "source_start_line": 311,
+      "source_end_line": 318,
       "destination": ".copilot/skills/actions-security/SKILL.md",
       "scope": "Every GitHub Actions workflow or action-metadata task."
     },
     {
       "id": "Git & Version Control",
       "sha256": "b532e0b1ac9c13554a89434ea5bb38ea632933c9b4647e890912a46f51813a3b",
-      "source_start_line": 318,
-      "source_end_line": 324,
+      "source_start_line": 319,
+      "source_end_line": 325,
       "destination": ".github/copilot-instructions.md",
       "scope": "Always loaded global guidance."
     },
     {
       "id": "Excel & Report Generation",
       "sha256": "4019864844f59029d6f40616d6143a7bcf124ac99c41828efdf40b6015d2b32f",
-      "source_start_line": 325,
-      "source_end_line": 330,
+      "source_start_line": 326,
+      "source_end_line": 331,
       "destination": ".copilot/skills/spreadsheet-report-generation/SKILL.md",
       "scope": "Every spreadsheet and generated-report task."
     },
     {
       "id": "Writing Style",
       "sha256": "a5a8e2bf67bcdecd1ec2996475aa952c4cd36e888e9c2bfde2ea1a786037f7d5",
-      "source_start_line": 331,
-      "source_end_line": 471,
+      "source_start_line": 332,
+      "source_end_line": 472,
       "destination": ".github/copilot-instructions.md",
       "scope": "Always loaded global guidance."
     },
     {
       "id": "File & Project Organization",
       "sha256": "b8b671261221963f3c33ba8b22f8ed17f049582af73a6572da20f55fead135dc",
-      "source_start_line": 472,
-      "source_end_line": 477,
+      "source_start_line": 473,
+      "source_end_line": 478,
       "destination": ".copilot/skills/engineering-practices/SKILL.md",
       "scope": "Every project-structure change."
     },
     {
       "id": "macOS Environment",
       "sha256": "3866f0545d343eb55787211fc1100e51d6eddaf028ee4891e6b5df15dc1fa1e8",
-      "source_start_line": 478,
-      "source_end_line": 484,
+      "source_start_line": 479,
+      "source_end_line": 485,
       "destination": ".github/copilot-instructions.md",
       "scope": "Always loaded global guidance."
     },
     {
       "id": "My Open Source GitHub Actions: Shared Patterns",
       "sha256": "317f3c347caa65d8b6551bb6ccec834f02f39c628c9c2cc48588a059024c9884",
-      "source_start_line": 485,
-      "source_end_line": 561,
+      "source_start_line": 486,
+      "source_end_line": 562,
       "destination": ".copilot/skills/open-source-actions-maintenance/SKILL.md",
       "scope": "Every task in the named shared-architecture repositories."
     }
@@ -226,7 +226,7 @@
     {
       "id": "Pre-action skill routing",
       "destination": ".github/copilot-instructions.md",
-      "sha256": "c6766483f30b469d648b9c9ba6fd3ce99c0f311cb91c650541cf1f6de18da051"
+      "sha256": "8adb2bc95f793921fc1329375d46125f65e4dbbec9ab77ca4d33695ec8e74ab0"
     },
     {
       "id": "Pull Requests",

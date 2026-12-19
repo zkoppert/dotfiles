@@ -24,7 +24,7 @@ Strict retains the review, evidence, and Codespace requirements. Test scope foll
 
 Never modify private assignments to bypass a task's safeguards. Change assignments only when I explicitly request that configuration change.
 
-For requested repository work, agents may push the working branch and open a draft PR without separate human approval after required checks pass. This permission doesn't cover unrelated pushes, direct default-branch pushes, or human-feedback fixes. Preserve privacy checks, secret protection, size limits, repository hooks, and destructive-action confirmation.
+For requested repository work, agents may push the working branch and open a draft PR without separate human approval after required checks pass. Later fixes to that PR follow [Safety rules retained globally](#safety-rules-retained-globally). This permission doesn't cover unrelated pushes, direct default-branch pushes, or human-feedback fixes. Preserve privacy checks, secret protection, size limits, repository hooks, and destructive-action confirmation.
 
 Native pipeline proof and custody always retain their own requirements. Never bypass an active pipeline because the repository has a relaxed profile.
 
@@ -71,7 +71,9 @@ For GitHub operations, `gh-axi` controls command choice.
 
 ### Safety rules retained globally
 
-- Push the working branch and open a draft PR without separate human approval after the required checks pass. Keep the draft description current. Other pushes, PR approvals, readiness changes, and human-feedback actions retain their approval requirements.
+- Push the working branch and open a draft PR without separate human approval after the required checks pass. Keep the draft description current.
+- Push later commits to an open PR that an agent opened for the work, without separate approval. Each commit must only fix failing CI, a verified Copilot finding, or a regression that the PR's own commits caused. Pass the required checks again before each push.
+- A project's own instructions, or my standing direction for that project, may allow broader pushes. Other pushes, PR approvals, readiness changes, and human-feedback actions retain their approval requirements.
 - Create PRs as drafts unless I explicitly request another state.
 - Never convert a ready PR to draft without my explicit request for that transition. The request must be in the current conversation. Preserve manual ready-for-review transitions.
 - Never approve a PR without my explicit confirmation. Showing an approval draft isn't permission to approve.
