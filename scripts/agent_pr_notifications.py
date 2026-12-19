@@ -12,6 +12,7 @@ import plistlib
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -84,8 +85,91 @@ def update(root, session, pid, action, url=None, state="active"):
             prs = sorted(set(prs) | {pr}) if action == "claim" else [item for item in prs if item != pr]
         if state == "idle":
             prs = []
+        if not prs:
+            # Idle heartbeats still recreate a missing folder, so a deleted registry heals without a claim.
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            # A record without claims is skipped by every scan; keeping one per past session made each scan slower.
+            path.unlink(missing_ok=True)
+            return
         atomic_json(path, {"version": 1, "session": session, "pid": pid, "started": started,
                            "state": state, "prs": prs, "updated_at": time.time()})
+
+
+def _no_duplicate_keys(pairs):
+    # json.loads keeps the last duplicate, which would hide a first "state": "active".
+    keys = [key for key, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("Duplicate key")
+    return dict(pairs)
+
+
+def _legacy_idle(root, path):
+    """True for a regular, single-link, UTF-8 file in the exact shape the earlier writer left for an idle session."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK  # never follow links or block on a pipe
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return False
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 65536:
+            return False
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            record = json.loads(handle.read().decode("utf-8"), object_pairs_hook=_no_duplicate_keys)
+        # Any malformed value means "unknown": keep the file and keep scanning.
+        return (isinstance(record, dict)
+                and set(record) == {"version", "session", "pid", "started", "state", "prs", "updated_at"}
+                and type(record["version"]) is int and record["version"] == 1
+                and record["state"] == "idle" and type(record["prs"]) is list and record["prs"] == []
+                and type(record["pid"]) is int and record["pid"] > 0
+                and isinstance(record["started"], str) and bool(record["started"].strip())
+                # The writer takes started from ps output, so a NUL or an unencodable surrogate marks an unknown file.
+                and "\x00" not in record["started"] and record["started"].encode("utf-8") is not None
+                and type(record["updated_at"]) in {int, float} and math.isfinite(record["updated_at"])
+                and isinstance(record["session"], str) and "\x00" not in record["session"] and Path(record["session"]).is_absolute()
+                and record_path(root, record["session"]).name == path.name)
+    except (OSError, ValueError, OverflowError, RecursionError):
+        return False
+    finally:
+        os.close(fd)
+
+
+def prune_idle(root, *, apply=False):
+    """Move verified legacy idle records into a fresh private backup folder; leave everything else untouched.
+
+    A preview takes no lock and writes nothing. Apply locks one record at a time, so a heartbeat never waits for the whole scan.
+    """
+    result = {"applied": apply, "pruned": 0, "kept": 0, "backup": None, "registry": "present"}
+    claims = root / "claims"
+    try:
+        if not stat.S_ISDIR(os.lstat(claims).st_mode):
+            raise NotADirectoryError(str(claims))
+    except FileNotFoundError:
+        result["registry"] = "missing"
+        return result
+    except OSError as failure:
+        raise ValueError(f"Refusing a claims path that is not a plain directory: {failure}") from failure
+    backup = None
+    for path in sorted(claims.iterdir()):
+        if not re.fullmatch(r"[0-9a-f]{64}\.json", path.name) or not _legacy_idle(root, path):
+            result["kept"] += 1
+            continue
+        if not apply:
+            result["pruned"] += 1
+            continue
+        with (root / "write.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            # Writers hold this lock, so this reread is the last word on the record.
+            if not _legacy_idle(root, path):
+                result["kept"] += 1
+                continue
+            if backup is None:
+                backup = Path(tempfile.mkdtemp(dir=root, prefix=time.strftime("claims-idle-backup-%Y%m%d-%H%M%S-")))
+            os.rename(path, backup / path.name)
+            result["pruned"] += 1
+    if backup is not None:
+        result["backup"] = str(backup)
+    return result
 
 
 def active_prs(root, *, now=None, budget=LOOKUP_BUDGET):
@@ -101,7 +185,14 @@ def active_prs(root, *, now=None, budget=LOOKUP_BUDGET):
             raise TimeoutError('Agent ownership lookup budget expired')
         if path.suffix != ".json":
             continue
-        record = json.loads(path.read_text())
+        try:
+            record = json.loads(path.read_text())
+        except FileNotFoundError:
+            # A heartbeat can delete a record between the directory listing and this read.
+            # A dangling link is unreadable state; a regular file that reappeared is a newer record, not a failure.
+            if not directory.is_dir() or path.is_symlink():
+                raise
+            continue
         if (record.get("version") != 1 or record.get("state") not in {"active", "idle"}
                 or not isinstance(record.get("prs"), list)
                 or any(not isinstance(pr, str) or canonical_pr(pr) != pr for pr in record["prs"])):
@@ -324,6 +415,8 @@ def main(argv=None):
             command.add_argument("--state", choices=["active", "idle"], required=True)
         else:
             command.add_argument("--pr-url", required=True)
+    command = commands.add_parser("prune-idle", help="One-time cleanup of idle claim records; previews unless --apply.")
+    command.add_argument("--apply", action="store_true")
     command = commands.add_parser("check")
     command.add_argument("url")
     command.add_argument("--dry-run", action="store_true")
@@ -342,6 +435,9 @@ def main(argv=None):
     args = parser.parse_args(raw)
     if args.action == "notifier" and args.args[:1] == ["--"]:
         args.args.pop(0)
+    if args.action == "prune-idle":
+        print(json.dumps(prune_idle(args.state_root, apply=args.apply)))
+        return 0
     if args.action == "check":
         return DEFER if check(args.state_root, args.url, report=not args.dry_run) else 0
     if args.action == 'recheck':

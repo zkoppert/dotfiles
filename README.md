@@ -85,7 +85,17 @@ launchctl bootout "gui/$(id -u)/com.zkoppert.agent-activity-health" &&
   rm "$HOME/Library/LaunchAgents/com.zkoppert.agent-activity-health.plist"
 ```
 
-Ownership state lives in `~/.local/state/agent-pr-notifications`. Runtime files live in `~/.local/share/agent-pr-notifications`. The installer honors `PI_CODING_AGENT_DIR`. Existing sessions don't acquire ownership automatically before reloading. Other agent clients can use the same `claim`, `heartbeat`, and `release` commands.
+Ownership state lives in `~/.local/state/agent-pr-notifications`. Runtime files live in `~/.local/share/agent-pr-notifications`. The installer honors `PI_CODING_AGENT_DIR`. Existing sessions don't acquire ownership automatically before reloading. Other agent clients can use the same `claim`, `heartbeat`, and `release` commands. A session that goes idle or releases its last claim has its record deleted. A scan skips a record that disappears while it reads.
+
+Earlier versions left one idle record for each past session. The `prune-idle` command removes them once.
+
+1. Install the new helper first: `python3 scripts/agent_pr_notifications.py install --backend-only`. An old helper keeps writing idle records, which slow every scan.
+2. Preview with `agent-pr-notifications prune-idle`. A preview takes no lock and writes nothing.
+3. Run `agent-pr-notifications prune-idle --apply` while no agent turn is running. It locks one record at a time.
+
+Apply moves only strict legacy idle records. It keeps every other file, including links, pipes and malformed records. Each run that moves a record makes a new backup folder named `claims-idle-backup-*` next to `claims`.
+
+To restore a record, stop agent turns and move its file from that backup folder back into `claims`. The helper never deletes a backup. Delete one yourself after you confirm that scans are healthy.
 
 Run the focused checks:
 
