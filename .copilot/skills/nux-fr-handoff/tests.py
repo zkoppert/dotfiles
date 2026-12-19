@@ -1265,3 +1265,42 @@ def test_force_no_gist_preserves_previous_gist_state_without_uploading(
     ]
     assert persisted["status"] == "notified"
     assert persisted["gist_url"] == "https://gist.github.com/octocat/abc"
+
+
+def _fake_router(root: Path) -> tuple[Path, Path]:
+    capture = root / "router.args"
+    router = root / "job-alert"
+    router.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{capture}"\n', encoding="utf-8")
+    router.chmod(0o755)
+    return router, capture
+
+
+@patch("nux_fr_handoff.shutil.which", return_value="/opt/homebrew/bin/terminal-notifier")
+def test_ready_alert_goes_through_router_as_action_with_native_call(_mocked_which, tmp_path: Path):
+    router, capture = _fake_router(tmp_path)
+    with patch.object(handoff, "JOB_ALERT", router):
+        handoff.notify(
+            "Draft ready",
+            "Review it.",
+            "https://gist.github.com/octocat/abc",
+            group="com.user.test",
+        )
+
+    argv = capture.read_text(encoding="utf-8").splitlines()
+    assert argv[:10] == [
+        "--source", "nux-fr-handoff", "--id", "com.user.test", "--kind", "action",
+        "--title", "Draft ready", "--message", "Review it.",
+    ]
+    native = argv[argv.index("--") + 1 :]
+    assert native[0] == "/opt/homebrew/bin/terminal-notifier"
+    assert native[native.index("-open") + 1] == "https://gist.github.com/octocat/abc"
+    assert native[native.index("-group") + 1] == "com.user.test"
+
+
+@patch("nux_fr_handoff.run_command")
+@patch("nux_fr_handoff.shutil.which", return_value="/opt/homebrew/bin/terminal-notifier")
+def test_missing_router_runs_native_call_directly(_mocked_which, mocked_run, tmp_path: Path):
+    with patch.object(handoff, "JOB_ALERT", tmp_path / "absent"):
+        handoff.notify("Draft ready", "Review it.", "https://gist.github.com/octocat/abc", group="g")
+
+    assert mocked_run.call_args.args[0][0] == "/opt/homebrew/bin/terminal-notifier"
