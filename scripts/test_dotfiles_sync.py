@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import plistlib
@@ -179,12 +181,18 @@ class DotfilesSyncTests(unittest.TestCase):
         self.assertFalse((self.root / "notification.args").exists())
 
     def test_router_timeout_reports_the_alert_unsent_without_a_native_alert(self) -> None:
+        (self.repo / "stray.txt").write_text("local work\n")
         self.job_alert("#!/bin/sh\nexec sleep 30\n")
         binary, capture = self.notifier()
+        output = io.StringIO()
         with patch.dict(os.environ, {"NOTIFIER_CAPTURE": str(capture)}), \
-                patch.object(sync, "ROUTER_TIMEOUT_SECONDS", 1):
-            sent = sync.notify_skipped(self.repo, "working tree is not clean", binary, self.home, "dirty_checkout")
-        self.assertIs(sent, False)
+                patch.object(sync, "ROUTER_TIMEOUT_SECONDS", 1), contextlib.redirect_stdout(output):
+            code = sync.main(["--repository", str(self.repo), "--branch", "main", "--home", str(self.home),
+                              "--pi-agent-dir", str(self.home / ".pi/agent"), "--notifier", str(binary)])
+        self.assertEqual(code, 1, output.getvalue())
+        payload = json.loads(output.getvalue())
+        self.assertEqual(payload["reason"], "dirty_checkout")
+        self.assertIs(payload["notification_sent"], False)
         self.assertFalse(capture.exists())
 
     def test_installed_worker_does_not_execute_code_from_another_branch(self) -> None:
