@@ -986,23 +986,37 @@ def verify_gist(
         raise HandoffError("gist readback did not match the local draft")
 
 
+JOB_ALERT = Path.home() / ".local/bin/job-alert"
+
+
+def route_alert(alert_id: str, title: str, message: str, url: str, native: list[str], *, timeout: int) -> None:
+    """Send one report alert through the job-alert router, which runs `native` in mac and both modes.
+
+    A missing or unrunnable router falls back to `native`, so the alert never
+    depends on the router being installed. The id names one occurrence: the
+    inbox records a request id once.
+    """
+    if JOB_ALERT.is_file():
+        try:
+            run_command(
+                [
+                    str(JOB_ALERT), "--source", "nux-fr-handoff", "--id", alert_id, "--kind", "action",
+                    "--title", title, "--message", message, "--url", url, "--", *native,
+                ],
+                timeout=90,
+            )
+            return
+        except OSError:
+            pass
+    run_command(native, timeout=timeout)
+
+
 def notify(title: str, message: str, url: str, *, group: str) -> None:
     notifier = shutil.which("terminal-notifier")
     if notifier:
-        run_command(
-            [
-                notifier,
-                "-title",
-                title,
-                "-message",
-                message,
-                "-open",
-                url,
-                "-group",
-                group,
-                "-sound",
-                "default",
-            ],
+        route_alert(
+            group, title, message, url,
+            [notifier, "-title", title, "-message", message, "-open", url, "-group", group, "-sound", "default"],
             timeout=15,
         )
         return
@@ -1019,12 +1033,9 @@ def notify(title: str, message: str, url: str, *, group: str) -> None:
             "\\", "\\\\"
         ).replace('"', '\\"')
     )
-    run_command(
-        [
-            osascript,
-            "-e",
-            f'display notification "{escaped_message}" with title "{escaped_title}"',
-        ],
+    route_alert(
+        group, title, message, url,
+        [osascript, "-e", f'display notification "{escaped_message}" with title "{escaped_title}"'],
         timeout=10,
     )
 
