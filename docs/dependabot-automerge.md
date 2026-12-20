@@ -43,12 +43,12 @@ Both releases must identify the same GitHub source repository and match the requ
 The collector accepts the `GitHub` source label and checks it against other declared source links.
 Typeshed packages use the exact source commit from each release's metadata instead of nonexistent version tags.
 Both commit links must use the canonical typeshed repository and match their displayed full commit identities.
+For these packages the review covers only the `stubs/<folder>/` directory that the release names as its source. It compares verified immutable trees between the two commits, so changes elsewhere in typeshed are not collected. Both releases must name the same single directory. Its `METADATA.toml` (with a version) at both commits must say it publishes the package, by default name or `stub-distribution`. Every changed file in the folder is reviewed through its complete patch. The comparison's file list must show every changed path in the folder, at any size, each with a patch and matching the trees. An omitted file, an empty or malformed list, or an added or removed empty file holds. Conflicting or missing directory or metadata evidence requires manual review. Manual review also covers a folder with no changes, a symlink or submodule anywhere in the folder (changed or not), a mode change or an added or removed executable file. It also covers a binary file and any blob or patch over the limits.
 Missing, conflicting, redirected, oversized, or unavailable metadata still prevents approval.
 The collector reads up to ten upstream comparison pages, covering at most 1,000 commits.
 Every page must retain the same source history and supply the expected number of unique commits.
 Divergent history, missing pages, and a mismatched final commit still prevent approval.
-The first page supplies the file inventory. Reaching GitHub's 300-file limit requires manual review.
-Typeshed packages still require complete upstream changes, not only the package's stub directory.
+The first page supplies the file inventory. Reaching GitHub's 300-file limit requires manual review, except for typeshed packages, which skip only that limit and check the list's rows inside their folder.
 Consumer patches also come from an immutable base/head comparison, not the live PR-files endpoint.
 Immutable Git trees supply file modes. Mode changes, symlinks, submodules, and incomplete tree data require manual review.
 It checks reviewed, unreviewed, and malware advisories for each target version, independently of CI.
@@ -99,7 +99,7 @@ Each patch must replace exactly one `FROM image:tag@sha256:...` line with the sa
 Docker Hub's official library must serve the image, the tag must be a stable release, and the new digest must equal the registry's digest for that tag.
 The registry answer is checked against the hash of the manifest bytes it returns.
 CI must pass on the exact head and still match at approval and merge. Anything missing or ambiguous keeps the manual hold.
-Stable tag-referenced Action updates and other package ecosystems retain their existing version-based collection path.
+Stable tag-referenced Action updates and other package ecosystems (except typeshed stub packages) retain their existing version-based collection path.
 The commit-pin recovery lane does not interpret mutable major aliases as verified SHA replacements.
 The review reads job-level reusable-workflow pins (`jobs.<id>.uses` at a 40-character SHA) like step pins.
 It reads the called workflow at both commits from immutable source. Every nested `uses:` must be SHA-pinned. A nested Action whose pin moved is reviewed as its own update, with stable-tag identity, metadata checks and its upstream diff, and its vulnerability state stays unknown until the advisory queries succeed. Nested pins are paired by job, Action and position among that Action's uses in the job, so a plain job reorder or an inserted `run:` step adds no hold, and each moved pin is reviewed as its own update. A pin moved to an older commit, such as one side of a swap between jobs, still holds because its upstream comparison is not ahead. Added, removed, relocated or replaced nested uses (including a renamed job, an Action moved to another job or a changed count), non-string job ids, and moved nested reusable workflows, need manual review. Each moved nested occurrence counts toward the 200-reference limit. The 100 KB complete-change cap still applies to the whole evidence.

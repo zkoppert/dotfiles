@@ -12,6 +12,7 @@ import base64
 import binascii
 import hashlib
 import re
+import tomllib
 from typing import Any
 
 from dependency_failures import ReviewBlocked
@@ -278,6 +279,28 @@ def _changed_files(
             raise _large("immutable trees change too many files for inline review")
 
 
+def _reject_special_entries(objects: _Objects, tree: str, prefix: str) -> None:
+    """Hold on any symlink or submodule anywhere in a package folder.
+
+    `_changed_files` skips entries that are equal at both commits, so an
+    unchanged link could point outside the folder without showing in the patch.
+    Reading the whole folder keeps "changes inside the folder describe the
+    package" true.
+    """
+    pending = [(tree, prefix)]
+    while pending:
+        sha, where = pending.pop()
+        if where.count("/") > MAX_PATH_DEPTH:
+            raise _large("typeshed stub folder is nested too deeply for review")
+        for name, entry in objects.tree(sha).items():
+            if entry["type"] == "tree":
+                pending.append((entry["sha"], f"{where}{name}/"))
+            elif entry["mode"] not in REGULAR:
+                raise _incomplete(
+                    f"symlinks and submodules require manual review: {where}{name}"
+                )
+
+
 def _inventory(
     files: Any, expected: int | None
 ) -> tuple[list[tuple[dict[str, Any], str, str]], dict[str, str]]:
@@ -331,6 +354,15 @@ def collect_patches(
     _changed_files(
         objects, objects.root_tree(before), objects.root_tree(after), "", changes
     )
+    return _verified_patches(objects, rows, covered, changes)
+
+
+def _verified_patches(
+    objects: _Objects,
+    rows: list[tuple[dict[str, Any], str, str]],
+    covered: dict[str, str],
+    changes: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]],
+) -> list[dict[str, Any]]:
     if covered.keys() != changes.keys():
         missing = sorted(changes.keys() - covered.keys())
         extra = sorted(covered.keys() - changes.keys())
@@ -571,3 +603,117 @@ def _reconstructs(old: bytes, new: bytes, patch: str) -> bool:
         return apply_patch(old, patch) == new
     except ReviewBlocked:
         return False
+
+
+def _normalize(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _stub_folder(objects: _Objects, commit: str, folder: str, distribution: str) -> str:
+    """Return the tree ID of stubs/<folder>, proving it publishes `distribution`."""
+    stubs = objects.tree(objects.root_tree(commit)).get("stubs")
+    if not stubs or stubs["type"] != "tree":
+        raise _incomplete("typeshed stubs folder is missing")
+    package = objects.tree(stubs["sha"]).get(folder)
+    if not package or package["type"] != "tree":
+        raise _incomplete(f"typeshed stub folder is missing: stubs/{folder}")
+    metadata = objects.tree(package["sha"]).get("METADATA.toml")
+    if not metadata or metadata["mode"] not in REGULAR:
+        raise _incomplete(f"typeshed stub metadata is missing: stubs/{folder}")
+    try:
+        declared = tomllib.loads(_text(objects.blob(metadata), "METADATA.toml"))
+    except tomllib.TOMLDecodeError as exc:
+        raise _incomplete("typeshed stub metadata is malformed") from exc
+    # Every real METADATA.toml carries a version, so its absence means the file
+    # is not usable evidence of what the folder publishes.
+    if not isinstance(declared.get("version"), str) or not declared["version"]:
+        raise _incomplete(f"typeshed stub metadata has no version: stubs/{folder}")
+    # typeshed publishes stubs/<folder> as types-<folder> unless it says otherwise.
+    published = declared.get("stub-distribution", f"types-{folder}")
+    if not isinstance(published, str) or _normalize(published) != distribution:
+        raise _incomplete(f"typeshed folder does not publish {distribution}")
+    return package["sha"]
+
+
+def package_patches(
+    client: Any,
+    repo: str,
+    before: str,
+    after: str,
+    name: str,
+    folder: str,
+    files: Any,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Return the folder and verified patches for one typeshed stub package.
+
+    `folder` is the directory the package's release names as its source. The
+    folder is the published package, so changes elsewhere in the repository
+    never reach the reviewed artifact. Comparing folder trees directly also
+    avoids the compare API's whole-repository file cap. `files` is that
+    comparison's inventory: rows inside the folder must carry a patch and match
+    the trees, and every changed path in the folder must be listed, at any size. Any doubt
+    about which folder publishes the package blocks the review.
+    """
+    distribution = _normalize(name)
+    if not distribution.startswith("types-") or distribution == "types-":
+        raise _incomplete("typeshed distribution name is not a stub package")
+    if (
+        not isinstance(files, list)
+        or len(files) > MAX_COMPARE_FILES
+        or not all(isinstance(i, dict) and isinstance(i.get("filename"), str) for i in files)
+    ):
+        raise _incomplete("file comparison is malformed")
+    objects = _Objects(client, repo)
+    old_tree = _stub_folder(objects, before, folder, distribution)
+    new_tree = _stub_folder(objects, after, folder, distribution)
+    prefix = f"stubs/{folder}/"
+    for tree in (old_tree, new_tree):
+        _reject_special_entries(objects, tree, prefix)
+    changes: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] = {}
+    _changed_files(objects, old_tree, new_tree, prefix, changes)
+    # A moved file shows as a removal plus an addition, so a mode change that
+    # rides along with a rename can't be compared; stubs are never executable.
+    for path, (old, new) in changes.items():
+        if any(entry and entry["mode"] != "100644" for entry in (old, new)) and not (
+            old and new
+        ):
+            raise _incomplete(f"executable file requires manual review: {path}")
+    kinds = {
+        path: "added" if old is None else "removed" if new is None else "modified"
+        for path, (old, new) in changes.items()
+    }
+    inside = [
+        item
+        for item in files
+        if any(
+            isinstance(n, str) and n.startswith(prefix)
+            for n in (item["filename"], item.get("previous_filename"))
+        )
+    ]
+    # Rows outside the folder stay unchecked, so a change elsewhere is ignored.
+    listed = _inventory(inside, None)[1] if inside else {}
+    for item in inside:
+        patch = item.get("patch")
+        if not isinstance(patch, str) or not patch:
+            raise _unavailable(f"patch unavailable: {item.get('filename')}")
+    # Paths and kinds must both match: a renamed row can't stand in for the
+    # separate row of a file that only changed in place.
+    if not listed.items() <= kinds.items():
+        raise _incomplete("file comparison does not match immutable trees")
+    # The list may be cut at the API's file cap, so a folder file it omits
+    # has no listed patch and holds rather than being rebuilt from the trees.
+    if not changes.keys() <= listed.keys():
+        raise _unavailable(
+            f"patch unavailable: {sorted(changes.keys() - listed.keys())[0]}"
+        )
+    inventory = [
+        {"filename": path, "status": kinds[path]} for path in sorted(changes)
+    ]
+    rows, covered = _inventory(inventory, None)
+    verified = _verified_patches(objects, rows, covered, changes)
+    # GitHub gives an empty file no patch, so the listed patch checked above
+    # can't prove it; a rebuilt empty patch means a zero-byte add or removal.
+    for record in verified:
+        if record["patch"] == "":
+            raise _unavailable(f"patch unavailable: {record['path']}")
+    return prefix, verified

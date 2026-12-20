@@ -25,6 +25,11 @@ if INTEGRATION:
     sys.argv.remove("--integration")
 
 OLD, NEW = "a" * 40, "b" * 40
+TYPESHED_SOURCE = (
+    "The source for this package can be found in the\n"
+    "[`stubs/pytz`](https://github.com/python/typeshed/tree/main/stubs/pytz)\n"
+    "directory.\n\n"
+)
 PR = {
     "number": 1,
     "base": {"sha": "c" * 40},
@@ -468,8 +473,8 @@ class EvidenceTests(unittest.TestCase):
                 security,
                 "pypi_release",
                 side_effect=[
-                    ("https://github.com/a/b", None),
-                    ("https://github.com/c/d", None),
+                    ("https://github.com/a/b", None, None),
+                    ("https://github.com/c/d", None, None),
                 ],
             ),
             self.assertRaisesRegex(security.ReviewBlocked, "source changed"),
@@ -499,7 +504,8 @@ class EvidenceTests(unittest.TestCase):
                                 "GitHub": "https://github.com/python/typeshed",
                                 "Homepage": "https://github.com/python/typeshed",
                             },
-                            "description": "It was generated from typeshed commit\n"
+                            "description": TYPESHED_SOURCE
+                            + "It was generated from typeshed commit\n"
                             f"[`{revision}`](https://github.com/python/typeshed/commit/{revision}).\n",
                         }
                     }
@@ -508,12 +514,20 @@ class EvidenceTests(unittest.TestCase):
             response.geturl = lambda: url
             return response
 
+        # Reaching the API's 300-file cap alone must not hold a typeshed update.
+        self.api.comparison["files"] = [
+            {**copy.deepcopy(PATCH), "filename": f"stdlib/m{n}.pyi"} for n in range(300)
+        ]
         request = self.api.request
+        scoped = [{**PATCH, "path": "stubs/pytz/a.pyi", "previous_path": ""}]
         with (
             mock.patch.object(security, "urlopen", side_effect=metadata),
             mock.patch.object(
                 security, "resolve_tag", side_effect=AssertionError("no version tags")
             ),
+            mock.patch.object(
+                sources, "package_patches", return_value=("stubs/pytz/", scoped)
+            ) as package,
             mock.patch.object(self.api, "request", side_effect=request) as calls,
         ):
             evidence = security.collect(self.api, "example/repo", PR)
@@ -522,7 +536,14 @@ class EvidenceTests(unittest.TestCase):
             (OLD, NEW, "python/typeshed"),
             tuple(dependency[key] for key in ("old_sha", "new_sha", "repository")),
         )
-        self.assertEqual(PATCH["patch"], dependency["patches"][0]["patch"])
+        # The package folder, not the whole comparison, is reviewed.
+        self.assertEqual(scoped, dependency["patches"])
+        self.assertEqual("stubs/pytz/", dependency["review_scope"])
+        self.assertEqual(
+            ("python/typeshed", OLD, NEW, "types-pytz", "pytz"),
+            package.call_args.args[1:6],
+        )
+        self.assertEqual(self.api.comparison["files"], package.call_args.args[6])
         self.assertEqual(2, len(urls))
         self.assertIn(
             mock.call(
@@ -532,7 +553,7 @@ class EvidenceTests(unittest.TestCase):
         )
 
     def test_typeshed_registry_requires_one_matching_immutable_commit_link(self):
-        valid = f"It was generated from typeshed commit\n[`{NEW}`](https://github.com/python/typeshed/commit/{NEW})."
+        valid = TYPESHED_SOURCE + f"It was generated from typeshed commit\n[`{NEW}`](https://github.com/python/typeshed/commit/{NEW})."
         for description in (
             "",
             valid + "\n" + valid,
@@ -569,6 +590,147 @@ class EvidenceTests(unittest.TestCase):
                 ),
             ):
                 security.pypi_release("types-pytz", "2.32.4")
+
+    def test_typeshed_release_must_name_exactly_one_matching_source_directory(self):
+        commit = f"It was generated from typeshed commit\n[`{NEW}`](https://github.com/python/typeshed/commit/{NEW})."
+        tree = "https://github.com/python/typeshed/tree/main/stubs/"
+        sentence = "The source for this package can be found in the\n"
+        cases = {
+            "missing": "",
+            "label and link disagree": f"{sentence}[`stubs/pytz`]({tree}PyTZ) directory.\n",
+            "label and link differ after the folder name": f"{sentence}[`stubs/pytz`]({tree}pytz+x) directory.\n",
+            "a continuation instead of the directory sentence end": f"{sentence}[`stubs/pytz`]({tree}pytz) and related directories.\n",
+            "link is not the canonical tree": f"{sentence}[`stubs/pytz`](https://evil.example/stubs/pytz) directory.\n",
+            "nested directory": f"{sentence}[`stubs/pytz/sub`]({tree}pytz/sub) directory.\n",
+            "two declarations": TYPESHED_SOURCE + TYPESHED_SOURCE,
+            "a second mention split across lines": TYPESHED_SOURCE
+            + "It can be\nfound in the other directory.\n",
+            "a second mention in another case": TYPESHED_SOURCE
+            + "It CAN BE FOUND IN the other directory.\n",
+            "a second folder named in the source sentence": sentence
+            + "[`stubs/pytz`](" + tree + "pytz) and `stubs/PyYAML` directories.\n",
+            "a second folder named outside the counted phrases": TYPESHED_SOURCE
+            + "The source for this package also includes `stubs/behave`.\n",
+            "a second folder named in another case": TYPESHED_SOURCE
+            + "It also draws on `STUBS/other`.\n",
+            "a second folder that differs only in case": TYPESHED_SOURCE
+            + "The source also includes `stubs/PYTZ`.\n",
+            "a second tree link spelled in another case": TYPESHED_SOURCE
+            + "See also github.com/Python/typeshed/tree/main/stubs/other.\n",
+            "a second tree link for the same folder at another ref": TYPESHED_SOURCE
+            + "See also https://github.com/Python/typeshed/tree/other/stubs/pytz\n",
+            "a second folder whose name continues past a plus sign": TYPESHED_SOURCE
+            + "It also draws on `stubs/pytz+other`.\n",
+            "a second folder whose name starts with a dot": TYPESHED_SOURCE
+            + "It also draws on `stubs/.other`.\n",
+            "a second folder whose name starts with a hyphen": TYPESHED_SOURCE
+            + "It also draws on `stubs/-other`.\n",
+            "a code span whose path ends in a period": TYPESHED_SOURCE
+            + "Also includes `stubs/pytz.`.\n",
+            "a code span whose path continues into parentheses": TYPESHED_SOURCE
+            + "Also includes `stubs/pytz(other)`.\n",
+            "a code span whose path continues into brackets": TYPESHED_SOURCE
+            + "Also includes `stubs/pytz[other]`.\n",
+            "a quoted path that ends in a period": TYPESHED_SOURCE
+            + 'Also contains "stubs/pytz.".\n',
+            "a single-quoted path that ends in a period": TYPESHED_SOURCE
+            + "Also contains 'stubs/pytz.'.\n",
+            "a bracketed path that ends in a period": TYPESHED_SOURCE
+            + "Also contains [stubs/pytz.].\n",
+            "a quoted path that continues into parentheses": TYPESHED_SOURCE
+            + 'Also contains "stubs/pytz(other)".\n',
+            "plain prose naming a longer folder": TYPESHED_SOURCE
+            + "Also includes stubs/pytz+other.\n",
+            "a double-backtick path that ends in a period": TYPESHED_SOURCE
+            + "Also includes ``stubs/pytz.``.\n",
+            "a double-backtick path that continues into parentheses": TYPESHED_SOURCE
+            + "Also includes ``stubs/pytz(other)``.\n",
+            "a code span whose path continues on the next line": TYPESHED_SOURCE
+            + "Also includes `stubs/pytz\n(other)`.\n",
+            "a path followed by a run of periods": TYPESHED_SOURCE
+            + "Also contains stubs/pytz...\n",
+            "a link that differs from its label only by a trailing period": sentence
+            + "[`stubs/pytz`](" + tree + "pytz.) directory.\n",
+            "a second tree link in other words": TYPESHED_SOURCE
+            + "See also [`stubs/other`](" + tree + "other).\n",
+            "a second mention elsewhere": TYPESHED_SOURCE
+            + "It can be found in the\n"
+            + "[`stubs/other`](" + tree + "other) directory.\n",
+        }
+        for name, source in cases.items():
+            response = io.BytesIO(
+                json.dumps(
+                    {
+                        "info": {
+                            "name": "types-pytz",
+                            "version": "2.32.4",
+                            "project_urls": {
+                                "GitHub": "https://github.com/python/typeshed"
+                            },
+                            "description": source + commit,
+                        }
+                    }
+                ).encode()
+            )
+            response.geturl = lambda: "https://pypi.org/pypi/types-pytz/2.32.4/json"
+            with (
+                self.subTest(name),
+                mock.patch.object(security, "urlopen", return_value=response),
+                self.assertRaisesRegex(
+                    security.ReviewBlocked, "source directory is missing or ambiguous"
+                ),
+            ):
+                security.pypi_release("types-pytz", "2.32.4")
+
+    def test_a_same_folder_mention_with_sentence_punctuation_still_reviews(self):
+        # Positive control for the token scan: only a complete, different name holds.
+        commit = f"It was generated from typeshed commit\n[`{NEW}`](https://github.com/python/typeshed/commit/{NEW})."
+        for name, mention in {
+            "sentence end": "See stubs/pytz.\n",
+            "comma": "See stubs/pytz, which is the folder.\n",
+            "parentheses": "The folder (stubs/pytz) is the source.\n",
+            "a code span with the exact folder": "Also includes `stubs/pytz`.\n",
+            "a closing mark then a period": "It is in (stubs/pytz).\n",
+            "a quoted exact folder then a comma": 'The folder "stubs/pytz", which is it.\n',
+        }.items():
+            response = io.BytesIO(
+                json.dumps(
+                    {
+                        "info": {
+                            "name": "types-pytz",
+                            "version": "2.32.4",
+                            "project_urls": {
+                                "GitHub": "https://github.com/python/typeshed"
+                            },
+                            "description": TYPESHED_SOURCE + mention + commit,
+                        }
+                    }
+                ).encode()
+            )
+            response.geturl = lambda: "https://pypi.org/pypi/types-pytz/2.32.4/json"
+            with (
+                self.subTest(name),
+                mock.patch.object(security, "urlopen", return_value=response),
+            ):
+                _, _, folder = security.pypi_release("types-pytz", "2.32.4")
+            self.assertEqual("pytz", folder)
+
+    def test_typeshed_releases_naming_different_directories_hold(self):
+        for entry in self.api.changes:
+            entry["source_repository_url"] = None
+            entry["name"] = "types-pytz"
+        with (
+            mock.patch.object(
+                security,
+                "pypi_release",
+                side_effect=[
+                    ("https://github.com/python/typeshed", OLD, "pytz"),
+                    ("https://github.com/python/typeshed", NEW, "other"),
+                ],
+            ),
+            self.assertRaisesRegex(security.ReviewBlocked, "source changed"),
+        ):
+            security.collect(self.api, "example/repo", PR)
 
     def test_github_label_does_not_override_conflicting_explicit_sources(self):
         response = io.BytesIO(

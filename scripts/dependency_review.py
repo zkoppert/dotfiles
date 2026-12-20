@@ -209,7 +209,7 @@ def source_repo(url: str) -> str:
     return name
 
 
-def pypi_release(name: str, version: str) -> tuple[str, str | None]:
+def pypi_release(name: str, version: str) -> tuple[str, str | None, str | None]:
     url = f"https://pypi.org/pypi/{quote(name, safe='')}/{quote(version, safe='')}/json"
     with urlopen(url, timeout=30) as response:
         if response.geturl() != url:
@@ -231,7 +231,7 @@ def pypi_release(name: str, version: str) -> tuple[str, str | None]:
             f"PyPI source missing or ambiguous: {name}", "source_unavailable"
         )
     repository = sources.pop()
-    revision = None
+    revision = folder = None
     if repository == "python/typeshed":
         # Typeshed releases identify their source commit instead of version tags.
         description = info.get("description") or ""
@@ -254,7 +254,50 @@ def pypi_release(name: str, version: str) -> tuple[str, str | None]:
                 "PyPI typeshed revision is missing or ambiguous", "source_unavailable"
             )
         revision = revisions[0]
-    return "https://github.com/" + repository, revision
+        # The release names the one folder that publishes it; the collector
+        # cross-checks that folder against the verified source trees.
+        declaration = re.compile(
+            r"The\s+source\s+for\s+this\s+package\s+can\s+be\s+found\s+in\s+the\s+"
+            r"\[`stubs/([A-Za-z0-9][A-Za-z0-9_.-]*)`\]"
+            r"\(https://github\.com/python/typeshed/tree/main/stubs/([^/\s)]+)\)"
+            r"\s+directory\."
+        )
+        sources_found = declaration.findall(description)
+        if (
+            len(sources_found) != 1
+            or sources_found[0][0] != sources_found[0][1]
+            or len(re.findall(r"can\s+be\s+found\s+in", description, re.IGNORECASE)) != 1
+            or len(re.findall(r"github\.com/python/typeshed/tree/", description, re.IGNORECASE)) != 1
+        ):
+            raise ReviewBlocked(
+                "PyPI typeshed source directory is missing or ambiguous",
+                "source_unavailable",
+            )
+        folder = sources_found[0][0]
+        # Any other stubs/<name> in the release text must be the declared folder
+        # (tree paths are case-sensitive), and what follows must be unambiguous:
+        # the closing mark of the delimiter it opened with, if any, then optional
+        # sentence punctuation, then a space or the end. Anything else, such as
+        # stubs/pytz+x, stubs/pytz." or a name split across lines, can't be told
+        # from part of another folder's name, so it holds.
+        mentions = declaration.sub(" ", description)
+        closers = {"`": "`", '"': '"', "'": "'", "[": "]", "(": ")", "<": ">"}
+        if any(
+            not (
+                mentions.startswith(folder, m.end())
+                and re.match(
+                    re.escape(closers.get(mentions[m.start() - 1 : m.start()], ""))
+                    + r"[.,;:!?]?(\s|$)",
+                    mentions[m.end() + len(folder) :],
+                )
+            )
+            for m in re.finditer(r"stubs/", mentions, re.IGNORECASE)
+        ):
+            raise ReviewBlocked(
+                "PyPI typeshed source directory is missing or ambiguous",
+                "source_unavailable",
+            )
+    return "https://github.com/" + repository, revision, folder
 
 
 def companion_manifests(pairs, consumer):
@@ -571,12 +614,14 @@ def collect(
                 "advisory_found",
             )
         source = new.get("source_repository_url")
-        before = after = None
+        before = after = folder = None
+        typeshed = False
         if not source:
-            source, before = pypi_release(old["name"], old["version"])
-            target_source, after = pypi_release(new["name"], new["version"])
-            if source != target_source:
+            source, before, old_folder = pypi_release(old["name"], old["version"])
+            target_source, after, folder = pypi_release(new["name"], new["version"])
+            if source != target_source or old_folder != folder:
                 raise ReviewBlocked(f"PyPI upstream source changed: {new['name']}")
+            typeshed = before is not None and after is not None
         upstream = source_repo(source)
         before = before or resolve_tag(evidence_client, upstream, old["version"])
         after = after or resolve_tag(evidence_client, upstream, new["version"])
@@ -596,15 +641,28 @@ def collect(
         comparison = upstream_comparison(evidence_client, upstream, before, after)
         # GitHub returns up to 300 files on page one, regardless of commit page size.
         # https://docs.github.com/en/rest/commits/commits#compare-two-commits
-        patches = (
-            dependency_sources.collect_patches(
-                immutable, upstream, before, after, comparison["files"]
+        scope = None
+        if typeshed:
+            # The published stub package is only its own folder, so review that
+            # folder completely instead of the whole repository's comparison.
+            scope, patches = dependency_sources.package_patches(
+                immutable, upstream, before, after, new["name"], folder,
+                comparison["files"],
             )
-            if actions
-            else checked_modes(
-                client, upstream, before, after, checked_patches(comparison["files"])
+        else:
+            patches = (
+                dependency_sources.collect_patches(
+                    immutable, upstream, before, after, comparison["files"]
+                )
+                if actions
+                else checked_modes(
+                    client,
+                    upstream,
+                    before,
+                    after,
+                    checked_patches(comparison["files"]),
+                )
             )
-        )
         dependencies.append(
             {
                 "name": new["name"],
@@ -617,6 +675,7 @@ def collect(
                 "new_sha": after,
                 "advisories": active,
                 "patches": patches,
+                **({"review_scope": scope} if scope else {}),
                 **(
                     {
                         "action_paths": new["action_paths"],

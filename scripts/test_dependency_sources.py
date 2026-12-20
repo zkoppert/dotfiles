@@ -771,6 +771,449 @@ class CollectPatchesTests(SourceTestCase):
         )
 
 
+class PackagePatchesTests(SourceTestCase):
+    """A typeshed stub package is exactly its own folder."""
+
+    META = b'version = "1.0.*"\n'
+
+    def stubs(self, files, **extra):
+        return {
+            "stubs/pytz/METADATA.toml": self.META,
+            **{f"stubs/pytz/{name}": data for name, data in files.items()},
+            **extra,
+        }
+
+    def states(self, old, new):
+        return self.api.commit(old), self.api.commit(new)
+
+    def collect(self, before, after, name="types-pytz", folder="pytz", files=None):
+        # By default the list shows every changed file in the folder, as GitHub's does.
+        if files is None:
+            names = self.api.git(
+                "diff", "--no-renames", "--name-status", before, after,
+                "--", f"stubs/{folder}/",
+            ).decode().split("\n")
+            kinds = {"A": "added", "D": "removed", "M": "modified"}
+            files = [
+                {"filename": path, "status": kinds[code], "patch": "@@"}
+                for code, path in (line.split("\t") for line in names if line)
+            ]
+        return sources.package_patches(
+            self.api, REPO, before, after, name, folder, files
+        )
+
+    def test_reviews_every_file_in_the_folder_and_ignores_everything_else(self):
+        outside = {f"stdlib/m{n}.pyi": b"a\n" for n in range(20)}
+        before, after = self.states(
+            self.stubs({"a.pyi": b"x\n", "sub/b.pyi": b"y\n"}, **outside),
+            self.stubs(
+                {"a.pyi": b"x2\n", "sub/b.pyi": b"y2\n", "c.pyi": b"z\n"},
+                **{k: b"changed\n" for k in outside},
+                **{"stubs/other/METADATA.toml": b"v\n"},
+            ),
+        )
+
+        scope, patches = self.collect(before, after)
+
+        self.assertEqual("stubs/pytz/", scope)
+        self.assertEqual(
+            ["stubs/pytz/a.pyi", "stubs/pytz/c.pyi", "stubs/pytz/sub/b.pyi"],
+            [item["path"] for item in patches],
+        )
+        self.assertEqual(
+            ["+x2", "+z", "+y2"],
+            [line for item in patches for line in item["patch"].split("\n") if line.startswith("+")],
+        )
+        fetched = {
+            call.rsplit("/", 1)[1] for call in self.api.calls if "/git/blobs/" in call
+        }
+        self.assertNotIn(self.api.blob_sha(after, "stdlib/m0.pyi"), fetched)
+
+    def test_folder_name_keeps_published_case(self):
+        files = {"stubs/PyYAML/METADATA.toml": self.META, "stubs/PyYAML/a.pyi": b"1\n"}
+        before = self.api.commit(files)
+        after = self.api.commit({**files, "stubs/PyYAML/a.pyi": b"2\n"})
+
+        scope, _ = self.collect(before, after, "types-PyYAML", "PyYAML")
+
+        self.assertEqual("stubs/PyYAML/", scope)
+
+    def test_renamed_distribution_is_followed_only_through_the_declared_folder(self):
+        meta = b'version = "1"\nstub-distribution = "types-renamed"\n'
+        base = {"stubs/pytz/METADATA.toml": meta}
+        before = self.api.commit({**base, "stubs/pytz/a.pyi": b"1\n"})
+        after = self.api.commit({**base, "stubs/pytz/a.pyi": b"2\n"})
+
+        scope, _ = self.collect(before, after, "types-renamed")
+        self.assertEqual("stubs/pytz/", scope)
+        # The default name no longer matches what the folder says it publishes.
+        self.assertBlocked("source_incomplete", self.collect, before, after)
+
+    def test_uncertain_package_scope_holds(self):
+        good = self.stubs({"a.pyi": b"1\n"})
+        changed = self.stubs({"a.pyi": b"2\n"})
+        cases = {
+            "folder missing": (good, {"stubs/other/METADATA.toml": b"v\n"}),
+            "no stubs directory": (good, {"README": b"r\n"}),
+            "metadata missing": (good, {"stubs/pytz/a.pyi": b"2\n"}),
+            "metadata malformed": (
+                good,
+                {"stubs/pytz/METADATA.toml": b"= nope", "stubs/pytz/a.pyi": b"2\n"},
+            ),
+            "metadata without a version": (
+                good,
+                {"stubs/pytz/METADATA.toml": b"", "stubs/pytz/a.pyi": b"2\n"},
+            ),
+            "new package": ({"README": b"r\n"}, changed),
+            "no change inside": (good, {**good, "stdlib/x.pyi": b"1\n"}),
+            "folder is a symlink": (
+                good,
+                {"stubs/pytz": ("120000", b"elsewhere")},
+            ),
+            "symlink inside": (good, {**changed, "stubs/pytz/l": ("120000", b"a.pyi")}),
+            "binary inside": (good, {**good, "stubs/pytz/b.bin": b"\0"}),
+        }
+        for name, (old, new) in cases.items():
+            with self.subTest(name):
+                before, after = self.states(old, new)
+                with self.assertRaises(ReviewBlocked):
+                    self.collect(before, after)
+
+    def test_an_unchanged_symlink_or_submodule_anywhere_in_the_folder_holds(self):
+        # The link is equal at both commits, so only a walk of the whole folder
+        # sees it; one regular file changes, as in a normal release.
+        target = "a" * 40
+        cases = {
+            "symlink at the top": {"shared.pyi": ("120000", b"../shared/x.pyi")},
+            "symlink in a subfolder": {"sub/deep/l.pyi": ("120000", b"../../a.pyi")},
+            "submodule": {"vendor": ("160000", target)},
+        }
+        for name, extra in cases.items():
+            with self.subTest(name):
+                before = self.api.commit(self.stubs({"a.pyi": b"1\n", **extra}))
+                after = self.api.commit(self.stubs({"a.pyi": b"2\n", **extra}))
+
+                self.assertBlocked("source_incomplete", self.collect, before, after)
+
+    def test_an_unchanged_symlinked_metadata_file_holds(self):
+        # TOML-valid link bytes, unchanged at both commits, and a changed stub.
+        # The folder link walk would also hold this later, so the message
+        # shows the metadata check refused it first.
+        link = {"stubs/pytz/METADATA.toml": ("120000", self.META)}
+        before = self.api.commit({**link, "stubs/pytz/a.pyi": b"1\n"})
+        after = self.api.commit({**link, "stubs/pytz/a.pyi": b"2\n"})
+
+        blocked = self.assertBlocked("source_incomplete", self.collect, before, after)
+        self.assertIn("metadata is missing", str(blocked))
+
+    def test_a_metadata_path_that_is_a_directory_holds(self):
+        # The folder walk accepts a directory, so only the metadata check can
+        # refuse one standing where the metadata file should be.
+        files = {"stubs/pytz/METADATA.toml/inner": self.META}
+        before = self.api.commit({**files, "stubs/pytz/a.pyi": b"1\n"})
+        after = self.api.commit({**files, "stubs/pytz/a.pyi": b"2\n"})
+
+        self.assertBlocked("source_incomplete", self.collect, before, after)
+
+    def test_the_old_commits_metadata_must_prove_the_same_distribution(self):
+        # The new commit is fine; only the old one is wrong, so only the
+        # before-side check can hold each case.
+        new = self.stubs({"a.pyi": b"2\n"})
+        cases = {
+            "another distribution": b'version = "1"\nstub-distribution = "types-other"\n',
+            "no version": b"",
+            "malformed": b"= nope",
+        }
+        for name, meta in cases.items():
+            with self.subTest(name):
+                before = self.api.commit(
+                    {"stubs/pytz/METADATA.toml": meta, "stubs/pytz/a.pyi": b"1\n"}
+                )
+                after = self.api.commit(new)
+
+                self.assertBlocked("source_incomplete", self.collect, before, after)
+
+    def test_a_rename_that_changes_the_mode_holds(self):
+        # Git sees a 73 percent rename plus a mode change; the trees see a
+        # removal and an addition, and the executable addition must hold.
+        body = b"one\ntwo\nthree\nfour\n"
+        before = self.api.commit(self.stubs({"a.pyi": body}))
+        after = self.api.commit(
+            self.stubs({"b.pyi": ("100755", body.replace(b"four", b"five"))})
+        )
+
+        self.assertBlocked("source_incomplete", self.collect, before, after)
+
+    def test_a_removed_executable_file_holds(self):
+        # A removal adds no code, but its mode still cannot be compared to a
+        # rename partner, so the hold covers the old side too.
+        before = self.api.commit(
+            self.stubs({"a.pyi": ("100755", b"one\n"), "b.pyi": b"1\n"})
+        )
+        after = self.api.commit(self.stubs({"b.pyi": b"1\n"}))
+
+        self.assertBlocked("source_incomplete", self.collect, before, after)
+
+    def test_a_plain_rename_still_reviews_both_paths(self):
+        body = b"one\ntwo\nthree\nfour\n"
+        before = self.api.commit(self.stubs({"a.pyi": body}))
+        after = self.api.commit(self.stubs({"b.pyi": body + b"five\n"}))
+
+        _, patches = self.collect(before, after)
+
+        self.assertEqual(
+            ["stubs/pytz/a.pyi", "stubs/pytz/b.pyi"], [item["path"] for item in patches]
+        )
+
+    def test_an_in_folder_comparison_row_without_a_patch_holds(self):
+        before = self.api.commit(self.stubs({"a.pyi": b"1\n"}))
+        after = self.api.commit(self.stubs({"a.pyi": b"2\n"}))
+        row = {"filename": "stubs/pytz/a.pyi", "status": "modified"}
+
+        for patch in (None, ""):
+            with self.subTest(patch=patch):
+                self.assertBlocked(
+                    "source_unavailable",
+                    self.collect,
+                    before,
+                    after,
+                    "types-pytz",
+                    "pytz",
+                    [{**row, "patch": patch}],
+                )
+
+    def test_comparison_rows_are_checked_only_inside_the_folder(self):
+        before = self.api.commit(self.stubs({"a.pyi": b"1\n"}, **{"x/y.txt": b"1\n"}))
+        after = self.api.commit(self.stubs({"a.pyi": b"2\n"}, **{"x/y.txt": b"2\n"}))
+        files = [
+            {"filename": "x/y.txt", "status": "modified"},
+            {"filename": "stubs/pytz/a.pyi", "status": "modified", "patch": "@@"},
+        ]
+
+        scope, patches = self.collect(before, after, "types-pytz", "pytz", files)
+
+        self.assertEqual(("stubs/pytz/", 1), (scope, len(patches)))
+
+    def test_an_in_folder_comparison_row_the_trees_do_not_show_holds(self):
+        before = self.api.commit(self.stubs({"a.pyi": b"1\n"}))
+        after = self.api.commit(self.stubs({"a.pyi": b"2\n"}))
+        files = [{"filename": "stubs/pytz/ghost.pyi", "status": "added", "patch": "@@"}]
+
+        self.assertBlocked(
+            "source_incomplete", self.collect, before, after, "types-pytz", "pytz", files
+        )
+
+    def test_a_missing_or_malformed_inventory_holds(self):
+        before = self.api.commit(self.stubs({"a.pyi": b"1\n"}))
+        after = self.api.commit(self.stubs({"a.pyi": b"2\n"}))
+        row = {"filename": "other/x", "status": "modified", "patch": "@@"}
+
+        for name, files in (
+            ("none", None),
+            ("empty", []),
+            ("not a list", "files"),
+            ("malformed row", [row, "x"]),
+        ):
+            with self.subTest(name):
+                with self.assertRaises(ReviewBlocked):
+                    sources.package_patches(
+                        self.api, REPO, before, after, "types-pytz", "pytz", files
+                    )
+
+    def test_comparison_rows_that_cannot_come_from_the_api_hold(self):
+        before = self.api.commit(self.stubs({"a.pyi": b"1\n", "b.pyi": b"1\n"}))
+        after = self.api.commit(self.stubs({"a.pyi": b"2\n", "b.pyi": b"2\n"}))
+        row_a = {"filename": "stubs/pytz/a.pyi", "status": "modified", "patch": "@@"}
+        row_b = {"filename": "stubs/pytz/b.pyi", "status": "modified", "patch": "@@"}
+        outside = {"filename": "other/x", "status": "modified", "patch": "@@"}
+        cap = sources.MAX_COMPARE_FILES
+
+        renamed = {
+            "filename": "stubs/pytz/a.pyi",
+            "previous_filename": "stubs/pytz/b.pyi",
+            "status": "renamed",
+            "patch": "@@",
+        }
+        cases = {
+            "a rename whose old file only changed in place": [renamed],
+            "300 empty objects": [{}] * cap,
+            "a row without a filename": [outside, {"status": "modified"}, row_a, row_b],
+            "more rows than the API sends": [outside] * cap + [row_a, row_b],
+            "duplicate in-folder rows": [row_a, row_a, row_b],
+            # A modified row naming another changed file as its old name would
+            # otherwise stand in for that file's own missing row.
+            "an old name on a modified row": [dict(row_a, previous_filename="stubs/pytz/b.pyi")],
+        }
+        for name, files in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(ReviewBlocked):
+                    sources.package_patches(
+                        self.api, REPO, before, after, "types-pytz", "pytz", files
+                    )
+
+    def test_a_rename_row_whose_new_file_was_added_holds_when_the_old_one_only_changed(self):
+        before = self.api.commit(self.stubs({"b.pyi": b"1\n"}))
+        after = self.api.commit(self.stubs({"a.pyi": b"1\n", "b.pyi": b"2\n"}))
+        renamed = {
+            "filename": "stubs/pytz/a.pyi",
+            "previous_filename": "stubs/pytz/b.pyi",
+            "status": "renamed",
+            "patch": "@@",
+        }
+        with self.assertRaisesRegex(ReviewBlocked, "does not match immutable trees"):
+            self.collect(before, after, files=[renamed])
+
+    def test_a_real_rename_still_reviews(self):
+        body = b"one\ntwo\nthree\nfour\n"
+        before = self.api.commit(self.stubs({"a.pyi": body}))
+        after = self.api.commit(self.stubs({"b.pyi": body}))
+        renamed = {
+            "filename": "stubs/pytz/b.pyi",
+            "previous_filename": "stubs/pytz/a.pyi",
+            "status": "renamed",
+            "patch": "@@",
+        }
+        _, patches = self.collect(before, after, files=[renamed])
+        self.assertEqual(
+            sorted(p["path"] for p in patches), ["stubs/pytz/a.pyi", "stubs/pytz/b.pyi"]
+        )
+
+    def test_below_the_cap_the_inventory_must_list_every_changed_path(self):
+        body = b"one\ntwo\nthree\nfour\n"
+        before = self.api.commit(self.stubs({"a.pyi": body}))
+        after = self.api.commit(self.stubs({"b.pyi": body + b"five\n"}))
+        unrelated = {"filename": "other/x", "status": "modified", "patch": "@@"}
+        rename = {
+            "filename": "stubs/pytz/b.pyi",
+            "previous_filename": "stubs/pytz/a.pyi",
+            "status": "renamed",
+            "patch": "@@",
+        }
+        added = {"filename": "stubs/pytz/b.pyi", "status": "added", "patch": "@@"}
+
+        # Both names of a rename must appear, so the new name alone holds.
+        for files in ([unrelated], [unrelated, added]):
+            with self.subTest(files=files):
+                self.assertBlocked(
+                    "source_unavailable",
+                    self.collect,
+                    before,
+                    after,
+                    "types-pytz",
+                    "pytz",
+                    files,
+                )
+        scope, patches = self.collect(
+            before, after, "types-pytz", "pytz", [unrelated, rename]
+        )
+        self.assertEqual(("stubs/pytz/", 2), (scope, len(patches)))
+
+    def test_a_declared_folder_that_is_not_one_directory_holds(self):
+        before, after = self.states(self.stubs({"a": b"1\n"}), self.stubs({"a": b"2\n"}))
+        for folder in ("pytz/sub", "", "..", "other"):
+            with self.subTest(folder), self.assertRaises(ReviewBlocked):
+                self.collect(before, after, "types-pytz", folder)
+
+    def test_non_stub_distribution_names_hold(self):
+        before, after = self.states(self.stubs({"a": b"1\n"}), self.stubs({"a": b"2\n"}))
+        for name in ("pytz", "types-", "types"):
+            with self.subTest(name), self.assertRaisesRegex(
+                ReviewBlocked, "not a stub package"
+            ):
+                self.collect(before, after, name)
+
+    def test_an_added_or_removed_empty_file_holds_listed_or_not(self):
+        old, new = self.stubs({"a.pyi": b"1\n"}), self.stubs(
+            {"a.pyi": b"2\n", "empty.pyi": b""}
+        )
+        before, after = self.states(old, new)
+        listed = [
+            {"filename": "stubs/pytz/a.pyi", "status": "modified", "patch": "@@"},
+            {"filename": "stubs/pytz/empty.pyi", "status": "added"},
+        ]
+        with self.assertRaisesRegex(ReviewBlocked, "patch unavailable"):
+            self.collect(before, after, files=listed)
+
+        # An empty file has no patch from GitHub, so omitting it holds too, even from a full-size list.
+        padding = [
+            {"filename": f"other/{n}", "status": "modified", "patch": "@@"}
+            for n in range(sources.MAX_COMPARE_FILES - 1)
+        ]
+        for name, (old, new) in {"addition": (old, new), "removal": (new, old)}.items():
+            with self.subTest(name):
+                before, after = self.states(old, new)
+                with self.assertRaisesRegex(ReviewBlocked, "patch unavailable: stubs/pytz/empty.pyi"):
+                    self.collect(before, after, files=[listed[0]] + padding)
+
+    def test_a_nonempty_listed_patch_cannot_stand_in_for_an_empty_file(self):
+        # GitHub never sends a patch for an empty file, so a row claiming one
+        # contradicts the trees; the rebuilt empty patch must still hold.
+        with_empty = self.stubs({"a.pyi": b"2\n", "empty.pyi": b""})
+        without = self.stubs({"a.pyi": b"1\n"})
+        listed = [
+            {"filename": "stubs/pytz/a.pyi", "status": "modified", "patch": "@@"},
+            {"filename": "stubs/pytz/empty.pyi", "status": "added", "patch": "@@"},
+        ]
+        for name, (old, new, status) in {
+            "addition": (without, with_empty, "added"),
+            "removal": (with_empty, self.stubs({"a.pyi": b"1\n"}), "removed"),
+        }.items():
+            with self.subTest(name):
+                before, after = self.states(old, new)
+                rows = [dict(listed[0]), dict(listed[1], status=status)]
+                if name == "removal":
+                    rows[0]["status"] = "modified"
+                with self.assertRaisesRegex(
+                    ReviewBlocked, "patch unavailable: stubs/pytz/empty.pyi"
+                ):
+                    self.collect(before, after, files=rows)
+
+    def test_a_list_that_omits_a_changed_path_holds_at_any_size(self):
+        before, after = self.states(
+            self.stubs({"a.pyi": b"1\n", "b.pyi": b"1\n"}),
+            self.stubs({"a.pyi": b"2\n", "b.pyi": b"2\n"}),
+        )
+        shown = {"filename": "stubs/pytz/a.pyi", "status": "modified", "patch": "@@"}
+        for size in (1, sources.MAX_COMPARE_FILES - 1, sources.MAX_COMPARE_FILES):
+            rows = [shown] + [
+                {"filename": f"other/{n}", "status": "modified", "patch": "@@"}
+                for n in range(size - 1)
+            ]
+            with self.subTest(rows=len(rows)):
+                with self.assertRaisesRegex(
+                    ReviewBlocked, "patch unavailable: stubs/pytz/b.pyi"
+                ):
+                    self.collect(before, after, files=rows)
+
+    def test_a_full_size_list_that_names_every_folder_file_reviews(self):
+        before, after = self.states(
+            self.stubs({"a.pyi": b"1\n", "b.pyi": b"1\n"}),
+            self.stubs({"a.pyi": b"2\n", "b.pyi": b"2\n"}),
+        )
+        rows = [
+            {"filename": f"stubs/pytz/{n}.pyi", "status": "modified", "patch": "@@"}
+            for n in "ab"
+        ] + [
+            {"filename": f"other/{n}", "status": "modified", "patch": "@@"}
+            for n in range(sources.MAX_COMPARE_FILES - 2)
+        ]
+        self.assertEqual(len(rows), sources.MAX_COMPARE_FILES)
+
+        _, patches = self.collect(before, after, files=rows)
+
+        self.assertEqual(
+            ["stubs/pytz/a.pyi", "stubs/pytz/b.pyi"], [p["path"] for p in patches]
+        )
+
+    def test_oversized_in_package_change_still_holds(self):
+        before, after = self.states(
+            self.stubs({"a.pyi": b"1\n"}),
+            self.stubs({"a.pyi": b"x" * (sources.MAX_BLOB_BYTES + 1)}),
+        )
+
+        self.assertBlocked("large_review_required", self.collect, before, after)
+
+
 class PatchRepresentationTests(unittest.TestCase):
     def test_round_trip_matches_git_for_line_ending_and_newline_edges(self):
         cases = [
