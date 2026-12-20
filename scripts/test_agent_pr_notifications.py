@@ -1,4 +1,5 @@
 import fcntl
+import itertools
 import json
 import os
 import plistlib
@@ -7,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -24,6 +26,10 @@ class OwnershipTests(unittest.TestCase):
         (self.root / "claims").mkdir()
         self.session = str(self.root / "session.jsonl")
         self.pid = os.getpid()
+        # A test must never reach the router installed on the machine running it.
+        no_router = mock.patch.object(gate, "JOB_ALERT", self.root / "no-router")
+        no_router.start()
+        self.addCleanup(no_router.stop)
 
     def claim(self, url=PR):
         gate.update(self.root, self.session, self.pid, "claim", url)
@@ -474,6 +480,221 @@ class OwnershipTests(unittest.TestCase):
         self.assertFalse(data['warned'])
         self.assertEqual(data['last_error'], 'lookup timed out')
         self.assertEqual(notify.call_count, 2)
+
+    def install_fake_router(self):
+        capture = self.root / "router.jsonl"
+        router = self.root / "job-alert"
+        router.write_text(f"#!{sys.executable}\nimport json,sys\nopen({str(capture)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n")
+        router.chmod(0o755)
+        notifier = self.root / "terminal-notifier"
+        notifier.write_text("#!/bin/sh\nexit 0\n")
+        notifier.chmod(0o755)
+        return capture, mock.patch.object(gate, "JOB_ALERT", router), mock.patch.object(gate, "NATIVE", str(notifier)), notifier
+
+    def test_outage_alerts_as_failure_and_the_clear_as_recovered_through_the_router(self):
+        capture, router, native_patch, notifier = self.install_fake_router()
+        with router, native_patch:
+            gate.health(self.root, "lookup failed")
+            gate.health(self.root, "")
+        failure, recovered = [json.loads(line) for line in capture.read_text().splitlines()]
+        self.assertEqual(failure[failure.index("--kind") + 1], "failure")
+        self.assertEqual(failure[failure.index("--source") + 1], "agent-activity-health")
+        self.assertRegex(failure[failure.index("--id") + 1], r"^failure-\d+-[0-9a-f]{8}$")
+        self.assertEqual(failure[failure.index("--") + 1:][0], str(notifier))
+        self.assertIn(gate.WARNING, failure)
+        self.assertEqual(recovered[recovered.index("--kind") + 1], "recovered")
+        self.assertEqual(recovered[recovered.index("--id") + 1], "recovered-" + failure[failure.index("--id") + 1])
+        self.assertEqual(recovered[recovered.index("--") + 1:], [str(notifier), "-remove", gate.HEALTH_GROUP])
+        self.assertFalse(json.loads((self.root / "health.json").read_text())["warned"])
+
+    def test_recovered_id_matches_the_failure_after_a_multi_check_outage(self):
+        capture, router, native_patch, notifier = self.install_fake_router()
+        with router, native_patch, mock.patch.object(gate.time, "time", side_effect=[1000.0, 1060.0, 1120.0, 1180.0]):
+            gate.health(self.root, "lookup failed")
+            gate.health(self.root, "lookup failed")
+            gate.health(self.root, "lookup failed")
+            gate.health(self.root, "")
+        failure, recovered = [json.loads(line) for line in capture.read_text().splitlines()]
+        self.assertTrue(failure[failure.index("--id") + 1].startswith("failure-1000-"))
+        self.assertEqual(recovered[recovered.index("--id") + 1], "recovered-" + failure[failure.index("--id") + 1])
+
+    def test_two_outages_in_the_same_second_get_their_own_ids(self):
+        # Review finding: the inbox records a request id once, so a second outage in the same second was dropped.
+        capture, router, native_patch, notifier = self.install_fake_router()
+        with router, native_patch, mock.patch.object(gate.time, "time", return_value=1000.0):
+            for error in ("lookup failed", "", "lookup failed again", ""):
+                gate.health(self.root, error)
+        ids = [call[call.index("--id") + 1] for call in map(json.loads, capture.read_text().splitlines())]
+        self.assertEqual(len(ids), 4)
+        self.assertNotEqual(ids[0], ids[2])
+        self.assertEqual(ids[1], "recovered-" + ids[0])
+        self.assertEqual(ids[3], "recovered-" + ids[2])
+
+    def run_health_through_scripted_router(self, errors, outcomes):
+        """Run health() once for each error, or the scheduled recheck for None, through a router that records
+        its arguments, then acts on outcomes[attempt]: "fail" exits 1 and "hang" outlasts the one-second
+        limit; later attempts succeed. The clock moves a minute for each reading."""
+        capture = self.root / "router.jsonl"
+        router = self.root / "job-alert"
+        router.write_text(
+            f"#!{sys.executable}\nimport json,sys,time\n"
+            f"log = open({str(capture)!r}, 'a+')\nlog.seek(0)\nattempt = len(log.readlines())\n"
+            "log.write(json.dumps(sys.argv[1:]) + '\\n')\nlog.close()\n"
+            f"outcome = {outcomes!r}[attempt] if attempt < {len(outcomes)} else 'ok'\n"
+            "if outcome == 'fail': sys.exit(1)\n"
+            "if outcome == 'hang': time.sleep(5)\n")
+        router.chmod(0o755)
+        notifier = self.root / "terminal-notifier"
+        notifier.write_text("#!/bin/sh\nexit 0\n")
+        notifier.chmod(0o755)
+        with mock.patch.object(gate, "JOB_ALERT", router), mock.patch.object(gate, "NATIVE", str(notifier)), \
+                mock.patch.object(gate.time, "time", side_effect=(1000.0 + 60 * n for n in itertools.count())):
+            for error in errors:
+                if error is None:
+                    gate.recheck(self.root, scheduled=True)
+                else:
+                    gate.health(self.root, error)
+        calls = [json.loads(line) for line in capture.read_text().splitlines()]
+        return [call[call.index("--kind") + 1] for call in calls], [call[call.index("--id") + 1] for call in calls]
+
+    def test_warning_retries_keep_the_outage_id_after_a_failed_or_slow_router(self):
+        # Review finding: a router can take the alert and still fail or time out, so a retry must reuse the
+        # id the inbox may already hold, and the clear must name it.
+        kinds, ids = self.run_health_through_scripted_router(
+            ["lookup failed", "lookup failed", "lookup failed", ""], ["fail", "hang"])
+        self.assertEqual(kinds, ["failure", "failure", "failure", "recovered"])
+        self.assertTrue(ids[0].startswith("failure-1000-"))
+        self.assertEqual(ids[1:3], [ids[0], ids[0]])
+        self.assertEqual(ids[3], "recovered-" + ids[0])
+        self.assertFalse(json.loads((self.root / "health.json").read_text())["warned"])
+
+    def test_outage_after_a_failed_clear_gets_its_own_warning_and_id(self):
+        # Review: a clear the router failed may still have removed the warning or reached the inbox, so the
+        # next outage must warn again under a new id, and a warning that then times out must be retried.
+        kinds, ids = self.run_health_through_scripted_router(
+            ["lookup failed", "", "lookup failed again", "lookup failed again", ""], ["ok", "fail", "hang"])
+        self.assertEqual(kinds, ["failure", "recovered", "failure", "failure", "recovered"])
+        self.assertEqual(ids[1], "recovered-" + ids[0])
+        self.assertNotEqual(ids[2], ids[0])
+        self.assertEqual(ids[3], ids[2])
+        self.assertEqual(ids[4], "recovered-" + ids[2])
+        state = json.loads((self.root / "health.json").read_text())
+        self.assertFalse(state["warned"])
+        self.assertFalse(state["cleanup_pending"])
+
+    def test_a_failed_clear_still_goes_out_after_a_later_outage_recovers(self):
+        # Review finding: a later outage must not drop an earlier outage's failed clear, and the scheduled
+        # recheck must keep running until that clear has gone out.
+        kinds, ids = self.run_health_through_scripted_router(
+            ["lookup failed", "", "lookup failed again", "", None], ["ok", "fail"])
+        self.assertEqual(kinds, ["failure", "recovered", "failure", "recovered", "recovered"])
+        self.assertNotEqual(ids[2], ids[0])
+        self.assertEqual(ids[3], "recovered-" + ids[2])
+        self.assertEqual(ids[4], "recovered-" + ids[0])
+        self.assertEqual(json.loads((self.root / "health.json").read_text())["pending_clears"], [])
+        self.assertEqual(json.loads((self.root / "recheck.json").read_text())["status"], "healthy")
+
+    def test_missing_notifier_starts_no_router_and_leaves_the_warning_unsent(self):
+        # Review concern: with the router installed, a missing terminal-notifier still fails the warning as it
+        # does without the router; the router is not started and the warning is not recorded as shown.
+        log = self.root / "router.log"
+        router = self.root / "job-alert"
+        router.write_text(f"#!/bin/sh\necho \"$*\" >> '{log}'\n")
+        router.chmod(0o755)
+        real_is_file = Path.is_file
+
+        def is_file(path):
+            return str(path) != "/usr/local/bin/terminal-notifier" and real_is_file(path)
+        with mock.patch.object(gate, "JOB_ALERT", router), mock.patch.object(gate, "NATIVE", str(self.root / "missing")), \
+                mock.patch.object(Path, "is_file", is_file):
+            gate.health(self.root, "lookup failed")
+        self.assertFalse(log.exists())
+        state = json.loads((self.root / "health.json").read_text())
+        self.assertFalse(state["warned"])
+        self.assertIn("terminal-notifier is unavailable", state["delivery_error"])
+
+    def test_router_that_cannot_start_sends_the_warning_natively_once(self):
+        # route_alert's contract: a router that cannot be started falls back to the native call.
+        # The stand-in notifier keeps the start attempt reachable where Homebrew's notifier is absent, as in CI.
+        router = self.root / "job-alert"
+        router.write_text("#!/bin/sh\nexit 0\n")
+        router.chmod(0o644)
+        notifier = self.root / "terminal-notifier"
+        notifier.write_text("#!/bin/sh\nexit 0\n")
+        notifier.chmod(0o755)
+        with mock.patch.object(gate, "JOB_ALERT", router), mock.patch.object(gate, "NATIVE", str(notifier)), \
+                mock.patch.object(gate.subprocess, "Popen", wraps=subprocess.Popen) as start, \
+                mock.patch.object(gate, "native", return_value=0) as notify:
+            gate.health(self.root, "lookup failed")
+        self.assertEqual(start.call_args.args[0][0], str(router))
+        notify.assert_called_once_with(["-title", "PR notification filter", "-message", gate.WARNING,
+                                        "-group", gate.HEALTH_GROUP], timeout=1)
+        self.assertTrue(json.loads((self.root / "health.json").read_text())["warned"])
+
+    def test_slow_router_still_leaves_the_original_alert_inside_the_producer_deadline(self):
+        # README: the notifier adapter sends the warning and the original alert within the producer's ten-second deadline.
+        (self.root / "claims/bad.json").write_text("null")
+        log = self.root / "native.jsonl"
+        notifier = self.root / "terminal-notifier"
+        notifier.write_text(f"#!{sys.executable}\nimport json,sys\nopen({str(log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n")
+        notifier.chmod(0o755)
+        router = self.root / "job-alert"
+        router.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(30)\n")
+        router.chmod(0o755)
+        args = ["notifier", "-title", "Original PR alert", "-message", PR]
+        with mock.patch.object(gate, "JOB_ALERT", router), mock.patch.object(gate, "NATIVE", str(notifier)), mock.patch.object(gate, "ROOT", self.root):
+            started = time.monotonic()
+            self.assertEqual(gate.main(args), 0)
+            elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 10)
+        self.assertEqual([json.loads(line) for line in log.read_text().splitlines()], [args[1:]])
+        health = json.loads((self.root / "health.json").read_text())
+        self.assertFalse(health["warned"])
+        self.assertIn("timed out", health["delivery_error"])
+
+    def test_a_router_timeout_also_stops_the_notifier_the_router_started(self):
+        # Review finding: job-alert runs the native call as its own child, so a notifier left running after
+        # the router's timeout could later remove a newer outage's warning. README: the warning and the
+        # original alert still fit the producer's ten-second deadline.
+        (self.root / "claims/bad.json").write_text("null")
+        started = self.root / "notifier.pid"
+        log = self.root / "native.log"
+        router = self.root / "job-alert"
+        router.write_text('#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\n"$@"\n')
+        router.chmod(0o755)
+        notifier = self.root / "terminal-notifier"
+        notifier.write_text(
+            f"#!/bin/sh\ncase \" $* \" in *\" -group \"*) echo $$ > '{started}'; exec sleep 30;; esac\n"
+            f"echo \"$*\" >> '{log}'\n")
+        notifier.chmod(0o755)
+        args = ["notifier", "-title", "Original PR alert", "-message", PR]
+        with mock.patch.object(gate, "JOB_ALERT", router), mock.patch.object(gate, "NATIVE", str(notifier)), \
+                mock.patch.object(gate, "ROOT", self.root):
+            begun = time.monotonic()
+            self.assertEqual(gate.main(args), 0)
+            elapsed = time.monotonic() - begun
+        child = int(started.read_text())
+
+        def running():
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                return False
+            return True
+
+        # The stopped notifier's parent is gone, so init reaps it a moment later; until then it still answers kill -0.
+        deadline = time.monotonic() + 5
+        while running() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        left_running = running()
+        if left_running:
+            os.kill(child, 9)
+        self.assertFalse(left_running)
+        self.assertLess(elapsed, 10)
+        self.assertEqual(log.read_text().splitlines(), [" ".join(args[1:])])
+        state = json.loads((self.root / "health.json").read_text())
+        self.assertFalse(state["warned"])
+        self.assertIn("timed out", state["delivery_error"])
 
     def test_warning_cleanup_timeout_preserves_valid_ownership_and_the_original_error(self):
         self.claim()
