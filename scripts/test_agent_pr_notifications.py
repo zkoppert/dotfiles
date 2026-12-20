@@ -594,6 +594,25 @@ class OwnershipTests(unittest.TestCase):
         self.assertEqual(json.loads((self.root / "health.json").read_text())["pending_clears"], [])
         self.assertEqual(json.loads((self.root / "recheck.json").read_text())["status"], "healthy")
 
+    def test_missing_notifier_starts_no_router_and_leaves_the_warning_unsent(self):
+        # Review concern: with the router installed, a missing terminal-notifier still fails the warning as it
+        # does without the router; the router is not started and the warning is not recorded as shown.
+        log = self.root / "router.log"
+        router = self.root / "job-alert"
+        router.write_text(f"#!/bin/sh\necho \"$*\" >> '{log}'\n")
+        router.chmod(0o755)
+        real_is_file = Path.is_file
+
+        def is_file(path):
+            return str(path) != "/usr/local/bin/terminal-notifier" and real_is_file(path)
+        with mock.patch.object(gate, "JOB_ALERT", router), mock.patch.object(gate, "NATIVE", str(self.root / "missing")), \
+                mock.patch.object(Path, "is_file", is_file):
+            gate.health(self.root, "lookup failed")
+        self.assertFalse(log.exists())
+        state = json.loads((self.root / "health.json").read_text())
+        self.assertFalse(state["warned"])
+        self.assertIn("terminal-notifier is unavailable", state["delivery_error"])
+
     def test_router_that_cannot_start_sends_the_warning_natively_once(self):
         # route_alert's contract: a router that cannot be started falls back to the native call.
         router = self.root / "job-alert"
