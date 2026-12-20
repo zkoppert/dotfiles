@@ -1,4 +1,5 @@
 import fcntl
+import itertools
 import json
 import os
 import plistlib
@@ -530,8 +531,9 @@ class OwnershipTests(unittest.TestCase):
         self.assertEqual(ids[3], "recovered-" + ids[2])
 
     def run_health_through_scripted_router(self, errors, outcomes):
-        """Run health() once for each error through a router that records its arguments, then acts on
-        outcomes[attempt]: "fail" exits 1 and "hang" outlasts the one-second limit; later attempts succeed."""
+        """Run health() once for each error, or the scheduled recheck for None, through a router that records
+        its arguments, then acts on outcomes[attempt]: "fail" exits 1 and "hang" outlasts the one-second
+        limit; later attempts succeed. The clock moves a minute for each reading."""
         capture = self.root / "router.jsonl"
         router = self.root / "job-alert"
         router.write_text(
@@ -546,9 +548,12 @@ class OwnershipTests(unittest.TestCase):
         notifier.write_text("#!/bin/sh\nexit 0\n")
         notifier.chmod(0o755)
         with mock.patch.object(gate, "JOB_ALERT", router), mock.patch.object(gate, "NATIVE", str(notifier)), \
-                mock.patch.object(gate.time, "time", side_effect=[1000.0 + 60 * n for n in range(len(errors))]):
+                mock.patch.object(gate.time, "time", side_effect=(1000.0 + 60 * n for n in itertools.count())):
             for error in errors:
-                gate.health(self.root, error)
+                if error is None:
+                    gate.recheck(self.root, scheduled=True)
+                else:
+                    gate.health(self.root, error)
         calls = [json.loads(line) for line in capture.read_text().splitlines()]
         return [call[call.index("--kind") + 1] for call in calls], [call[call.index("--id") + 1] for call in calls]
 
@@ -576,6 +581,18 @@ class OwnershipTests(unittest.TestCase):
         state = json.loads((self.root / "health.json").read_text())
         self.assertFalse(state["warned"])
         self.assertFalse(state["cleanup_pending"])
+
+    def test_a_failed_clear_still_goes_out_after_a_later_outage_recovers(self):
+        # Review finding: a later outage must not drop an earlier outage's failed clear, and the scheduled
+        # recheck must keep running until that clear has gone out.
+        kinds, ids = self.run_health_through_scripted_router(
+            ["lookup failed", "", "lookup failed again", "", None], ["ok", "fail"])
+        self.assertEqual(kinds, ["failure", "recovered", "failure", "recovered", "recovered"])
+        self.assertNotEqual(ids[2], ids[0])
+        self.assertEqual(ids[3], "recovered-" + ids[2])
+        self.assertEqual(ids[4], "recovered-" + ids[0])
+        self.assertEqual(json.loads((self.root / "health.json").read_text())["pending_clears"], [])
+        self.assertEqual(json.loads((self.root / "recheck.json").read_text())["status"], "healthy")
 
     def test_router_that_cannot_start_sends_the_warning_natively_once(self):
         # route_alert's contract: a router that cannot be started falls back to the native call.

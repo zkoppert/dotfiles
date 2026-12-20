@@ -269,6 +269,8 @@ def health(root, error, *, expected=UNCONDITIONAL):
         last_error_at = checked if error else previous.get('last_error_at', previous.get('checked_at'))
         cleanup_pending = previous.get('cleanup_pending', False)
         alert_id = previous.get('alert_id', '')
+        kept = previous.get('pending_clears')
+        pending_clears = [old for old in kept if isinstance(old, str)] if isinstance(kept, list) else []
         delivery_error = cleanup_error = ''
         if error and (not warned or cleanup_pending):
             # One id for each outage, kept through warning retries: the inbox records a request id once,
@@ -277,6 +279,8 @@ def health(root, error, *, expected=UNCONDITIONAL):
             # so an error after it is a new outage with its own id and warning.
             # The random part keeps two outages that start in the same second apart.
             if cleanup_pending or not alert_id:
+                if cleanup_pending and alert_id:
+                    pending_clears.append(alert_id)
                 alert_id = f"failure-{int(checked)}-{secrets.token_hex(4)}"
                 cleanup_pending = False
             try:
@@ -299,10 +303,19 @@ def health(root, error, *, expected=UNCONDITIONAL):
             if not cleanup_pending:
                 warned = False
                 alert_id = ''
+        elif not error and pending_clears:
+            # An earlier outage's clear failed before this outage began. It goes out on a later healthy check,
+            # one for each check, so the notifier stays inside its delivery budget.
+            try:
+                if route_alert(['-remove', HEALTH_GROUP], "recovered", f"recovered-{pending_clears[0]}",
+                               "PR notification filter", RECOVERED, timeout=1) == 0:
+                    pending_clears.pop(0)
+            except (OSError, subprocess.SubprocessError) as failure:
+                cleanup_error = str(failure)
         atomic_json(path, {"error": error, "warned": warned, "checked_at": checked, 'alert_id': alert_id,
                            'last_error': last_error, 'last_error_at': last_error_at,
                            'cleanup_pending': cleanup_pending, 'cleanup_error': cleanup_error,
-                           'delivery_error': delivery_error})
+                           'pending_clears': pending_clears, 'delivery_error': delivery_error})
         return True
 
 
@@ -312,7 +325,7 @@ def recheck(root, *, scheduled=False):
     try:
         before = path.read_bytes() if path.exists() else None
         previous = json.loads(before) if before is not None else {}
-        if scheduled and not any(previous.get(key) for key in ('error', 'warned', 'cleanup_pending')):
+        if scheduled and not any(previous.get(key) for key in ('error', 'warned', 'cleanup_pending', 'pending_clears')):
             result['status'] = 'not_needed'
             atomic_json(root / 'recheck.json', result)
             return result
@@ -326,7 +339,8 @@ def recheck(root, *, scheduled=False):
         else:
             current = json.loads(path.read_bytes())
             current_error = current.get('error', '')
-            result['status'] = 'lookup_failed' if current_error else 'cleanup_pending' if current.get('cleanup_pending') else 'healthy'
+            result['status'] = ('lookup_failed' if current_error else 'cleanup_pending'
+                                if current.get('cleanup_pending') or current.get('pending_clears') else 'healthy')
             if current_error:
                 result['error'] = current_error
     except (OSError, ValueError, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError) as failure:
