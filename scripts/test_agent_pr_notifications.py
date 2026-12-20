@@ -615,11 +615,18 @@ class OwnershipTests(unittest.TestCase):
 
     def test_router_that_cannot_start_sends_the_warning_natively_once(self):
         # route_alert's contract: a router that cannot be started falls back to the native call.
+        # The stand-in notifier keeps the start attempt reachable where Homebrew's notifier is absent, as in CI.
         router = self.root / "job-alert"
         router.write_text("#!/bin/sh\nexit 0\n")
         router.chmod(0o644)
-        with mock.patch.object(gate, "JOB_ALERT", router), mock.patch.object(gate, "native", return_value=0) as notify:
+        notifier = self.root / "terminal-notifier"
+        notifier.write_text("#!/bin/sh\nexit 0\n")
+        notifier.chmod(0o755)
+        with mock.patch.object(gate, "JOB_ALERT", router), mock.patch.object(gate, "NATIVE", str(notifier)), \
+                mock.patch.object(gate.subprocess, "Popen", wraps=subprocess.Popen) as start, \
+                mock.patch.object(gate, "native", return_value=0) as notify:
             gate.health(self.root, "lookup failed")
+        self.assertEqual(start.call_args.args[0][0], str(router))
         notify.assert_called_once_with(["-title", "PR notification filter", "-message", gate.WARNING,
                                         "-group", gate.HEALTH_GROUP], timeout=1)
         self.assertTrue(json.loads((self.root / "health.json").read_text())["warned"])
