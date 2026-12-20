@@ -498,13 +498,12 @@ class OwnershipTests(unittest.TestCase):
         failure, recovered = [json.loads(line) for line in capture.read_text().splitlines()]
         self.assertEqual(failure[failure.index("--kind") + 1], "failure")
         self.assertEqual(failure[failure.index("--source") + 1], "agent-activity-health")
-        self.assertRegex(failure[failure.index("--id") + 1], r"^failure-\d+$")
+        self.assertRegex(failure[failure.index("--id") + 1], r"^failure-\d+-[0-9a-f]{8}$")
         self.assertEqual(failure[failure.index("--") + 1:][0], str(notifier))
         self.assertIn(gate.WARNING, failure)
         self.assertEqual(recovered[recovered.index("--kind") + 1], "recovered")
-        self.assertRegex(recovered[recovered.index("--id") + 1], r"^recovered-failure-\d+$")
+        self.assertEqual(recovered[recovered.index("--id") + 1], "recovered-" + failure[failure.index("--id") + 1])
         self.assertEqual(recovered[recovered.index("--") + 1:], [str(notifier), "-remove", gate.HEALTH_GROUP])
-        self.assertNotEqual(failure[failure.index("--id") + 1], recovered[recovered.index("--id") + 1])
         self.assertFalse(json.loads((self.root / "health.json").read_text())["warned"])
 
     def test_recovered_id_matches_the_failure_after_a_multi_check_outage(self):
@@ -515,8 +514,47 @@ class OwnershipTests(unittest.TestCase):
             gate.health(self.root, "lookup failed")
             gate.health(self.root, "")
         failure, recovered = [json.loads(line) for line in capture.read_text().splitlines()]
-        self.assertEqual(failure[failure.index("--id") + 1], "failure-1000")
-        self.assertEqual(recovered[recovered.index("--id") + 1], "recovered-failure-1000")
+        self.assertTrue(failure[failure.index("--id") + 1].startswith("failure-1000-"))
+        self.assertEqual(recovered[recovered.index("--id") + 1], "recovered-" + failure[failure.index("--id") + 1])
+
+    def test_two_outages_in_the_same_second_get_their_own_ids(self):
+        # Review finding: the inbox records a request id once, so a second outage in the same second was dropped.
+        capture, router, native_patch, notifier = self.install_fake_router()
+        with router, native_patch, mock.patch.object(gate.time, "time", return_value=1000.0):
+            for error in ("lookup failed", "", "lookup failed again", ""):
+                gate.health(self.root, error)
+        ids = [call[call.index("--id") + 1] for call in map(json.loads, capture.read_text().splitlines())]
+        self.assertEqual(len(ids), 4)
+        self.assertNotEqual(ids[0], ids[2])
+        self.assertEqual(ids[1], "recovered-" + ids[0])
+        self.assertEqual(ids[3], "recovered-" + ids[2])
+
+    def test_warning_retries_keep_the_outage_id_after_a_failed_or_slow_router(self):
+        # Review finding: a router can take the alert and still fail or time out, so a retry must reuse the
+        # id the inbox may already hold, and the clear must name it.
+        capture = self.root / "router.jsonl"
+        router = self.root / "job-alert"
+        router.write_text(
+            f"#!{sys.executable}\nimport json,sys,time\n"
+            f"log = open({str(capture)!r}, 'a+')\nlog.seek(0)\nattempt = len(log.readlines())\n"
+            "log.write(json.dumps(sys.argv[1:]) + '\\n')\nlog.close()\n"
+            "if attempt == 0: sys.exit(1)\n"
+            "if attempt == 1: time.sleep(5)\n")
+        router.chmod(0o755)
+        notifier = self.root / "terminal-notifier"
+        notifier.write_text("#!/bin/sh\nexit 0\n")
+        notifier.chmod(0o755)
+        with mock.patch.object(gate, "JOB_ALERT", router), mock.patch.object(gate, "NATIVE", str(notifier)), \
+                mock.patch.object(gate.time, "time", side_effect=[1000.0, 1060.0, 1120.0, 1180.0]):
+            for error in ("lookup failed", "lookup failed", "lookup failed", ""):
+                gate.health(self.root, error)
+        calls = [json.loads(line) for line in capture.read_text().splitlines()]
+        self.assertEqual([call[call.index("--kind") + 1] for call in calls], ["failure", "failure", "failure", "recovered"])
+        ids = [call[call.index("--id") + 1] for call in calls]
+        self.assertTrue(ids[0].startswith("failure-1000-"))
+        self.assertEqual(ids[1:3], [ids[0], ids[0]])
+        self.assertEqual(ids[3], "recovered-" + ids[0])
+        self.assertFalse(json.loads((self.root / "health.json").read_text())["warned"])
 
     def test_router_that_cannot_start_sends_the_warning_natively_once(self):
         # route_alert's contract: a router that cannot be started falls back to the native call.

@@ -10,6 +10,7 @@ import math
 import os
 import plistlib
 import re
+import secrets
 import shlex
 import shutil
 import stat
@@ -270,19 +271,21 @@ def health(root, error, *, expected=UNCONDITIONAL):
         alert_id = previous.get('alert_id', '')
         delivery_error = cleanup_error = ''
         if error and not warned:
+            # One id for each outage, kept until its clear is sent: the inbox records a request id once,
+            # so a retry after a router that took the alert but failed or timed out is not a second note.
+            # The random part keeps two outages that start in the same second apart.
+            if not alert_id:
+                alert_id = f"failure-{int(checked)}-{secrets.token_hex(4)}"
             try:
-                sent_id = f"failure-{int(checked)}"
                 warned = route_alert(["-title", "PR notification filter", "-message", WARNING,
-                                      "-group", HEALTH_GROUP], "failure", sent_id,
+                                      "-group", HEALTH_GROUP], "failure", alert_id,
                                      "PR notification filter", WARNING, timeout=1) == 0
-                if warned:
-                    alert_id = sent_id
             except (OSError, subprocess.SubprocessError) as failure:
                 delivery_error = str(failure)
         if not error and (warned or cleanup_pending or previous.get('error')):
             try:
-                # The clear names the failure it clears; the last error time moves on every failed check,
-                # so it would not match when an outage lasts more than one check.
+                # The clear names the outage it clears. State saved before outages had ids falls back to the
+                # last error time, which moves on every failed check and so matches only a one-check outage.
                 cleanup_pending = route_alert(['-remove', HEALTH_GROUP], "recovered",
                                               f"recovered-{alert_id}" if alert_id else f"recovered-{int(last_error_at or checked)}",
                                               "PR notification filter", RECOVERED, timeout=1) != 0
