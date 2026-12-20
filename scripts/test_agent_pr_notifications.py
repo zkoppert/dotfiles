@@ -529,32 +529,53 @@ class OwnershipTests(unittest.TestCase):
         self.assertEqual(ids[1], "recovered-" + ids[0])
         self.assertEqual(ids[3], "recovered-" + ids[2])
 
-    def test_warning_retries_keep_the_outage_id_after_a_failed_or_slow_router(self):
-        # Review finding: a router can take the alert and still fail or time out, so a retry must reuse the
-        # id the inbox may already hold, and the clear must name it.
+    def run_health_through_scripted_router(self, errors, outcomes):
+        """Run health() once for each error through a router that records its arguments, then acts on
+        outcomes[attempt]: "fail" exits 1 and "hang" outlasts the one-second limit; later attempts succeed."""
         capture = self.root / "router.jsonl"
         router = self.root / "job-alert"
         router.write_text(
             f"#!{sys.executable}\nimport json,sys,time\n"
             f"log = open({str(capture)!r}, 'a+')\nlog.seek(0)\nattempt = len(log.readlines())\n"
             "log.write(json.dumps(sys.argv[1:]) + '\\n')\nlog.close()\n"
-            "if attempt == 0: sys.exit(1)\n"
-            "if attempt == 1: time.sleep(5)\n")
+            f"outcome = {outcomes!r}[attempt] if attempt < {len(outcomes)} else 'ok'\n"
+            "if outcome == 'fail': sys.exit(1)\n"
+            "if outcome == 'hang': time.sleep(5)\n")
         router.chmod(0o755)
         notifier = self.root / "terminal-notifier"
         notifier.write_text("#!/bin/sh\nexit 0\n")
         notifier.chmod(0o755)
         with mock.patch.object(gate, "JOB_ALERT", router), mock.patch.object(gate, "NATIVE", str(notifier)), \
-                mock.patch.object(gate.time, "time", side_effect=[1000.0, 1060.0, 1120.0, 1180.0]):
-            for error in ("lookup failed", "lookup failed", "lookup failed", ""):
+                mock.patch.object(gate.time, "time", side_effect=[1000.0 + 60 * n for n in range(len(errors))]):
+            for error in errors:
                 gate.health(self.root, error)
         calls = [json.loads(line) for line in capture.read_text().splitlines()]
-        self.assertEqual([call[call.index("--kind") + 1] for call in calls], ["failure", "failure", "failure", "recovered"])
-        ids = [call[call.index("--id") + 1] for call in calls]
+        return [call[call.index("--kind") + 1] for call in calls], [call[call.index("--id") + 1] for call in calls]
+
+    def test_warning_retries_keep_the_outage_id_after_a_failed_or_slow_router(self):
+        # Review finding: a router can take the alert and still fail or time out, so a retry must reuse the
+        # id the inbox may already hold, and the clear must name it.
+        kinds, ids = self.run_health_through_scripted_router(
+            ["lookup failed", "lookup failed", "lookup failed", ""], ["fail", "hang"])
+        self.assertEqual(kinds, ["failure", "failure", "failure", "recovered"])
         self.assertTrue(ids[0].startswith("failure-1000-"))
         self.assertEqual(ids[1:3], [ids[0], ids[0]])
         self.assertEqual(ids[3], "recovered-" + ids[0])
         self.assertFalse(json.loads((self.root / "health.json").read_text())["warned"])
+
+    def test_outage_after_a_failed_clear_gets_its_own_warning_and_id(self):
+        # Review: a clear the router failed may still have removed the warning or reached the inbox, so the
+        # next outage must warn again under a new id, and a warning that then times out must be retried.
+        kinds, ids = self.run_health_through_scripted_router(
+            ["lookup failed", "", "lookup failed again", "lookup failed again", ""], ["ok", "fail", "hang"])
+        self.assertEqual(kinds, ["failure", "recovered", "failure", "failure", "recovered"])
+        self.assertEqual(ids[1], "recovered-" + ids[0])
+        self.assertNotEqual(ids[2], ids[0])
+        self.assertEqual(ids[3], ids[2])
+        self.assertEqual(ids[4], "recovered-" + ids[2])
+        state = json.loads((self.root / "health.json").read_text())
+        self.assertFalse(state["warned"])
+        self.assertFalse(state["cleanup_pending"])
 
     def test_router_that_cannot_start_sends_the_warning_natively_once(self):
         # route_alert's contract: a router that cannot be started falls back to the native call.

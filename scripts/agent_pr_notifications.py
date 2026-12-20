@@ -270,17 +270,21 @@ def health(root, error, *, expected=UNCONDITIONAL):
         cleanup_pending = previous.get('cleanup_pending', False)
         alert_id = previous.get('alert_id', '')
         delivery_error = cleanup_error = ''
-        if error and not warned:
-            # One id for each outage, kept until its clear is sent: the inbox records a request id once,
+        if error and (not warned or cleanup_pending):
+            # One id for each outage, kept through warning retries: the inbox records a request id once,
             # so a retry after a router that took the alert but failed or timed out is not a second note.
+            # A clear that failed or timed out may still have removed the warning or reached the inbox,
+            # so an error after it is a new outage with its own id and warning.
             # The random part keeps two outages that start in the same second apart.
-            if not alert_id:
+            if cleanup_pending or not alert_id:
                 alert_id = f"failure-{int(checked)}-{secrets.token_hex(4)}"
+                cleanup_pending = False
             try:
                 warned = route_alert(["-title", "PR notification filter", "-message", WARNING,
                                       "-group", HEALTH_GROUP], "failure", alert_id,
                                      "PR notification filter", WARNING, timeout=1) == 0
             except (OSError, subprocess.SubprocessError) as failure:
+                warned = False
                 delivery_error = str(failure)
         if not error and (warned or cleanup_pending or previous.get('error')):
             try:
