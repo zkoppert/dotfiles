@@ -12,6 +12,7 @@ import plistlib
 import re
 import secrets
 import shlex
+import signal
 import shutil
 import stat
 import subprocess
@@ -239,18 +240,29 @@ def route_alert(args, kind, alert_id, title, message, *, timeout):
     Without the router, or when it cannot be started, the native call runs directly.
     The router gets the native call's time limit: the notifier adapter sends this warning before the
     original PR alert, and both must fit the producer's ten-second deadline.
+    The router runs in its own process group, and a timeout stops the whole group before the health lock
+    is released. A notifier the router started cannot then remove a later outage's warning.
     The inbox records a request id once, so each outage and each clear has its own id.
     """
     router = JOB_ALERT
     if router.is_file():
         try:
-            return subprocess.run(
+            process = subprocess.Popen(
                 [str(router), "--source", "agent-activity-health", "--id", alert_id, "--kind", kind,
                  "--title", title, "--message", message, "--", str(native_path()), *args],
-                check=False, timeout=timeout,
-            ).returncode
+                start_new_session=True,
+            )
         except OSError:
-            pass
+            return native(args, timeout=timeout)
+        try:
+            return process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            raise
     return native(args, timeout=timeout)
 
 

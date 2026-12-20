@@ -626,6 +626,50 @@ class OwnershipTests(unittest.TestCase):
         self.assertFalse(health["warned"])
         self.assertIn("timed out", health["delivery_error"])
 
+    def test_a_router_timeout_also_stops_the_notifier_the_router_started(self):
+        # Review finding: job-alert runs the native call as its own child, so a notifier left running after
+        # the router's timeout could later remove a newer outage's warning. README: the warning and the
+        # original alert still fit the producer's ten-second deadline.
+        (self.root / "claims/bad.json").write_text("null")
+        started = self.root / "notifier.pid"
+        log = self.root / "native.log"
+        router = self.root / "job-alert"
+        router.write_text('#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\n"$@"\n')
+        router.chmod(0o755)
+        notifier = self.root / "terminal-notifier"
+        notifier.write_text(
+            f"#!/bin/sh\ncase \" $* \" in *\" -group \"*) echo $$ > '{started}'; exec sleep 30;; esac\n"
+            f"echo \"$*\" >> '{log}'\n")
+        notifier.chmod(0o755)
+        args = ["notifier", "-title", "Original PR alert", "-message", PR]
+        with mock.patch.object(gate, "JOB_ALERT", router), mock.patch.object(gate, "NATIVE", str(notifier)), \
+                mock.patch.object(gate, "ROOT", self.root):
+            begun = time.monotonic()
+            self.assertEqual(gate.main(args), 0)
+            elapsed = time.monotonic() - begun
+        child = int(started.read_text())
+
+        def running():
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                return False
+            return True
+
+        # The stopped notifier's parent is gone, so init reaps it a moment later; until then it still answers kill -0.
+        deadline = time.monotonic() + 5
+        while running() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        left_running = running()
+        if left_running:
+            os.kill(child, 9)
+        self.assertFalse(left_running)
+        self.assertLess(elapsed, 10)
+        self.assertEqual(log.read_text().splitlines(), [" ".join(args[1:])])
+        state = json.loads((self.root / "health.json").read_text())
+        self.assertFalse(state["warned"])
+        self.assertIn("timed out", state["delivery_error"])
+
     def test_warning_cleanup_timeout_preserves_valid_ownership_and_the_original_error(self):
         self.claim()
         gate.atomic_json(self.root / 'health.json', {'warned': True, 'error': 'previous lookup failed', 'checked_at': 1})
