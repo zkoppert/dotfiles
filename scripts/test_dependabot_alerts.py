@@ -132,7 +132,9 @@ class AlertTests(unittest.TestCase):
             with self.subTest(router=router.name), mock.patch.object(
                 alerts, "JOB_ALERT_PATH", router
             ):
+                self.run.reset_mock()
                 alerts.send_alert("Needs a look", GIST_URL)
+                self.run.assert_called_once()
                 command = self.run.call_args.args[0]
                 self.assertEqual("terminal-notifier", Path(command[0]).name)
                 self.assertEqual(

@@ -430,13 +430,16 @@ Other unresolved holds remain queued, even when the wait reason changes.
 The wrapper also reports unexpected worker exits when no failure report reached disk.
 If report storage fails, a generic private notification points to the diagnostic log without recording durable delivery.
 Receipt-directory failures use the same fallback, and helper-startup failures try another available Python interpreter.
-During an outage, each failure kind sends one fallback alert until a clean run.
+During an outage, each failure kind sends one fallback alert until the outage record clears.
 `dependabot-automerge.outage.json` beside the report records the kinds that already sent one.
 While a GitHub-unreachable fallback alert is out, the handler skips the help-gist publish.
 It skips only runs that still see network errors and return no decisions.
-The first clean run tries any gist alert that is still pending, then the recovery line.
+After a clean scan, the handler first tries any gist alert that is still pending.
+It tries the recovery line only when that run has no errors.
+A failed gist publish or alert delivery counts as an error.
 The record clears only after the recovery line is delivered.
-If that send fails, the handler logs a warning, keeps the record, and tries again on the next clean run.
+Otherwise the handler keeps the record and tries again on a later clean scan.
+A failed recovery send also logs a warning.
 The notifier uses the native Homebrew executable when available, rather than a potentially incompatible Ruby shim.
 Dry runs never send alerts. macOS notification settings and Focus mode still control presentation.
 
