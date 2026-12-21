@@ -1,4 +1,4 @@
-"""Publish private reports and send one deduplicated, clickable macOS help alert."""
+"""Publish private reports and send one deduplicated, clickable help alert."""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ from dependency_failures import REASONS
 
 LOG = logging.getLogger("dependabot-automerge")
 GROUP = "dependabot-automerge-help"
+JOB_ALERT_PATH = Path.home() / ".local/bin/job-alert"
 
 
 NETWORK_MARKERS = ("enetunreach", "timed out", "network", "could not resolve host")
@@ -386,25 +387,64 @@ def publish_gist(report: dict[str, Any], report_path: Path) -> str:
     return url
 
 
-def send_alert(message: str, destination: str = "") -> None:
+def job_alert_command(
+    native: list[str], kind: str, title: str, message: str, url: str
+) -> list[str]:
+    """Wrap a notification command in job-alert when the router is installed.
+
+    In mac mode, the router's default for a job without a route, it runs
+    ``native`` unchanged. Without an executable router the command runs
+    directly. A failed router call raises like a failed notifier call.
+    """
+    router = JOB_ALERT_PATH
+    if not os.access(router, os.X_OK):
+        return native
+    # The inbox records an id once and drops later sends that reuse it. A fresh
+    # id means a later alert is not dropped as a repeat. A retry after the
+    # router already queued the alert, through a timeout or a router error,
+    # can show it twice.
+    alert_id = uuid.uuid4().hex[:16]
+    wrapped = [
+        str(router),
+        "--source",
+        "triage-dependabot",
+        "--id",
+        alert_id,
+        "--kind",
+        kind,
+        "--title",
+        title,
+        "--message",
+        message,
+    ]
+    if url:
+        wrapped += ["--url", url]
+    return [*wrapped, "--", *native]
+
+
+def send_alert(message: str, destination: str = "", kind: str = "action") -> None:
     binary = "/opt/homebrew/bin/terminal-notifier"
     executable = binary if Path(binary).exists() else shutil.which("terminal-notifier")
     if not executable:
         raise OSError("terminal-notifier is unavailable; help alert was not delivered")
+    title = "Dependabot needs attention"
+    native = [
+        executable,
+        "-title",
+        title,
+        "-message",
+        message,
+        "-group",
+        GROUP,
+        *(["-open", destination] if destination else []),
+    ]
+    command = job_alert_command(native, kind, title, message, destination)
     subprocess.run(
-        [
-            executable,
-            "-title",
-            "Dependabot needs attention",
-            "-message",
-            message,
-            "-group",
-            GROUP,
-            *(["-open", destination] if destination else []),
-        ],
+        command,
         capture_output=True,
         text=True,
-        timeout=15,
+        # The router may call the inbox and the Mac notifier in turn.
+        timeout=15 if command is native else 90,
         check=True,
     )
 
@@ -567,7 +607,9 @@ def recover(report: dict[str, Any], report_path: Path) -> None:
     if report["errors"] or not outage_kinds(report_path):
         return
     try:
-        send_alert("Dependabot recovered. Reports are publishing again.")
+        send_alert(
+            "Dependabot recovered. Reports are publishing again.", kind="recovered"
+        )
         outage_path(report_path).unlink(missing_ok=True)
     except (OSError, ValueError, subprocess.SubprocessError):
         LOG.warning("Unable to send the recovery alert; it will retry next run")
