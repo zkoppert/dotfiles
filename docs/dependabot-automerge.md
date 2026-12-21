@@ -19,7 +19,7 @@ Missing, invalid, or empty scope stops processing.
 - Stable patch, minor, and major upgrades use the same checks, without a coverage-setting threshold.
 - At least one check must succeed, and all reported checks must pass or have a neutral or skipped conclusion.
 - Pending, missing, or failed checks prevent approval.
-- Human comments and reviews, unknown versions (except same-tag Docker digest refreshes under the Docker digest rule and commit-id Action titles, which the review judges), prereleases, and existing deferred auto-merge prevent action.
+- Human comments and reviews, unknown versions (except Docker digest refreshes under the Docker digest rule and commit-id Action titles, which the review judges), prereleases, and existing deferred auto-merge prevent action.
 - Your manual comments and reviews also stop automation; only marked machine-generated activity is exempt.
 - The existing dependency exclusion still applies.
 - The runner requests a Dependabot rebase once for each head revision that needs one.
@@ -94,7 +94,9 @@ Each Action collection permits at most 400 uncached evidence requests and 200 ch
 Automatic large-change review is not enabled. A checksum, filename or generated-file label never substitutes for source review.
 
 The one exception is the Docker digest rule, which has no source to review because the dependency graph shows no change.
-A PR qualifies only when its title keeps the same tag on both sides and every changed file is a modified `Dockerfile` with a complete patch.
+A PR qualifies only when its title has one of Dependabot's two digest-refresh shapes and every changed file is a modified `Dockerfile` with a complete patch.
+The title names an image with no registry or namespace. Both sides keep the same tag (`Bump python from 3.15.2-slim to 3.15.2-slim`), or both give the start of a digest in backticks (`` chore(deps): bump python from `65a65fc` to `08a4c22` ``). A conventional-commit prefix is optional.
+The title must describe every patch: the same image, and the same tag or digests that start with the title's ids.
 Each patch must replace exactly one `FROM image:tag@sha256:...` line with the same line and a different digest.
 Docker Hub's official library must serve the image, the tag must be a stable release, and the new digest must equal the registry's digest for that tag.
 The registry answer is checked against the hash of the manifest bytes it returns.
