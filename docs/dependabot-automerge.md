@@ -438,6 +438,7 @@ Dry runs never send alerts. macOS notification settings and Focus mode still con
 
 ### Route alerts through job-alert
 When `~/.local/bin/job-alert` is installed and executable, each alert goes through that local router.
+This repository doesn't install the router.
 The router uses the route for the `triage-dependabot` job: Mac banners, an inbox, or both.
 A job without a route stays in mac mode.
 In mac mode, the router runs the same `terminal-notifier` call that the handler builds.
@@ -445,7 +446,8 @@ Without an executable router, the handler runs that notifier call directly.
 The handler builds the notifier call first, so every route needs `terminal-notifier` installed.
 A failed router call counts as a failed delivery.
 A failed delivery stays eligible for retry while the problem still applies.
-A router that fails before it starts the notifier shows no banner for that attempt.
+A router that fails before it starts the notifier shows nothing for that attempt.
+A routed gist alert passes its secret gist link to the router, and an inbox note carries that link.
 The recovery line goes as a `recovered` alert. Every other alert goes as an `action` alert.
 Each send uses a fresh request id, because the inbox drops a later send that reuses an id.
 A retry after the router already queued an alert, through a timeout or a router error, can show it twice.

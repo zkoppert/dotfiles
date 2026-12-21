@@ -27,7 +27,7 @@ Each kind sends one alert until a clean run sends one recovery line and clears t
 While a GitHub-unreachable fallback alert is out, the handler skips the help-gist publish.
 Each alert, including the recovery line, goes through the local `job-alert` router when it is installed.
 The [operating guide](../../../docs/dependabot-automerge.md#route-alerts-through-job-alert) describes the routes and the Mac fallback.
-It removes all internal receipts when the invocation ends.
+The wrapper removes all internal receipts when the invocation ends.
 A standard-library helper can report startup failures before third-party Python packages become available.
 The reviewer invokes `/opt/homebrew/bin/copilot` with a fixed system tool path, not the parent's executable search path.
 All model tools are disabled, and untrusted dependency code never executes locally.
