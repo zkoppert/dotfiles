@@ -456,9 +456,11 @@ It creates a missing folder owner-only and writes the file owner-only.
 Commit only synthetic fixtures, such as the ones in `scripts/test_dependabot_replay.py`.
 
 `record` reads GitHub through the write-blocked preview transport, and it repeats a read when the decision repeats it.
+It refuses any write, to GitHub or to PyPI and Docker Hub, and then writes no file.
 It writes no file when any read fails or changes between two asks.
 It keeps the raw PyPI and Docker Hub responses, not the results of their checks, so `replay` runs the current PyPI and digest checks on the same bytes.
-It drops the anonymous Docker Hub pull token, and it keeps only the login from your GitHub profile.
+It drops the anonymous Docker Hub pull token, and it writes no file when the token response has none.
+It keeps only the login from your GitHub profile.
 It checks the output folder before the first GitHub read and writes through that open folder, so a path changed in the meantime can't move the file.
 It refuses an output that is a link or anything other than a regular file.
 

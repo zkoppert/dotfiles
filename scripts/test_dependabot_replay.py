@@ -78,14 +78,18 @@ class HubResponse(io.BytesIO):
 class Internet:
     """Answer Docker Hub and PyPI requests as those services do, and list them."""
 
-    def __init__(self, manifest=MANIFEST, header=None):
+    def __init__(self, manifest=MANIFEST, header=None, token=True):
         self.manifest = manifest
         self.header = header or "sha256:" + hashlib.sha256(manifest).hexdigest()
+        self.token = token
         self.urls = []
 
     def __call__(self, request, timeout):
         url = getattr(request, "full_url", request)
         self.urls.append(url)
+        if url == TOKEN_URL and not self.token:
+            outage = {"errors": [{"code": "UNAVAILABLE", "message": "try again"}]}
+            return HubResponse(json.dumps(outage).encode(), url)
         if url == TOKEN_URL:
             # Each token request returns a new token and issue time.
             token = {
@@ -562,6 +566,36 @@ class ReplayTests(unittest.TestCase):
 
         self.assertEqual("error", run.result["action"])
         self.assertIn("recording is incomplete", " ".join(replay.violations(run)))
+
+    def test_http_writes_are_refused_by_record_and_replay(self):
+        # Bug: both HTTP transports sent or served every request as a GET.
+        internet = Internet()
+        live = replay.RecordingClient(object(), internet)
+        offline = replay.ReplayClient({})
+
+        with self.assertRaisesRegex(AutomationError, "refuses HTTP writes"):
+            live.fetch(replay.urllib.request.Request(PYPI_URL, data=b"{}"), timeout=30)
+        with self.assertRaisesRegex(AutomationError, "refuses HTTP writes"):
+            offline.fetch(PYPI_URL, b"{}", timeout=30)
+
+        self.assertEqual([], internet.urls)
+        self.assertEqual([f"write attempted: POST {PYPI_URL}"], live.problems)
+        self.assertEqual([("POST", PYPI_URL)], offline.refused_writes)
+        run = replay.Replay(
+            {"action": "hold", "dry_run": True, "sha": "x"},
+            offline,
+            replay.StubModel(),
+        )
+        self.assertIn("attempted writes", replay.violations(run)[0])
+
+    def test_token_response_without_a_token_publishes_no_snapshot(self):
+        # Bug: the response was saved as a stand-in token, so replay asked for a
+        # manifest the live lookup never read.
+        with self.assertRaisesRegex(
+            replay.SnapshotError,
+            f"read failed: GET {re.escape(TOKEN_URL)}: no pull token",
+        ):
+            docker_recording(internet=Internet(token=False))
 
     def test_recording_rejects_writes_and_a_moving_snapshot(self):
         class Moving:

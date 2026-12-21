@@ -77,13 +77,26 @@ def _first_line(error: Exception) -> str:
     return (str(error).splitlines() or [type(error).__name__])[0]
 
 
-def _http_key(request: Any) -> tuple[str, str]:
-    """The URL of an urlopen request and its recording key, Accept included."""
+def _http_key(request: Any, data: Any = None) -> tuple[str, str, str]:
+    """The method and URL of an urlopen call and its key, Accept included."""
     url = getattr(request, "full_url", request)
+    method = "GET" if data is None else "POST"
     accept = ""
     if isinstance(request, urllib.request.Request):
         accept = request.get_header("Accept") or ""
-    return url, _key(f"GET {url}", accept)
+        method = request.get_method() if data is None else "POST"
+    return method, url, _key(f"GET {url}", accept)
+
+
+def _redacted_token(body: bytes) -> bytes | None:
+    """The token response with its pull token replaced, or None without one."""
+    try:
+        value = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(value, dict) or not isinstance(value.get("token"), str):
+        return None
+    return REDACTED_TOKEN
 
 
 class Response(io.BytesIO):
@@ -124,9 +137,12 @@ class RecordingClient(GitHub):
         self.reads[key] = copy.deepcopy(value)
         return True
 
-    def fetch(self, request: Any, timeout: float = 30) -> Response:
+    def fetch(self, request: Any, data: Any = None, timeout: float = 30) -> Response:
         """Open a PyPI or Docker Hub URL and keep its raw response."""
-        url, key = _http_key(request)
+        method, url, key = _http_key(request, data)
+        if method != "GET":
+            self.problems.append(f"write attempted: {method} {url}")
+            raise AutomationError("recording transport refuses HTTP writes")
         try:
             with self.live_fetch(request, timeout=timeout) as response:
                 body = response.read(MAX_RECORDED_BODY + 1)
@@ -142,7 +158,14 @@ class RecordingClient(GitHub):
         if len(body) > MAX_RECORDED_BODY:
             self.problems.append(f"response too large to record: GET {url}")
             raise AutomationError(f"response too large to record: {url}")
-        kept = REDACTED_TOKEN if urlparse(url).hostname == TOKEN_HOST else body
+        kept = body
+        if urlparse(url).hostname == TOKEN_HOST:
+            kept = _redacted_token(body)
+            if kept is None:
+                # Saving a stand-in token here would replay as a token the live
+                # lookup never had, so this read can't be recorded.
+                self.problems.append(f"read failed: GET {url}: no pull token")
+                raise AutomationError(f"token response has no pull token: {url}")
         self._remember(
             key,
             f"GET {url}",
@@ -191,8 +214,11 @@ class ReplayClient(GitHub):
             raise AutomationError(f"replay has no recording for GET {path}")
         return copy.deepcopy(self.reads[key])
 
-    def fetch(self, request: Any, timeout: float = 30) -> Response:
-        url, key = _http_key(request)
+    def fetch(self, request: Any, data: Any = None, timeout: float = 30) -> Response:
+        method, url, key = _http_key(request, data)
+        if method != "GET":
+            self.refused_writes.append((method, url))
+            raise AutomationError("replay transport refuses HTTP writes")
         if key not in self.reads:
             self.missing_reads.append(f"GET {url}")
             raise AutomationError(f"replay has no recording for GET {url}")
