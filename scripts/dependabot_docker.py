@@ -16,6 +16,15 @@ from typing import Any, Callable
 from dependency_failures import ReviewBlocked
 
 MAX_FILES = 5
+# Dependabot names a digest-only refresh either by the kept tag on both sides or by
+# the first characters of the old and new digests in backticks, as in
+# "chore(deps): bump python from `65a65fc` to `08a4c22`". A conventional-commit
+# prefix may precede either shape.
+TITLE = re.compile(
+    r"(?:[a-z]+(?:\([^)]*\))?!?: )?(?i:bump) (?P<image>[a-z0-9][a-z0-9._-]*) "
+    r"from (?P<old>\S+) to (?P<new>\S+)"
+)
+DIGEST_ID = re.compile(r"`(?P<id>[a-f0-9]{7,64})`")
 # One unqualified image name is Docker Hub's library/ namespace: the official images.
 FROM = re.compile(
     r"(?P<head>FROM\s+(?:--platform=\S+\s+)?)(?P<image>[a-z0-9][a-z0-9._-]*)"
@@ -45,15 +54,33 @@ def _line(text: str) -> re.Match[str] | None:
     return FROM.fullmatch(text)
 
 
-def is_candidate(pr: dict[str, Any]) -> bool:
-    """Title screen: the same tag on both sides; the patch decides the rule applies."""
-    match = re.fullmatch(
-        r"Bump [a-z0-9][a-z0-9._-]* from (\S+) to (\S+)", pr.get("title") or ""
-    )
+def _title(pr: dict[str, Any]) -> dict[str, Any] | None:
+    """Parse a digest-refresh title into its image and either its tag or digest ids."""
+    match = TITLE.fullmatch(pr.get("title") or "")
     if match is None:
+        return None
+    old, new = (re.sub(r"@sha256:[a-f0-9]+$", "", match[key]) for key in ("old", "new"))
+    ids = [DIGEST_ID.fullmatch(side) for side in (old, new)]
+    if ids[0] and ids[1]:
+        pair = (ids[0]["id"], ids[1]["id"])
+        return {"image": match["image"], "tag": None, "ids": pair}
+    if old == new:
+        return {"image": match["image"], "tag": old, "ids": None}
+    return None
+
+
+def is_candidate(pr: dict[str, Any]) -> bool:
+    """Title screen only: the patch and the registry decide whether the rule applies."""
+    return _title(pr) is not None
+
+
+def _describes(title: dict[str, Any], image: str, tag: str, old: str, new: str) -> bool:
+    """Whether the title names this patch's image and its tag or digest prefixes."""
+    if image != title["image"]:
         return False
-    old, new = (re.sub(r"@sha256:[a-f0-9]+$", "", side) for side in match.groups())
-    return old == new
+    if title["ids"] is None:
+        return tag == title["tag"]
+    return old.startswith(title["ids"][0]) and new.startswith(title["ids"][1])
 
 
 def digest_pair(patch: str) -> tuple[str, str, str, str]:
@@ -90,7 +117,8 @@ def verify(
     client: Any, repo: str, pr: dict[str, Any], registry: Registry
 ) -> dict[str, Any]:
     """Return evidence for an allowed digest refresh, or raise ReviewBlocked."""
-    if not is_candidate(pr):
+    title = _title(pr)
+    if title is None:
         _blocked("PR is not a Docker image refresh")
     if pr.get("changed_files") not in range(1, MAX_FILES + 1):
         _blocked("Docker refresh changes an unexpected number of files")
@@ -118,6 +146,8 @@ def verify(
         ):
             _blocked("Docker refresh touches a file other than a Dockerfile patch")
         image, tag, old, new = digest_pair(patch)
+        if not _describes(title, image, tag, old, new):
+            _blocked("Docker title does not match the patch")
         if registry(image, tag) != f"sha256:{new}":
             _blocked("new digest does not match the official registry")
         updates.append(
