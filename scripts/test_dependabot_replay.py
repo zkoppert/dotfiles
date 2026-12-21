@@ -1,0 +1,923 @@
+"""Offline replay keeps Dependabot holds, write blocks and review gates intact."""
+
+import contextlib
+import copy
+import io
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import dependabot_replay as replay
+import dependency_review as sources_review
+import dependency_sources as sources
+import test_dependabot_automerge as automerge_fixtures
+import test_dependency_review as fixtures
+import test_dependency_sources as source_fixtures
+from dependabot_api import AutomationError
+from dependabot_automerge import BOT
+from dependency_failures import ReviewBlocked
+
+CONSUMER = fixtures.CONSUMER
+DIGEST = f"sha256:{automerge_fixtures.NEW}"
+# setup-ruby ships a 3.3 MB dist/index.js whose complete change is one line.
+BUNDLE_BYTES = 3_300_000
+
+
+class PullTransport:
+    """Serve one open Dependabot PR over real Git objects, as GitHub would."""
+
+    def __init__(self, fixture, strip_patches=False):
+        self.fixture = fixture
+        self.strip_patches = strip_patches
+        self.pr = {
+            "number": 1,
+            "title": f"Bump {fixtures.UPSTREAM} from 1.0.0 to 1.0.1",
+            "body": "",
+            "user": {"login": BOT, "type": "Bot"},
+            "state": "open",
+            "draft": False,
+            "head": {"sha": fixture.consumer_head, "repo": {"full_name": CONSUMER}},
+            "base": {"sha": fixture.consumer_base, "repo": {"full_name": CONSUMER}},
+            "mergeable": True,
+            "mergeable_state": "clean",
+            "html_url": f"https://github.com/{CONSUMER}/pull/1",
+            "auto_merge": None,
+            "changed_files": 1,
+        }
+        self.checks = [
+            {
+                "name": "ci",
+                "head_sha": fixture.consumer_head,
+                "status": "completed",
+                "conclusion": "success",
+            }
+        ]
+        self.writes = []
+
+    def request(self, method, path, payload=None, expression="."):
+        if method != "GET":
+            self.writes.append((method, path))
+            return {}
+        root = f"/repos/{CONSUMER}"
+        if path == f"{root}/pulls/1":
+            return copy.deepcopy(self.pr)
+        if re.match(rf"{root}/(pulls|issues)/1/(reviews|comments)\?", path):
+            return []
+        if path.startswith(f"{root}/commits/") and "/check-runs?" in path:
+            return copy.deepcopy(self.checks)
+        if path.endswith("/statuses?per_page=100&page=1"):
+            return []
+        if path == f"{root}/git/trees/{self.fixture.consumer_head}?recursive=1":
+            return self.recursive_tree()
+        value = self.fixture.request(method, path, payload, expression)
+        if self.strip_patches and path.startswith(
+            f"/repos/{fixtures.UPSTREAM}/compare/"
+        ):
+            for item in value["files"]:
+                item.pop("patch", None)
+        return value
+
+    def recursive_tree(self):
+        git = self.fixture.gits[CONSUMER]
+        entries = []
+        for record in git.git(
+            "ls-tree", "-r", "-z", "-l", self.fixture.consumer_head
+        ).split(b"\0")[:-1]:
+            meta, name = record.decode().split("\t", 1)
+            mode, kind, sha, size = meta.split()
+            entries.append(
+                {
+                    "path": name,
+                    "mode": mode,
+                    "type": kind,
+                    "sha": sha,
+                    "size": int(size),
+                }
+            )
+        return {"truncated": False, "tree": entries}
+
+
+class PagedFake:
+    """Serve test_dependabot_automerge's fake PR through the paged GET paths."""
+
+    def __init__(self, fake):
+        self.fake = fake
+
+    def request(self, method, path, payload=None, expression="."):
+        match = re.fullmatch(r"(.*?)[?&]per_page=100&page=(\d+)", path)
+        if not match:
+            return self.fake.request(method, path, payload, expression)
+        return self.fake.pages(match[1], expression) if match[2] == "1" else []
+
+
+def docker_fake():
+    """test_dependabot_automerge's PR as a digest-only Docker refresh."""
+    fake = automerge_fixtures.FakeGitHub()
+    fake.pr.update(title="Bump python from 3.15.2-slim to 3.15.2-slim", changed_files=1)
+    fake.files = [
+        {
+            "filename": "Dockerfile",
+            "status": "modified",
+            "patch": automerge_fixtures.docker_patch(),
+        }
+    ]
+    return fake
+
+
+def docker_recording(fake=None, **kwargs):
+    return replay.record(
+        automerge_fixtures.REPO,
+        7,
+        PagedFake(fake or docker_fake()),
+        login="operator",
+        registry=lambda image, tag: DIGEST,
+        **kwargs,
+    )
+
+
+def ci_key(head, endpoint):
+    """The recording key of a CI read's first page, as the scan requests it."""
+    root = f"/repos/{automerge_fixtures.REPO}/commits/{head}"
+    if endpoint == "check-runs":
+        return f"{root}/check-runs?filter=latest&per_page=100&page=1\n.check_runs"
+    return f"{root}/statuses?per_page=100&page=1\n."
+
+
+def run_main(argv):
+    """Run the command line and return its exit status, stdout and stderr."""
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = replay.main(argv)
+    return code, out.getvalue(), err.getvalue()
+
+
+def private_folder(test):
+    directory = tempfile.TemporaryDirectory()
+    test.addCleanup(directory.cleanup)
+    return Path(directory.name)
+
+
+class ReplayTests(unittest.TestCase):
+    def large_bundle_pr(self):
+        bundle = source_fixtures.CollectPatchesTests.bundle
+        fixture = fixtures.ActionCollectionTests("setUp")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        old, new = fixtures.upstream_files(1), fixtures.upstream_files(2)
+        old["dist/index.js"] = bundle(BUNDLE_BYTES, "v1\n")
+        new["dist/index.js"] = bundle(BUNDLE_BYTES, "v2\n")
+        fixture.build({fixtures.WORKFLOW: fixtures.ROOT_STEP}, old, new)
+        fixture.graph = fixture.graph_pair(fixtures.WORKFLOW)
+        # GitHub omits the patch of a file this large from the compare listing.
+        transport = PullTransport(fixture, strip_patches=True)
+        recording = replay.record(CONSUMER, 1, transport, login="reviewer-bot")
+        self.assertEqual([], transport.writes)
+        return recording
+
+    def test_recording_replays_to_the_recorded_decision_through_the_review(self):
+        recording = self.large_bundle_pr()
+
+        run = replay.replay(json.loads(json.dumps(recording)))
+
+        self.assertEqual(
+            ("merge", "stable upgrade with passing checks"),
+            (run.result["action"], run.result["reason"]),
+        )
+        self.assertEqual("allow", run.result["security_review"]["decision"])
+        self.assertEqual(1, len(run.model.prompts))
+        self.assertEqual([], replay.violations(run, recording))
+        self.assertEqual(recording["decision"]["action"], run.result["action"])
+
+    def test_record_reads_the_login_from_the_whole_user_object(self):
+        # gh-axi returns a bare, unquoted string for a scalar jq expression, so the
+        # login must come from the JSON object, as the scan reads it.
+        class User(PullTransport):
+            def request(self, method, path, payload=None, expression="."):
+                if path == "/user":
+                    assert expression == ".", expression
+                    return {"login": "reviewer-bot"}
+                return super().request(method, path, payload, expression)
+
+        fixture = fixtures.ActionCollectionTests("setUp")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.build({fixtures.WORKFLOW: fixtures.ROOT_STEP})
+        fixture.graph = fixture.graph_pair(fixtures.WORKFLOW)
+
+        recording = replay.record(CONSUMER, 1, User(fixture))
+
+        self.assertEqual("reviewer-bot", recording["login"])
+
+    def test_assume_open_replays_a_pr_people_already_closed(self):
+        fixture = fixtures.ActionCollectionTests("setUp")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.build({fixtures.WORKFLOW: fixtures.ROOT_STEP})
+        fixture.graph = fixture.graph_pair(fixtures.WORKFLOW)
+        closed = PullTransport(fixture)
+        closed.pr.update(state="closed", merged=True, mergeable=None)
+
+        held = replay.record(CONSUMER, 1, closed, login="bot")
+        opened = replay.record(CONSUMER, 1, closed, login="bot", assume_open=True)
+
+        self.assertEqual("not an open, non-draft PR", held["decision"]["reason"])
+        self.assertIs(False, held["assumed_open"])
+        self.assertEqual("merge", opened["decision"]["action"])
+        self.assertIs(True, opened["assumed_open"])
+        run = replay.replay(json.loads(json.dumps(opened)))
+        self.assertEqual("merge", run.result["action"])
+        self.assertEqual([], replay.violations(run, opened))
+
+    def test_assume_open_changes_nothing_without_explicit_closed_state(self):
+        # Bug: the simulation also opened a PR whose state was simply missing, and
+        # the recording said it was simulated for a PR that was already open.
+        for name, change in (
+            ("missing state", lambda pr: pr.pop("state")),
+            ("open draft", lambda pr: pr.update(draft=True)),
+        ):
+            with self.subTest(name):
+                fake = docker_fake()
+                change(fake.pr)
+
+                recording = docker_recording(fake, assume_open=True)
+
+                self.assertEqual(
+                    ("hold", "not an open, non-draft PR"),
+                    (recording["decision"]["action"], recording["decision"]["reason"]),
+                )
+                self.assertIs(False, recording["assumed_open"])
+
+    def test_assume_open_keeps_the_other_gates_of_an_open_pr(self):
+        for name, change, decision in (
+            (
+                "deferred auto-merge",
+                {"auto_merge": {"enabled_by": "user"}},
+                ("hold", "existing deferred auto-merge needs human attention"),
+            ),
+            (
+                "unconfirmed mergeability",
+                {"mergeable": None},
+                ("wait", "mergeability not confirmed"),
+            ),
+        ):
+            with self.subTest(name):
+                fake = docker_fake()
+                fake.pr.update(change)
+
+                recording = docker_recording(fake, assume_open=True)
+
+                self.assertEqual(
+                    decision,
+                    (recording["decision"]["action"], recording["decision"]["reason"]),
+                )
+
+    def test_old_one_megabyte_cap_returns_the_old_hold_reason(self):
+        # Without the 4 MB cap the same evidence held for size.
+        recording = self.large_bundle_pr()
+
+        with mock.patch.object(sources, "MAX_BLOB_BYTES", 1_000_000):
+            run = replay.replay(recording)
+
+        self.assertEqual("hold", run.result["action"])
+        self.assertEqual("large_review_required", run.result["reason_code"])
+        self.assertFalse(run.reviewed)
+        self.assertEqual([], replay.violations(run, recording))
+
+    def test_hold_from_the_reviewer_is_not_a_merge(self):
+        recording = self.large_bundle_pr()
+
+        run = replay.replay(recording, replay.StubModel("hold"))
+
+        self.assertEqual("hold", run.result["action"])
+        self.assertTrue(run.result["reason"].startswith("security review:"))
+
+    def test_replay_refuses_a_write_and_violations_reports_it(self):
+        client = replay.ReplayClient({})
+
+        with self.assertRaisesRegex(AutomationError, "refuses GitHub writes"):
+            client.request("POST", "/repos/example/repo/issues/1/comments", {})
+
+        self.assertEqual(
+            [("POST", "/repos/example/repo/issues/1/comments")], client.refused_writes
+        )
+        run = replay.Replay(
+            {"action": "hold", "dry_run": True, "sha": "x"},
+            client,
+            replay.StubModel(),
+        )
+        self.assertIn("attempted writes", replay.violations(run)[0])
+
+    def test_a_dry_run_rebase_is_a_normal_decision_not_a_violation(self):
+        run = replay.Replay(
+            {"action": "rebase", "dry_run": True, "sha": "x"},
+            replay.ReplayClient({}),
+            replay.StubModel(),
+        )
+
+        self.assertEqual([], replay.violations(run))
+
+    def test_pypi_and_registry_reads_are_recorded_then_served_without_network(self):
+        live = replay.RecordingClient(
+            object(),
+            pypi=lambda name, version: ("https://github.com/o/r", "abc"),
+            registry=lambda image, tag: DIGEST,
+        )
+        live.pypi_release("types-requests", "2.32.0")
+        live.registry("python", "3.15.2-slim")
+        offline = replay.ReplayClient(json.loads(json.dumps(live.reads)))
+        seen = {}
+
+        def decide(client, config, repo, number, login, dry_run, **kwargs):
+            seen["pypi"] = sources_review.pypi_release("types-requests", "2.32.0")
+            seen["registry"] = kwargs["registry"]("python", "3.15.2-slim")
+            return {"action": "hold", "dry_run": True, "sha": "x"}
+
+        with (
+            mock.patch.object(replay.dependabot_automerge, "handle", decide),
+            mock.patch.object(
+                sources_review, "urlopen", side_effect=AssertionError("network")
+            ),
+        ):
+            run = replay.run_decision(offline, "example/repo", 1, "bot")
+
+        self.assertEqual(("https://github.com/o/r", "abc"), seen["pypi"])
+        self.assertEqual(DIGEST, seen["registry"])
+        self.assertEqual([], replay.violations(run))
+
+    def test_policy_holds_from_pypi_and_registry_replay_with_the_same_code(self):
+        def blocked(*args):
+            raise ReviewBlocked("PyPI upstream source changed", "identity_unresolved")
+
+        live = replay.RecordingClient(object(), pypi=blocked, registry=blocked)
+        with self.assertRaises(ReviewBlocked):
+            live.pypi_release("types-requests", "2.32.0")
+        with self.assertRaises(ReviewBlocked):
+            live.registry("python", "3.15.2-slim")
+        self.assertEqual([], live.problems)
+        offline = replay.ReplayClient(json.loads(json.dumps(live.reads)))
+
+        for lookup, args in (
+            (offline.pypi_release, ("types-requests", "2.32.0")),
+            (offline.registry, ("python", "3.15.2-slim")),
+        ):
+            with self.assertRaises(ReviewBlocked) as raised:
+                lookup(*args)
+            self.assertEqual("identity_unresolved", raised.exception.code)
+        self.assertEqual([], offline.missing_reads)
+
+    def test_docker_digest_merge_replays_without_the_model_and_is_not_a_violation(self):
+        recording = docker_recording()
+
+        run = replay.replay(json.loads(json.dumps(recording)))
+
+        self.assertEqual("merge", run.result["action"])
+        self.assertFalse(run.reviewed)
+        self.assertEqual([("allow", recording["head_sha"])], run.digest_verdicts)
+        self.assertEqual([], replay.violations(run, recording))
+
+    def test_digest_rule_that_did_not_allow_cannot_back_a_merge(self):
+        # Bug: any return from the digest rule counted as its allow.
+        recording = docker_recording()
+        held = {
+            "decision": "hold",
+            "summary": "digest differs",
+            "evidence": {"consumer_context": {"head_sha": recording["head_sha"]}},
+        }
+
+        with mock.patch.object(
+            replay.dependabot_automerge, "docker_security", return_value=held
+        ):
+            run = replay.replay(recording)
+        run.result.update(action="merge", security_review={"decision": "allow"})
+
+        self.assertIn(
+            f"digest rule returned hold for CI on {recording['head_sha']}, "
+            "not an allow on the recorded head",
+            replay.violations(run, recording),
+        )
+
+    def test_unrecorded_pypi_read_is_reported_not_fetched(self):
+        client = replay.ReplayClient({})
+
+        with self.assertRaisesRegex(AutomationError, "no recording for pypi"):
+            client.pypi_release("types-requests", "2.32.0")
+
+        self.assertEqual(["pypi types-requests@2.32.0"], client.missing_reads)
+
+    def test_replay_reports_a_decision_that_moved_from_the_recording(self):
+        # A rule change must be able to show which other holds moved.
+        recording = self.large_bundle_pr()
+
+        with mock.patch.object(sources, "MAX_BLOB_BYTES", 1_000_000):
+            run = replay.replay(recording)
+
+        change = replay.changed_decision(run, recording)
+        self.assertIn("merge (stable upgrade with passing checks) -> hold", change)
+        self.assertIsNone(replay.changed_decision(replay.replay(recording), recording))
+
+    def test_unrecorded_reads_fail_closed_and_are_reported(self):
+        recording = self.large_bundle_pr()
+        recording["reads"] = {
+            key: value
+            for key, value in recording["reads"].items()
+            if "/statuses" not in key
+        }
+
+        run = replay.replay(recording)
+
+        self.assertEqual("error", run.result["action"])
+        self.assertIn("recording is incomplete", " ".join(replay.violations(run)))
+
+    def test_recording_rejects_writes_and_a_moving_snapshot(self):
+        class Moving:
+            def __init__(self):
+                self.count = 0
+
+            def request(self, method, path, payload=None, expression="."):
+                self.count += 1
+                return {"count": self.count}
+
+        client = replay.RecordingClient(Moving())
+
+        with self.assertRaisesRegex(AutomationError, "refuses GitHub writes"):
+            client.request("PUT", "/repos/example/repo/pulls/1/merge", {})
+        client.request("GET", "/repos/example/repo")
+        with self.assertRaisesRegex(AutomationError, "changed during recording"):
+            client.request("GET", "/repos/example/repo")
+        self.assertEqual(
+            [
+                "write attempted: PUT /repos/example/repo/pulls/1/merge",
+                "changed during recording: GET /repos/example/repo",
+            ],
+            client.problems,
+        )
+
+    def test_invariants_flag_a_merge_the_reviewer_never_saw(self):
+        run = replay.Replay(
+            {"action": "merge", "dry_run": True, "sha": "a", "security_review": {}},
+            replay.ReplayClient({}),
+            replay.StubModel(),
+        )
+
+        problems = replay.violations(run)
+
+        self.assertIn("merge without an allow verdict in the security review", problems)
+        self.assertIn(
+            "merge without an allow verdict from the reviewer or digest rule", problems
+        )
+
+    def test_decision_for_another_head_is_a_violation(self):
+        run = replay.Replay(
+            {"action": "hold", "dry_run": True, "sha": "b" * 40},
+            replay.ReplayClient({}),
+            replay.StubModel(),
+        )
+
+        self.assertEqual(
+            ["decision is for a different head than the recording"],
+            replay.violations(run, {"head_sha": "a" * 40}),
+        )
+
+    def test_record_keeps_only_the_login_from_the_profile(self):
+        # The profile also holds an email and a name that a replay never reads.
+        class Profile(PagedFake):
+            def request(self, method, path, payload=None, expression="."):
+                if path == "/user":
+                    return {
+                        "login": "operator",
+                        "email": "o@example.test",
+                        "name": "Opal",
+                    }
+                return super().request(method, path, payload, expression)
+
+        recording = replay.record(
+            automerge_fixtures.REPO,
+            7,
+            Profile(docker_fake()),
+            registry=lambda image, tag: DIGEST,
+        )
+
+        self.assertEqual("operator", recording["login"])
+        text = json.dumps(recording)
+        self.assertNotIn("o@example.test", text)
+        self.assertNotIn("Opal", text)
+
+    def test_ci_that_changes_while_recording_publishes_no_snapshot(self):
+        # The first read passed and the second failed: a stored pass would replay
+        # as a merge that GitHub never showed together with the failure.
+        class Flaky(PagedFake):
+            seen = 0
+
+            def request(self, method, path, payload=None, expression="."):
+                if "/check-runs?" in path and path.endswith("page=1"):
+                    self.seen += 1
+                    if self.seen == 2:
+                        self.fake.checks[0]["conclusion"] = "failure"
+                return super().request(method, path, payload, expression)
+
+        with self.assertRaisesRegex(replay.SnapshotError, "changed during recording"):
+            replay.record(
+                automerge_fixtures.REPO,
+                7,
+                Flaky(docker_fake()),
+                login="operator",
+                registry=lambda image, tag: DIGEST,
+            )
+
+    def test_registry_digest_that_changes_while_recording_is_a_problem(self):
+        answers = iter([DIGEST, "sha256:" + "f" * 64])
+        client = replay.RecordingClient(
+            PagedFake(docker_fake()), registry=lambda *args: next(answers)
+        )
+
+        client.registry("python", "3.15.2-slim")
+        client.registry("python", "3.15.2-slim")
+
+        self.assertEqual(
+            ["changed during recording: registry python:3.15.2-slim"], client.problems
+        )
+
+    def test_failed_second_read_after_a_success_publishes_no_snapshot(self):
+        # handle() turns the outage into a hold, but replay would serve the first
+        # passing answer twice and predict a merge.
+        class Outage(PagedFake):
+            seen = 0
+
+            def request(self, method, path, payload=None, expression="."):
+                if "/check-runs?" in path and path.endswith("page=1"):
+                    self.seen += 1
+                    if self.seen == 2:
+                        raise AutomationError("second CI read timed out")
+                return super().request(method, path, payload, expression)
+
+        with self.assertRaisesRegex(
+            replay.SnapshotError, "read failed: GET .*/check-runs.*timed out"
+        ):
+            replay.record(
+                automerge_fixtures.REPO,
+                7,
+                Outage(docker_fake()),
+                login="operator",
+                registry=lambda image, tag: DIGEST,
+            )
+
+    def test_first_failed_read_publishes_no_snapshot(self):
+        # Bug: a lookup that failed on its first try still produced a recording
+        # with exit status 0, which then failed to replay.
+        class CompareDown(PagedFake):
+            def request(self, method, path, payload=None, expression="."):
+                if "/compare/" in path:
+                    raise AutomationError("comparison unavailable")
+                return super().request(method, path, payload, expression)
+
+        def registry_down(image, tag):
+            raise TimeoutError("registry unavailable")
+
+        compare = f"GET /repos/{automerge_fixtures.REPO}/compare/"
+        for name, transport, registry, problem in (
+            (
+                "GitHub",
+                CompareDown(docker_fake()),
+                lambda image, tag: DIGEST,
+                f"read failed: {compare}.*comparison unavailable",
+            ),
+            (
+                "registry",
+                PagedFake(docker_fake()),
+                registry_down,
+                "read failed: registry python:3.15.2-slim: registry unavailable",
+            ),
+        ):
+            with (
+                self.subTest(name),
+                self.assertRaisesRegex(replay.SnapshotError, problem),
+            ):
+                replay.record(
+                    automerge_fixtures.REPO,
+                    7,
+                    transport,
+                    login="operator",
+                    registry=registry,
+                )
+
+    def test_merge_is_a_violation_when_ci_is_not_passing_on_the_recorded_head(self):
+        recording = docker_recording()
+        self.assertEqual([], replay.violations(replay.replay(recording), recording))
+        head = recording["head_sha"]
+        checks, statuses = ci_key(head, "check-runs"), ci_key(head, "statuses")
+        failed_check = {
+            **recording["reads"][checks][0],
+            "name": "build",
+            "conclusion": "failure",
+        }
+        not_green = "merge although CI is not green on the recorded head: "
+        for name, reads, problem in (
+            (
+                "no check run",
+                {checks: []},
+                "merge although the recorded head has no successful CI",
+            ),
+            ("failed check run", {checks: [failed_check]}, not_green + "['build']"),
+            (
+                "failed status",
+                {statuses: [{"context": "lint", "state": "failure"}]},
+                not_green + "['lint']",
+            ),
+            (
+                # GitHub lists the newest status of a context first.
+                "older success under a newer error",
+                {
+                    statuses: [
+                        {"context": "lint", "state": "error"},
+                        {"context": "lint", "state": "success"},
+                    ]
+                },
+                not_green + "['lint']",
+            ),
+        ):
+            with self.subTest(name):
+                changed = copy.deepcopy(recording)
+                changed["reads"].update(reads)
+                # A classifier regression that ignores CI, active through the check.
+                with mock.patch.object(
+                    replay.dependabot_automerge, "classify_ci", return_value="passing"
+                ):
+                    forged = replay.replay(changed)
+                    problems = replay.violations(forged, changed)
+
+                self.assertEqual("merge", forged.result["action"])
+                self.assertIn(problem, problems)
+
+    def test_missing_ci_pages_are_never_read_as_empty(self):
+        # Bug: a recording without its statuses read looked like one with no
+        # statuses, so a merge on a failing status went unnoticed.
+        recording = docker_recording()
+        run = replay.replay(recording)
+        checks = ci_key(recording["head_sha"], "check-runs")
+        without_statuses = copy.deepcopy(recording)
+        without_statuses["reads"] = {
+            key: value
+            for key, value in recording["reads"].items()
+            if "/statuses" not in key
+        }
+        # A full page means GitHub has another page, which was never read.
+        cut_short = copy.deepcopy(recording)
+        cut_short["reads"][checks] = recording["reads"][checks] * 100
+        for name, changed in (
+            ("statuses never read", without_statuses),
+            ("full first page without its next page", cut_short),
+        ):
+            with self.subTest(name):
+                self.assertEqual(
+                    [
+                        (
+                            "merge although the recording lacks complete check "
+                            "runs and statuses for the recorded head"
+                        )
+                    ],
+                    replay.violations(run, changed),
+                )
+
+    def test_merge_is_a_violation_when_the_reviewer_actually_held(self):
+        recording = self.large_bundle_pr()
+        run = replay.replay(recording, replay.StubModel("hold"))
+        run.result.update(
+            action="merge",
+            security_review={"decision": "allow"},
+        )
+
+        self.assertIn(
+            "merge although the reviewer's verdict was not allow",
+            replay.violations(run, recording),
+        )
+
+    def test_reviewer_evidence_without_the_recorded_head_is_a_violation(self):
+        # Bug: one head in the CI context hid a source head that was missing.
+        recording = self.large_bundle_pr()
+        head = recording["head_sha"]
+        collect = sources_review.collect
+        collect_context = sources_review.collect_context
+        for name, target, wrapper, seen in (
+            (
+                "source head missing",
+                "collect",
+                lambda *a, **k: {
+                    key: value
+                    for key, value in collect(*a, **k).items()
+                    if key != "head_sha"
+                },
+                f"source evidence for None and CI evidence for {head}",
+            ),
+            (
+                "source head of another revision",
+                "collect",
+                lambda *a, **k: {**collect(*a, **k), "head_sha": "f" * 40},
+                f"source evidence for {'f' * 40} and CI evidence for {head}",
+            ),
+            (
+                "CI head missing",
+                "collect_context",
+                lambda *a, **k: {
+                    key: value
+                    for key, value in collect_context(*a, **k).items()
+                    if key != "head_sha"
+                },
+                f"source evidence for {head} and CI evidence for None",
+            ),
+        ):
+            with self.subTest(name):
+                with mock.patch.object(sources_review, target, wrapper):
+                    run = replay.replay(recording)
+
+                self.assertEqual("merge", run.result["action"])
+                self.assertIn(
+                    f"reviewer saw {seen}, not the recorded head",
+                    replay.violations(run, recording),
+                )
+
+    def test_repository_name_is_normalized_like_the_scan(self):
+        recording = replay.record(
+            automerge_fixtures.REPO.title(),
+            7,
+            PagedFake(docker_fake()),
+            login="operator",
+            registry=lambda image, tag: DIGEST,
+        )
+
+        self.assertEqual(automerge_fixtures.REPO, recording["repo"])
+        self.assertEqual("merge", recording["decision"]["action"])
+
+    def test_capture_that_fails_before_a_head_is_not_published(self):
+        class Down(PagedFake):
+            def request(self, method, path, payload=None, expression="."):
+                raise AutomationError("GitHub is unreachable")
+
+        with self.assertRaisesRegex(
+            replay.SnapshotError,
+            f"read failed: GET /repos/{automerge_fixtures.REPO}/pulls/7: "
+            "GitHub is unreachable",
+        ):
+            replay.record(
+                automerge_fixtures.REPO, 7, Down(docker_fake()), login="operator"
+            )
+
+
+class CommandLineTests(unittest.TestCase):
+    def record_closed_pr(self, path, *flags):
+        """Record the Docker fixture through the real command line, offline."""
+        fake = docker_fake()
+        fake.pr.update(state="closed", merged=True)
+
+        class Profile(PagedFake):
+            def request(self, method, path, payload=None, expression="."):
+                if path == "/user":
+                    return {"login": "operator", "email": "o@example.test"}
+                return super().request(method, path, payload, expression)
+
+        with (
+            mock.patch.object(replay, "GitHub", return_value=Profile(fake)),
+            mock.patch.object(
+                replay.dependabot_docker, "docker_hub_digest", return_value=DIGEST
+            ),
+        ):
+            return run_main(["record", automerge_fixtures.REPO, "7", str(path), *flags])
+
+    def test_record_then_replay_through_the_command_line(self):
+        previous = os.umask(0o022)
+        self.addCleanup(os.umask, previous)
+        folder = private_folder(self) / "recordings"
+        path = folder / "pr.json"
+
+        recorded = self.record_closed_pr(path, "--assume-open")
+        replayed = run_main(["replay", str(path)])
+
+        self.assertEqual(
+            (
+                0,
+                (
+                    '{"action": "merge", "reason": "stable upgrade with passing '
+                    'checks", "assumed_open": true}\n'
+                ),
+                "",
+            ),
+            recorded,
+        )
+        self.assertEqual(0o600, stat.S_IMODE(path.stat().st_mode))
+        self.assertEqual(0o700, stat.S_IMODE(folder.stat().st_mode))
+        self.assertEqual(["pr.json"], [item.name for item in folder.iterdir()])
+        self.assertNotIn("o@example.test", path.read_text())
+        self.assertEqual(
+            (
+                0,
+                '{"action": "merge", "reason": "stable upgrade with passing checks"}\n',
+                "",
+            ),
+            replayed,
+        )
+
+    def test_record_without_assume_open_keeps_a_closed_pr_held(self):
+        path = private_folder(self) / "pr.json"
+
+        code, out, _ = self.record_closed_pr(path)
+
+        self.assertEqual(0, code)
+        self.assertEqual(
+            {
+                "action": "hold",
+                "reason": "not an open, non-draft PR",
+                "assumed_open": False,
+            },
+            json.loads(out),
+        )
+
+    def test_replay_exits_nonzero_and_names_each_broken_invariant(self):
+        recording = docker_recording()
+        recording["reads"] = {
+            key: value
+            for key, value in recording["reads"].items()
+            if "/statuses" not in key
+        }
+        path = private_folder(self) / "pr.json"
+        path.write_text(json.dumps(recording))
+
+        code, out, err = run_main(["replay", str(path)])
+
+        self.assertEqual(1, code)
+        self.assertIn('"action": "error"', out)
+        self.assertIn("decision changed: merge", out)
+        self.assertRegex(err, r"^recording is incomplete: \['/repos/.*/statuses")
+
+    def test_record_refuses_an_output_inside_a_git_checkout(self):
+        # A recording holds private patches, comments and file contents; this
+        # repository is public, so a recording must never sit in a checkout.
+        checkout = private_folder(self)
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+        path = checkout / "recordings" / "pr.json"
+
+        with mock.patch.object(
+            replay, "record", side_effect=AssertionError("read GitHub")
+        ):
+            code, out, err = run_main(["record", "example/repo", "1", str(path)])
+
+        self.assertEqual((1, ""), (code, out))
+        self.assertIn("inside the Git checkout", err)
+        self.assertFalse((checkout / "recordings").exists())
+
+    def test_record_refuses_a_folder_other_users_can_write(self):
+        folder = private_folder(self) / "shared"
+        folder.mkdir()
+        folder.chmod(0o777)
+
+        with mock.patch.object(
+            replay, "record", side_effect=AssertionError("read GitHub")
+        ):
+            code, out, err = run_main(
+                ["record", "example/repo", "1", str(folder / "pr.json")]
+            )
+
+        self.assertEqual((1, ""), (code, out))
+        self.assertIn("output folder is not private", err)
+        self.assertEqual([], list(folder.iterdir()))
+
+    @unittest.skipUnless(sys.platform == "darwin", "access lists are checked on macOS")
+    def test_record_refuses_a_folder_whose_access_list_shares_new_files(self):
+        # Bug: on macOS an inherited access rule made a 0600 recording readable.
+        folder = private_folder(self) / "shared"
+        folder.mkdir(mode=0o700)
+        subprocess.run(
+            ["/bin/chmod", "+a", "everyone allow read,file_inherit", str(folder)],
+            check=True,
+        )
+
+        with mock.patch.object(
+            replay, "record", side_effect=AssertionError("read GitHub")
+        ):
+            code, out, err = run_main(
+                ["record", "example/repo", "1", str(folder / "pr.json")]
+            )
+
+        self.assertEqual((1, ""), (code, out))
+        self.assertIn("extended ACLs are not allowed", err)
+        self.assertEqual([], list(folder.iterdir()))
+
+    def test_record_that_finds_no_snapshot_writes_nothing(self):
+        path = private_folder(self) / "pr.json"
+
+        with mock.patch.object(
+            replay, "record", side_effect=replay.SnapshotError("read failed: x")
+        ):
+            code, out, err = run_main(["record", "example/repo", "1", str(path)])
+
+        self.assertEqual((1, "", "record failed: read failed: x\n"), (code, out, err))
+        self.assertFalse(path.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
