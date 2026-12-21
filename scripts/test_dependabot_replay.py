@@ -296,7 +296,8 @@ class ReplayTests(unittest.TestCase):
         run = replay.replay(recording, replay.StubModel("hold"))
 
         self.assertEqual("hold", run.result["action"])
-        self.assertTrue(run.result["reason"].startswith("security review:"))
+        self.assertEqual("security review: stubbed review", run.result["reason"])
+        self.assertEqual(1, len(run.model.prompts))
 
     def test_replay_refuses_a_write_and_violations_reports_it(self):
         client = replay.ReplayClient({})
