@@ -432,7 +432,9 @@ During an outage, each failure kind sends one fallback alert until a clean run.
 `dependabot-automerge.outage.json` beside the report records the kinds that already sent one.
 While a GitHub-unreachable fallback alert is out, the handler skips the help-gist publish.
 It skips only runs that still see network errors and return no decisions.
-The first clean run sends any gist alert that the outage delayed, then one recovery line, and clears the record.
+The first clean run tries any gist alert that is still pending, then the recovery line.
+The record clears only after the recovery line is delivered.
+If that send fails, the handler logs a warning, keeps the record, and tries again on the next clean run.
 The notifier uses the native Homebrew executable when available, rather than a potentially incompatible Ruby shim.
 Dry runs never send alerts. macOS notification settings and Focus mode still control presentation.
 
@@ -446,7 +448,7 @@ Without an executable router, the handler runs that notifier call directly.
 The handler builds the notifier call first, so every route needs `terminal-notifier` installed.
 A failed router call counts as a failed delivery.
 A failed delivery stays eligible for retry while the problem still applies.
-A router that fails before it starts the notifier shows nothing for that attempt.
+When the router call fails, the handler doesn't make a second, direct notifier call.
 A routed gist alert passes its secret gist link to the router, and an inbox note carries that link.
 The recovery line goes as a `recovered` alert. Every other alert goes as an `action` alert.
 Each send uses a fresh request id, because the inbox drops a later send that reuses an id.

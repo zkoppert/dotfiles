@@ -146,6 +146,19 @@ class AlertTests(unittest.TestCase):
                 )
                 self.assertEqual(15, self.run.call_args.kwargs["timeout"])
 
+    def without_homebrew_notifier(self):
+        """Hide the machine's Homebrew notifier so a real run uses the test's script."""
+        actual_exists = alerts.Path.exists
+
+        def exists(path):
+            return (
+                False
+                if str(path) == "/opt/homebrew/bin/terminal-notifier"
+                else actual_exists(path)
+            )
+
+        return mock.patch.object(alerts.Path, "exists", new=exists)
+
     def snapshot(self):
         snapshots = (self.path.parent / "report-alerts").glob("*.json")
         return max(snapshots, key=lambda path: path.stat().st_mtime_ns).resolve()
@@ -1227,17 +1240,8 @@ class AlertTests(unittest.TestCase):
         executable = self.path.parent / "notifier"
         executable.write_text("#!/bin/sh\nexit 7\n")
         executable.chmod(0o700)
-        actual_exists = alerts.Path.exists
-
-        def exists(path):
-            return (
-                False
-                if str(path) == "/opt/homebrew/bin/terminal-notifier"
-                else actual_exists(path)
-            )
-
         with (
-            mock.patch.object(alerts.Path, "exists", new=exists),
+            self.without_homebrew_notifier(),
             mock.patch.object(alerts.shutil, "which", return_value=str(executable)),
             mock.patch.object(alerts.subprocess, "run", side_effect=REAL_RUN),
         ):
@@ -1254,6 +1258,41 @@ class AlertTests(unittest.TestCase):
         self.assertEqual(
             1, len(json.loads(self.path.with_suffix(".alerts.json").read_text()))
         )
+
+    def test_real_nonzero_router_exit_is_recorded_and_retried_under_a_new_id(self):
+        # Operating guide: a failed router call counts as a failed delivery.
+        notifier = self.path.parent / "notifier"
+        direct = self.path.parent / "direct-calls"
+        notifier.write_text(f"#!/bin/sh\necho called >> '{direct}'\n")
+        notifier.chmod(0o700)
+        router = self.path.parent / "job-alert"
+        routed = self.path.parent / "router-calls"
+        script = "#!/bin/sh\nprintf '%s\\n' \"$4\" >> '" + str(routed) + "'\nexit {}\n"
+        router.write_text(script.format(7))
+        router.chmod(0o700)
+        with (
+            self.without_homebrew_notifier(),
+            mock.patch.object(alerts.shutil, "which", return_value=str(notifier)),
+            mock.patch.object(alerts.subprocess, "run", side_effect=REAL_RUN),
+            mock.patch.object(alerts, "JOB_ALERT_PATH", router),
+        ):
+            alerts.publish(report(), self.path)
+            saved = json.loads(self.path.read_text())
+            self.assertTrue(saved["notification_pending"])
+            self.assertTrue(any("exit status 7" in error for error in saved["errors"]))
+            self.assertEqual(
+                {}, json.loads(self.path.with_suffix(".alerts.json").read_text())
+            )
+            router.write_text(script.format(0))
+            alerts.publish(report(), self.path)
+        self.assertFalse(json.loads(self.path.read_text())["notification_pending"])
+        self.assertEqual(
+            1, len(json.loads(self.path.with_suffix(".alerts.json").read_text()))
+        )
+        first, second = routed.read_text().split()
+        self.assertNotEqual(first, second)
+        # A failed router call must not fall back to a second, direct notifier call.
+        self.assertFalse(direct.exists())
 
     def test_interruption_after_a_clean_report_cannot_hide_a_recurring_error(self):
         alerts.publish({"decisions": [], "errors": ["worker failure: A"]}, self.path)
