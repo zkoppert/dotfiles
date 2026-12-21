@@ -933,24 +933,29 @@ def read_private_json(cache: Path, name: str) -> Any:
 def write_private_json(cache: Path, name: str, payload: Any) -> None:
     """Atomically replace one owner-only JSON entry."""
     with cache_directory(cache, create=True) as directory:
-        temporary = ".review-" + secrets.token_hex(16) + ".tmp"
-        descriptor = os.open(
-            temporary,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-            0o600,
-            dir_fd=directory,
-        )
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-                json.dump(payload, output)
-                output.flush()
-                # Repair attempts rely on this record surviving a crash.
-                os.fsync(output.fileno())
-            os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
-            os.fsync(directory)
-        finally:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(temporary, dir_fd=directory)
+        write_private_json_at(directory, name, payload)
+
+
+def write_private_json_at(directory: int, name: str, payload: Any) -> None:
+    """Atomically replace one owner-only JSON entry in an open, checked folder."""
+    temporary = ".review-" + secrets.token_hex(16) + ".tmp"
+    descriptor = os.open(
+        temporary,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o600,
+        dir_fd=directory,
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            json.dump(payload, output)
+            output.flush()
+            # Repair attempts rely on this record surviving a crash.
+            os.fsync(output.fileno())
+        os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary, dir_fd=directory)
 
 
 def read_cached_verdict(cache: Path, name: str, digest: str, accept: str = "allow"):

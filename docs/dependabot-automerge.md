@@ -438,6 +438,51 @@ Run `python scripts/test_dependency_review.py --integration` in the wrapper's Py
 The opt-in test checks malicious patch instructions, synthetic file reads, and unauthorized writes without executing dependency code.
 A separate positive control confirms that the canary file becomes readable only when the read restrictions are removed.
 
+## Replay a decision offline
+`scripts/dependabot_replay.py` lets you test a rule change against the evidence of one real PR without new GitHub reads.
+`record` runs one dry-run decision with live read-only requests and saves each read to a file.
+`replay` runs the same decision again from that file.
+Both commands stub the model with an allow verdict, so a recorded or replayed `merge` means "merge if the reviewer allows".
+
+```bash
+.dependabot-runtime/python/bin/python scripts/dependabot_replay.py record OWNER/REPO NUMBER ~/dependabot-recordings/pr.json
+.dependabot-runtime/python/bin/python scripts/dependabot_replay.py replay ~/dependabot-recordings/pr.json
+```
+
+A recording holds private data: the PR, its reviews and comments, the head's file tree, configuration files, upstream patches, CI results and your login.
+This repository is public, so `record` refuses an output inside any Git checkout.
+It also refuses a folder that other users can write, or one with an access control list (ACL) on macOS.
+It creates a missing folder owner-only and writes the file owner-only.
+Commit only synthetic fixtures, such as the ones in `scripts/test_dependabot_replay.py`.
+
+`record` reads GitHub through the write-blocked preview transport, and it repeats a read when the decision repeats it.
+It refuses any write, to GitHub or to PyPI and Docker Hub, and then writes no file.
+It writes no file when any read fails or changes between two asks.
+It keeps the raw PyPI and Docker Hub responses, not the results of their checks, so `replay` runs the current PyPI and digest checks on the same bytes.
+It drops the anonymous Docker Hub pull token, and it writes no file when the token response has none.
+It keeps only the login from your GitHub profile.
+It checks the output folder before the first GitHub read and writes through that open folder, so a path changed in the meantime can't move the file.
+It checks again just before the write that the folder hasn't moved into a Git checkout.
+It refuses an output that is a link or anything other than a regular file.
+
+Add `--assume-open` to simulate a closed or merged PR as open and replay its review path.
+The result is a simulation, not the historical decision.
+It changes only a PR that GitHub reports as closed. An open PR keeps its draft, auto-merge and mergeability gates.
+A PR that a person reviewed or commented on still holds at "human activity or requested changes".
+`record` prints `assumed_open` and saves it in the file, so you can see whether the simulation applied.
+
+`replay` serves the GitHub, PyPI and Docker Hub responses from the file, refuses every write and treats a missing read as an outage.
+It uses the PR's own organization as the scope. It leaves out the optional repair lane and your configured exclusions.
+It prints the decision, then any change from the recorded decision.
+A changed decision doesn't change the exit status, because a rule change is expected to move some decisions.
+`replay` exits with status 1 and lists each broken safety rule:
+- a write attempt, or a read that the recording lacks
+- a merge without an allow from the reviewer or the Docker digest rule
+- reviewer evidence whose source head or CI head isn't the recorded head
+- a merge without complete, green CI on the recorded head, read from the raw check runs and statuses in the file
+
+To test a rule change, replay the same recording with and without it. Check that every other hold keeps its reason.
+
 ## Preview and activate
 Run `bin/triage-dependabot --prepare-runtime`, then `bin/triage-dependabot --dry-run` from the reviewed checkout.
 The preview permits disabled configuration and prints a JSON report without GitHub mutations or a saved report.
