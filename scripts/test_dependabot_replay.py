@@ -1,7 +1,9 @@
 """Offline replay keeps Dependabot holds, write blocks and review gates intact."""
 
+import base64
 import contextlib
 import copy
+import hashlib
 import io
 import json
 import os
@@ -25,9 +27,81 @@ from dependabot_automerge import BOT
 from dependency_failures import ReviewBlocked
 
 CONSUMER = fixtures.CONSUMER
-DIGEST = f"sha256:{automerge_fixtures.NEW}"
+# An OCI image index as Docker Hub serves it for python:3.15.2-slim.
+MANIFEST = json.dumps(
+    {
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [
+            {
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": "sha256:" + "c" * 64,
+                "size": 1931,
+                "platform": {"architecture": "amd64", "os": "linux"},
+            }
+        ],
+    },
+    indent=3,
+).encode()
+DIGEST = "sha256:" + hashlib.sha256(MANIFEST).hexdigest()
+TOKEN_URL = (
+    "https://auth.docker.io/token?service=registry.docker.io"
+    "&scope=repository:library/python:pull"
+)
+MANIFEST_URL = "https://registry-1.docker.io/v2/library/python/manifests/3.15.2-slim"
+PYPI_URL = "https://pypi.org/pypi/requests/2.32.4/json"
+PYPI_BODY = json.dumps(
+    {
+        "info": {
+            "name": "requests",
+            "version": "2.32.4",
+            "project_urls": {"Source": "https://github.com/psf/requests"},
+        }
+    }
+).encode()
 # setup-ruby ships a 3.3 MB dist/index.js whose complete change is one line.
 BUNDLE_BYTES = 3_300_000
+
+
+class HubResponse(io.BytesIO):
+    """One urlopen response: its body, final URL and headers."""
+
+    def __init__(self, body, url, headers=None):
+        super().__init__(body)
+        self.url = url
+        self.headers = headers or {}
+
+    def geturl(self):
+        return self.url
+
+
+class Internet:
+    """Answer Docker Hub and PyPI requests as those services do, and list them."""
+
+    def __init__(self, manifest=MANIFEST, header=None):
+        self.manifest = manifest
+        self.header = header or "sha256:" + hashlib.sha256(manifest).hexdigest()
+        self.urls = []
+
+    def __call__(self, request, timeout):
+        url = getattr(request, "full_url", request)
+        self.urls.append(url)
+        if url == TOKEN_URL:
+            # Each token request returns a new token and issue time.
+            token = {
+                "token": f"pull-token-{len(self.urls)}",
+                "access_token": f"pull-token-{len(self.urls)}",
+                "expires_in": 300,
+                "issued_at": f"2026-12-20T17:00:0{len(self.urls) % 10}Z",
+            }
+            return HubResponse(json.dumps(token).encode(), url)
+        if url == MANIFEST_URL:
+            return HubResponse(
+                self.manifest, url, {"Docker-Content-Digest": self.header}
+            )
+        if url == PYPI_URL:
+            return HubResponse(PYPI_BODY, url)
+        raise AssertionError(f"unexpected request: {url}")
 
 
 class PullTransport:
@@ -125,19 +199,21 @@ def docker_fake():
         {
             "filename": "Dockerfile",
             "status": "modified",
-            "patch": automerge_fixtures.docker_patch(),
+            "patch": automerge_fixtures.docker_patch(
+                new=DIGEST.removeprefix("sha256:")
+            ),
         }
     ]
     return fake
 
 
-def docker_recording(fake=None, **kwargs):
+def docker_recording(fake=None, internet=None, **kwargs):
     return replay.record(
         automerge_fixtures.REPO,
         7,
         PagedFake(fake or docker_fake()),
         login="operator",
-        registry=lambda image, tag: DIGEST,
+        fetch=internet or Internet(),
         **kwargs,
     )
 
@@ -324,54 +400,99 @@ class ReplayTests(unittest.TestCase):
 
         self.assertEqual([], replay.violations(run))
 
-    def test_pypi_and_registry_reads_are_recorded_then_served_without_network(self):
-        live = replay.RecordingClient(
-            object(),
-            pypi=lambda name, version: ("https://github.com/o/r", "abc"),
-            registry=lambda image, tag: DIGEST,
-        )
-        live.pypi_release("types-requests", "2.32.0")
-        live.registry("python", "3.15.2-slim")
-        offline = replay.ReplayClient(json.loads(json.dumps(live.reads)))
-        seen = {}
+    def lookups(self, client):
+        """Run one decision that reads PyPI and Docker Hub; list each outcome."""
+        seen = []
 
         def decide(client, config, repo, number, login, dry_run, **kwargs):
-            seen["pypi"] = sources_review.pypi_release("types-requests", "2.32.0")
-            seen["registry"] = kwargs["registry"]("python", "3.15.2-slim")
+            for lookup in (
+                lambda: sources_review.pypi_release("requests", "2.32.4"),
+                lambda: kwargs["registry"]("python", "3.15.2-slim"),
+            ):
+                try:
+                    seen.append(lookup())
+                except ReviewBlocked as exc:
+                    seen.append(str(exc))
             return {"action": "hold", "dry_run": True, "sha": "x"}
 
         with (
             mock.patch.object(replay.dependabot_automerge, "handle", decide),
+            # Every request must go through the client, so a direct one fails.
             mock.patch.object(
-                sources_review, "urlopen", side_effect=AssertionError("network")
+                replay.urllib.request, "urlopen", side_effect=AutomationError("net")
+            ),
+            mock.patch.object(
+                sources_review, "urlopen", side_effect=AutomationError("net")
             ),
         ):
-            run = replay.run_decision(offline, "example/repo", 1, "bot")
+            run = replay.run_decision(client, "example/repo", 1, "bot")
+        return run, seen
 
-        self.assertEqual(("https://github.com/o/r", "abc"), seen["pypi"])
-        self.assertEqual(DIGEST, seen["registry"])
-        self.assertEqual([], replay.violations(run))
-
-    def test_policy_holds_from_pypi_and_registry_replay_with_the_same_code(self):
-        def blocked(*args):
-            raise ReviewBlocked("PyPI upstream source changed", "identity_unresolved")
-
-        live = replay.RecordingClient(object(), pypi=blocked, registry=blocked)
-        with self.assertRaises(ReviewBlocked):
-            live.pypi_release("types-requests", "2.32.0")
-        with self.assertRaises(ReviewBlocked):
-            live.registry("python", "3.15.2-slim")
-        self.assertEqual([], live.problems)
+    def test_pypi_and_registry_responses_are_recorded_then_served_without_network(
+        self,
+    ):
+        internet = Internet()
+        live = replay.RecordingClient(object(), internet)
+        _, recorded = self.lookups(live)
         offline = replay.ReplayClient(json.loads(json.dumps(live.reads)))
+        run, replayed = self.lookups(offline)
 
-        for lookup, args in (
-            (offline.pypi_release, ("types-requests", "2.32.0")),
-            (offline.registry, ("python", "3.15.2-slim")),
+        self.assertEqual([PYPI_URL, TOKEN_URL, MANIFEST_URL], internet.urls)
+        self.assertEqual([], live.problems)
+        expected = [("https://github.com/psf/requests", None, None), DIGEST]
+        self.assertEqual((expected, expected), (recorded, replayed))
+        self.assertEqual([], replay.violations(run))
+        # The anonymous pull token is a credential, and replay never needs it.
+        bodies = [base64.b64decode(read["body"]) for read in live.reads.values()]
+        self.assertEqual(3, len(bodies))
+        self.assertFalse([body for body in bodies if b"pull-token" in body])
+
+    def test_replay_runs_the_current_pypi_and_digest_checks_on_recorded_bytes(self):
+        # Bug: replay served the checks' old results, so a changed PyPI or digest
+        # rule never ran against the recorded evidence.
+        live = replay.RecordingClient(object(), Internet())
+        self.lookups(live)
+        reads = json.loads(json.dumps(live.reads))
+        manifest = next(key for key in reads if key.startswith(f"GET {MANIFEST_URL}"))
+        reads[manifest]["headers"]["Docker-Content-Digest"] = "sha256:" + "f" * 64
+        offline = replay.ReplayClient(reads)
+
+        with mock.patch.object(
+            sources_review,
+            "source_repo",
+            side_effect=ReviewBlocked("PyPI source host is not allowed", "policy"),
         ):
-            with self.assertRaises(ReviewBlocked) as raised:
-                lookup(*args)
-            self.assertEqual("identity_unresolved", raised.exception.code)
+            _, replayed = self.lookups(offline)
+
+        self.assertEqual(
+            [
+                "PyPI source host is not allowed",
+                "registry digest header does not match the manifest bytes",
+            ],
+            replayed,
+        )
         self.assertEqual([], offline.missing_reads)
+
+    def test_hold_from_the_digest_check_is_recorded_and_replays_as_that_hold(self):
+        # A failed check is the decision, not a failed read: the snapshot keeps it.
+        internet = Internet(header="sha256:" + "f" * 64)
+
+        recording = docker_recording(internet=internet)
+        run = replay.replay(json.loads(json.dumps(recording)))
+
+        held = (
+            "hold",
+            (
+                "security review unavailable: "
+                "registry digest header does not match the manifest bytes"
+            ),
+        )
+        self.assertEqual(
+            held,
+            (recording["decision"]["action"], recording["decision"]["reason"]),
+        )
+        self.assertEqual(held, (run.result["action"], run.result["reason"]))
+        self.assertEqual([], replay.violations(run, recording))
 
     def test_docker_digest_merge_replays_without_the_model_and_is_not_a_violation(self):
         recording = docker_recording()
@@ -407,10 +528,16 @@ class ReplayTests(unittest.TestCase):
     def test_unrecorded_pypi_read_is_reported_not_fetched(self):
         client = replay.ReplayClient({})
 
-        with self.assertRaisesRegex(AutomationError, "no recording for pypi"):
-            client.pypi_release("types-requests", "2.32.0")
+        with (
+            mock.patch.object(
+                replay.urllib.request, "urlopen", side_effect=AssertionError("net")
+            ),
+            mock.patch.object(sources_review, "urlopen", client.fetch),
+            self.assertRaisesRegex(AutomationError, f"no recording for GET {PYPI_URL}"),
+        ):
+            sources_review.pypi_release("requests", "2.32.4")
 
-        self.assertEqual(["pypi types-requests@2.32.0"], client.missing_reads)
+        self.assertEqual([f"GET {PYPI_URL}"], client.missing_reads)
 
     def test_replay_reports_a_decision_that_moved_from_the_recording(self):
         # A rule change must be able to show which other holds moved.
@@ -502,7 +629,7 @@ class ReplayTests(unittest.TestCase):
             automerge_fixtures.REPO,
             7,
             Profile(docker_fake()),
-            registry=lambda image, tag: DIGEST,
+            fetch=Internet(),
         )
 
         self.assertEqual("operator", recording["login"])
@@ -529,21 +656,58 @@ class ReplayTests(unittest.TestCase):
                 7,
                 Flaky(docker_fake()),
                 login="operator",
-                registry=lambda image, tag: DIGEST,
+                fetch=Internet(),
             )
 
-    def test_registry_digest_that_changes_while_recording_is_a_problem(self):
-        answers = iter([DIGEST, "sha256:" + "f" * 64])
-        client = replay.RecordingClient(
-            PagedFake(docker_fake()), registry=lambda *args: next(answers)
+    def test_manifest_that_changes_while_recording_is_a_problem(self):
+        internet = Internet()
+        client = replay.RecordingClient(PagedFake(docker_fake()), internet)
+
+        replay.dependabot_docker.docker_hub_digest(
+            "python", "3.15.2-slim", fetch=client.fetch
+        )
+        internet.manifest = MANIFEST + b"\n"
+        internet.header = "sha256:" + hashlib.sha256(internet.manifest).hexdigest()
+        replay.dependabot_docker.docker_hub_digest(
+            "python", "3.15.2-slim", fetch=client.fetch
         )
 
-        client.registry("python", "3.15.2-slim")
-        client.registry("python", "3.15.2-slim")
-
+        # A new pull token on each request is not a change: the token is not kept.
         self.assertEqual(
-            ["changed during recording: registry python:3.15.2-slim"], client.problems
+            [f"changed during recording: GET {MANIFEST_URL}"], client.problems
         )
+
+    def test_manifest_requested_with_other_media_types_is_not_served(self):
+        # The recorded body answers one Accept list; a changed list is a new read.
+        live = replay.RecordingClient(object(), Internet())
+        replay.dependabot_docker.docker_hub_digest(
+            "python", "3.15.2-slim", fetch=live.fetch
+        )
+        offline = replay.ReplayClient(json.loads(json.dumps(live.reads)))
+
+        with (
+            mock.patch.object(
+                replay.dependabot_docker,
+                "MANIFEST_TYPES",
+                "application/vnd.oci.image.manifest.v1+json",
+            ),
+            self.assertRaisesRegex(AutomationError, "no recording for GET"),
+        ):
+            replay.dependabot_docker.docker_hub_digest(
+                "python", "3.15.2-slim", fetch=offline.fetch
+            )
+
+        self.assertEqual([f"GET {MANIFEST_URL}"], offline.missing_reads)
+
+    def test_response_too_large_to_record_publishes_no_snapshot(self):
+        with (
+            mock.patch.object(replay, "MAX_RECORDED_BODY", len(MANIFEST) - 1),
+            self.assertRaisesRegex(
+                replay.SnapshotError,
+                f"response too large to record: GET {re.escape(MANIFEST_URL)}",
+            ),
+        ):
+            docker_recording()
 
     def test_failed_second_read_after_a_success_publishes_no_snapshot(self):
         # handle() turns the outage into a hold, but replay would serve the first
@@ -566,7 +730,7 @@ class ReplayTests(unittest.TestCase):
                 7,
                 Outage(docker_fake()),
                 login="operator",
-                registry=lambda image, tag: DIGEST,
+                fetch=Internet(),
             )
 
     def test_first_failed_read_publishes_no_snapshot(self):
@@ -578,22 +742,22 @@ class ReplayTests(unittest.TestCase):
                     raise AutomationError("comparison unavailable")
                 return super().request(method, path, payload, expression)
 
-        def registry_down(image, tag):
+        def registry_down(request, timeout):
             raise TimeoutError("registry unavailable")
 
         compare = f"GET /repos/{automerge_fixtures.REPO}/compare/"
-        for name, transport, registry, problem in (
+        for name, transport, fetch, problem in (
             (
                 "GitHub",
                 CompareDown(docker_fake()),
-                lambda image, tag: DIGEST,
+                Internet(),
                 f"read failed: {compare}.*comparison unavailable",
             ),
             (
                 "registry",
                 PagedFake(docker_fake()),
                 registry_down,
-                "read failed: registry python:3.15.2-slim: registry unavailable",
+                f"read failed: GET {re.escape(TOKEN_URL)}: registry unavailable",
             ),
         ):
             with (
@@ -605,7 +769,7 @@ class ReplayTests(unittest.TestCase):
                     7,
                     transport,
                     login="operator",
-                    registry=registry,
+                    fetch=fetch,
                 )
 
     def test_merge_is_a_violation_when_ci_is_not_passing_on_the_recorded_head(self):
@@ -749,7 +913,7 @@ class ReplayTests(unittest.TestCase):
             7,
             PagedFake(docker_fake()),
             login="operator",
-            registry=lambda image, tag: DIGEST,
+            fetch=Internet(),
         )
 
         self.assertEqual(automerge_fixtures.REPO, recording["repo"])
@@ -784,9 +948,7 @@ class CommandLineTests(unittest.TestCase):
 
         with (
             mock.patch.object(replay, "GitHub", return_value=Profile(fake)),
-            mock.patch.object(
-                replay.dependabot_docker, "docker_hub_digest", return_value=DIGEST
-            ),
+            mock.patch.object(replay.urllib.request, "urlopen", Internet()),
         ):
             return run_main(["record", automerge_fixtures.REPO, "7", str(path), *flags])
 
@@ -868,8 +1030,58 @@ class CommandLineTests(unittest.TestCase):
             code, out, err = run_main(["record", "example/repo", "1", str(path)])
 
         self.assertEqual((1, ""), (code, out))
-        self.assertIn("inside the Git checkout", err)
+        self.assertIn("inside a Git checkout", err)
         self.assertFalse((checkout / "recordings").exists())
+
+    def test_record_refuses_a_checkout_that_replaces_a_folder_after_the_path_check(
+        self,
+    ):
+        # Bug: the checkout check read paths only, so a folder above the output
+        # renamed just before the open placed the recording in a checkout.
+        root = private_folder(self)
+        shared = root / "shared"
+        shared.mkdir(mode=0o700)
+        checkout = root / "checkout"
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+        (checkout / "recordings").mkdir(mode=0o700)
+        opened = replay.dependency_review.cache_directory
+
+        def swap_then_open(folder, create=False):
+            shared.rename(root / "moved")
+            shared.symlink_to(checkout)
+            return opened(folder, create)
+
+        with (
+            mock.patch.object(
+                replay.dependency_review, "cache_directory", swap_then_open
+            ),
+            mock.patch.object(
+                replay, "record", side_effect=AssertionError("read GitHub")
+            ),
+        ):
+            code, out, err = run_main(
+                ["record", "example/repo", "1", str(shared / "recordings" / "pr.json")]
+            )
+
+        self.assertEqual((1, ""), (code, out))
+        self.assertIn("inside a Git checkout", err)
+        self.assertEqual([], list((checkout / "recordings").iterdir()))
+
+    def test_record_refuses_an_output_below_a_folder_it_cannot_read(self):
+        # A folder above the output that can't be checked for .git must stop the
+        # recording, never let it through unchecked.
+        locked = private_folder(self) / "locked"
+        locked.mkdir(mode=0o300)
+        self.addCleanup(locked.chmod, 0o700)
+        path = locked / "recordings" / "pr.json"
+        decision = {"decision": {"action": "hold"}, "assumed_open": False}
+
+        with mock.patch.object(replay, "record", return_value=decision):
+            code, out, err = run_main(["record", "example/repo", "1", str(path)])
+
+        self.assertEqual((1, ""), (code, out))
+        self.assertIn("can't check the folders above", err)
+        self.assertEqual([], os.listdir(locked / "recordings"))
 
     def test_record_refuses_a_folder_other_users_can_write(self):
         folder = private_folder(self) / "shared"
@@ -907,6 +1119,57 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual((1, ""), (code, out))
         self.assertIn("extended ACLs are not allowed", err)
         self.assertEqual([], list(folder.iterdir()))
+
+    def test_recording_lands_in_the_checked_folder_when_its_path_is_swapped(self):
+        # Bug: the folder was resolved again after the GitHub reads, so a path
+        # swapped meanwhile sent private PR data into a Git checkout.
+        recording = docker_recording()
+        root = private_folder(self)
+        folder = root / "recordings"
+        folder.mkdir(mode=0o700)
+        checkout = root / "checkout"
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+
+        def swap_then_record(*args, **kwargs):
+            folder.rename(root / "checked")
+            folder.symlink_to(checkout)
+            return recording
+
+        with mock.patch.object(replay, "record", side_effect=swap_then_record):
+            code, _, err = run_main(
+                ["record", automerge_fixtures.REPO, "7", str(folder / "pr.json")]
+            )
+
+        self.assertEqual((0, ""), (code, err))
+        self.assertEqual([".git"], [item.name for item in checkout.iterdir()])
+        self.assertEqual(["pr.json"], os.listdir(root / "checked"))
+        self.assertEqual(
+            recording, json.loads((root / "checked" / "pr.json").read_text())
+        )
+
+    def test_record_refuses_an_output_that_is_a_link(self):
+        # Bug: a linked pr.json wrote a sibling of the link's target and left the
+        # named snapshot unchanged.
+        root = private_folder(self)
+        snapshots = root / "snapshots"
+        snapshots.mkdir(mode=0o700)
+        existing = snapshots / "existing.json"
+        existing.write_text('{"version": 1}')
+        folder = root / "recordings"
+        folder.mkdir(mode=0o700)
+        (folder / "pr.json").symlink_to(existing)
+
+        with mock.patch.object(
+            replay, "record", side_effect=AssertionError("read GitHub")
+        ):
+            code, out, err = run_main(
+                ["record", "example/repo", "1", str(folder / "pr.json")]
+            )
+
+        self.assertEqual((1, ""), (code, out))
+        self.assertIn("output is not a regular file", err)
+        self.assertEqual('{"version": 1}', existing.read_text())
+        self.assertEqual(["existing.json"], [item.name for item in snapshots.iterdir()])
 
     def test_record_that_finds_no_snapshot_writes_nothing(self):
         path = private_folder(self) / "pr.json"

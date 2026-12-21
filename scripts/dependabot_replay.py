@@ -1,26 +1,33 @@
 """Record one Dependabot PR's reads once, then replay its decision offline.
 
 A recording holds the GitHub GET responses one dry-run decision read, keyed by
-path and jq expression, and the PyPI and Docker Hub lookups it made. Recording
-and replay both stub the model with an allow verdict, so a recorded or replayed
-merge means "merge if the reviewer allows". Replay serves the file with no
-network, refuses every write and fails closed on a read the file lacks, so a
-rule change can be compared against the same evidence.
+path and jq expression, and the raw PyPI and Docker Hub HTTP responses it read.
+Recording and replay both stub the model with an allow verdict, so a recorded or
+replayed merge means "merge if the reviewer allows". Replay serves the file with
+no network, refuses every write and fails closed on a read the file lacks. The
+PyPI and digest checks run again over the recorded bytes, so a rule change,
+including a change to those checks, can be compared against the same evidence.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import copy
 import dataclasses
+import io
 import json
+import os
 import re
+import stat
 import sys
 import tempfile
+import urllib.request
 from pathlib import Path
 from typing import Any
 from unittest import mock
+from urllib.parse import urlparse
 
 import dependabot_automerge
 import dependabot_docker
@@ -51,6 +58,15 @@ INCOMPLETE_CI = (
     "merge although the recording lacks complete check runs and statuses "
     "for the recorded head"
 )
+# The only response headers a decision reads.
+RECORDED_HEADERS = ("Docker-Content-Digest",)
+# PyPI metadata is read up to 1 MB and image manifests are a few KB; a larger
+# body is no response a decision should depend on.
+MAX_RECORDED_BODY = 8_000_000
+# The anonymous pull token is a credential a replay never needs: the replayed
+# manifest request is answered from the file, whatever token it carries.
+TOKEN_HOST = "auth.docker.io"
+REDACTED_TOKEN = json.dumps({"token": "redacted"}).encode()
 
 
 def _key(path: str, expression: str) -> str:
@@ -61,6 +77,27 @@ def _first_line(error: Exception) -> str:
     return (str(error).splitlines() or [type(error).__name__])[0]
 
 
+def _http_key(request: Any) -> tuple[str, str]:
+    """The URL of an urlopen request and its recording key, Accept included."""
+    url = getattr(request, "full_url", request)
+    accept = ""
+    if isinstance(request, urllib.request.Request):
+        accept = request.get_header("Accept") or ""
+    return url, _key(f"GET {url}", accept)
+
+
+class Response(io.BytesIO):
+    """A recorded HTTP response, read the way urlopen's callers read one."""
+
+    def __init__(self, url: str, headers: dict[str, str], body: bytes):
+        super().__init__(body)
+        self.url = url
+        self.headers = headers
+
+    def geturl(self) -> str:
+        return self.url
+
+
 class SnapshotError(Exception):
     """No consistent, complete snapshot exists, so nothing is written."""
 
@@ -68,12 +105,11 @@ class SnapshotError(Exception):
 class RecordingClient(GitHub):
     """Forward GET reads to a transport and remember each response."""
 
-    def __init__(self, transport: Any = None, pypi: Any = None, registry: Any = None):
+    def __init__(self, transport: Any = None, fetch: Any = None):
         super().__init__(read_only=True)
         self.transport = transport or GitHub(read_only=True)
-        # Resolved now, before run_decision swaps in the replaying versions.
-        self.live_pypi = pypi or dependency_review.pypi_release
-        self.live_registry = registry or dependabot_docker.docker_hub_digest
+        # Resolved now, before run_decision swaps in the recording opener.
+        self.live_fetch = fetch or urllib.request.urlopen
         self.reads: dict[str, Any] = {}
         self.open_pull: str | None = None
         self.assumed_open = False
@@ -88,30 +124,31 @@ class RecordingClient(GitHub):
         self.reads[key] = copy.deepcopy(value)
         return True
 
-    def _lookup(self, kind: str, subject: str, live: Any, *args: str) -> Any:
-        label = f"{kind} {subject}"
+    def fetch(self, request: Any, timeout: float = 30) -> Response:
+        """Open a PyPI or Docker Hub URL and keep its raw response."""
+        url, key = _http_key(request)
         try:
-            value = live(*args)
-        except ReviewBlocked as exc:
-            # A policy hold is part of the decision and must replay as the same hold.
-            self._remember(
-                _key(kind, subject), label, {"blocked": str(exc), "code": exc.code}
-            )
-            raise
+            with self.live_fetch(request, timeout=timeout) as response:
+                body = response.read(MAX_RECORDED_BODY + 1)
+                final = getattr(response, "geturl", lambda: url)()
+                headers = {
+                    name: response.headers.get(name)
+                    for name in RECORDED_HEADERS
+                    if response.headers.get(name) is not None
+                }
         except Exception as exc:
-            self.problems.append(f"read failed: {label}: {_first_line(exc)}")
+            self.problems.append(f"read failed: GET {url}: {_first_line(exc)}")
             raise
-        value = list(value) if isinstance(value, tuple) else value
-        self._remember(_key(kind, subject), label, value)
-        return value
-
-    def pypi_release(self, name, version):
-        return self._lookup("pypi", f"{name}@{version}", self.live_pypi, name, version)
-
-    def registry(self, image, tag):
-        return self._lookup(
-            "registry", f"{image}:{tag}", self.live_registry, image, tag
+        if len(body) > MAX_RECORDED_BODY:
+            self.problems.append(f"response too large to record: GET {url}")
+            raise AutomationError(f"response too large to record: {url}")
+        kept = REDACTED_TOKEN if urlparse(url).hostname == TOKEN_HOST else body
+        self._remember(
+            key,
+            f"GET {url}",
+            {"url": final, "headers": headers, "body": base64.b64encode(kept).decode()},
         )
+        return Response(final, headers, body)
 
     def request(self, method, path, payload=None, expression="."):
         if method != "GET":
@@ -154,21 +191,15 @@ class ReplayClient(GitHub):
             raise AutomationError(f"replay has no recording for GET {path}")
         return copy.deepcopy(self.reads[key])
 
-    def _external(self, kind: str, subject: str) -> Any:
-        key = _key(kind, subject)
+    def fetch(self, request: Any, timeout: float = 30) -> Response:
+        url, key = _http_key(request)
         if key not in self.reads:
-            self.missing_reads.append(f"{kind} {subject}")
-            raise AutomationError(f"replay has no recording for {kind} {subject}")
-        value = copy.deepcopy(self.reads[key])
-        if isinstance(value, dict) and "blocked" in value:
-            raise ReviewBlocked(value["blocked"], value["code"])
-        return value
-
-    def pypi_release(self, name, version):
-        return tuple(self._external("pypi", f"{name}@{version}"))
-
-    def registry(self, image, tag):
-        return self._external("registry", f"{image}:{tag}")
+            self.missing_reads.append(f"GET {url}")
+            raise AutomationError(f"replay has no recording for GET {url}")
+        value = self.reads[key]
+        return Response(
+            value["url"], dict(value["headers"]), base64.b64decode(value["body"])
+        )
 
 
 class StubModel:
@@ -249,11 +280,15 @@ def run_decision(
         def review(client, repo, pr, repair=None):
             return dependency_review.review(client, repo, pr, Path(cache), repair)
 
+        def registry(image, tag):
+            return dependabot_docker.docker_hub_digest(image, tag, fetch=client.fetch)
+
         stack.enter_context(
             mock.patch.object(dependency_review, "run_tool_free", model)
         )
+        # pypi_release itself still runs, so its checks judge the served bytes.
         stack.enter_context(
-            mock.patch.object(dependency_review, "pypi_release", client.pypi_release)
+            mock.patch.object(dependency_review, "urlopen", client.fetch)
         )
         stack.enter_context(mock.patch.object(dependabot_automerge, "review", review))
         stack.enter_context(
@@ -267,7 +302,7 @@ def run_decision(
                 number,
                 login,
                 True,
-                registry=client.registry,
+                registry=registry,
             )
         except AutomationError as exc:
             # A scan records this as a failed PR, never as a decision.
@@ -285,13 +320,12 @@ def record(
     number: int,
     transport: Any = None,
     login: str | None = None,
-    pypi: Any = None,
-    registry: Any = None,
+    fetch: Any = None,
     assume_open: bool = False,
 ) -> dict[str, Any]:
     """Record a write-blocked dry run of one PR as a replayable snapshot."""
     repo = repo.lower()  # The scan lowercases its scope, so paths must match.
-    client = RecordingClient(transport, pypi, registry)
+    client = RecordingClient(transport, fetch)
     if assume_open:
         client.open_pull = f"/repos/{repo}/pulls/{number}"
     # Only the login is kept: the profile also holds an email and a name that a
@@ -446,20 +480,66 @@ def changed_decision(run: Replay, recording: dict[str, Any]) -> str | None:
     )
 
 
-def check_output(path: Path) -> None:
-    """Refuse an output a commit could pick up, before any GitHub read."""
-    folder = path.resolve().parent
+def _checkout_above(directory: int) -> bool:
+    """Whether an open folder or any folder above it holds a .git entry."""
+    current = os.dup(directory)
+    try:
+        while True:
+            try:
+                os.stat(".git", dir_fd=current, follow_symlinks=False)
+                return True
+            except FileNotFoundError:
+                pass
+            parent = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=current)
+            top = os.path.samestat(os.fstat(parent), os.fstat(current))
+            os.close(current)
+            current = parent
+            if top:
+                return False
+    finally:
+        os.close(current)
+
+
+@contextlib.contextmanager
+def output_folder(path: Path):
+    """Check the output folder before any GitHub read and keep it open to write.
+
+    The recording is written through the descriptor these checks passed, so a
+    path swapped while GitHub is read can't redirect it. Only the folder is
+    resolved: the file name stays the entry the caller named.
+    """
+    folder = path.parent.resolve()
+    refusal = "refusing to write a recording inside a Git checkout"
+    # Checked by path first so no folder is created inside a checkout.
     for parent in (folder, *folder.parents):
         if (parent / ".git").exists():
-            raise SnapshotError(
-                f"refusing to write a recording inside the Git checkout {parent}"
-            )
+            raise SnapshotError(f"{refusal}: {parent}")
+    stack = contextlib.ExitStack()
     # The same owner, mode and access-list checks as the review cache.
     try:
-        with dependency_review.cache_directory(folder, create=True):
-            pass
+        directory = stack.enter_context(
+            dependency_review.cache_directory(folder, create=True)
+        )
     except dependency_review.UnsafeCache as exc:
         raise SnapshotError(f"output folder is not private: {folder}: {exc}") from exc
+    with stack:
+        # Checked again through the open folder: a folder above it renamed after
+        # the path check can't place the recording in a checkout.
+        try:
+            inside = _checkout_above(directory)
+        except OSError as exc:
+            raise SnapshotError(
+                f"can't check the folders above {folder} for a Git checkout: {exc}"
+            ) from exc
+        if inside:
+            raise SnapshotError(f"{refusal}: {folder}")
+        try:
+            entry = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            entry = None
+        if entry is not None and not stat.S_ISREG(entry.st_mode):
+            raise SnapshotError(f"output is not a regular file: {path}")
+        yield directory, path.name
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -483,11 +563,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "record":
         try:
-            check_output(args.output)
-            recording = record(args.repo, args.number, assume_open=args.assume_open)
-            dependency_review.write_private_json(
-                args.output.resolve().parent, args.output.name, recording
-            )
+            with output_folder(args.output) as (directory, name):
+                recording = record(args.repo, args.number, assume_open=args.assume_open)
+                dependency_review.write_private_json_at(directory, name, recording)
         except (SnapshotError, AutomationError, ReviewBlocked) as exc:
             print(f"record failed: {exc}", file=sys.stderr)
             return 1
