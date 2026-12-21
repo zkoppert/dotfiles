@@ -22,9 +22,9 @@ If configured, `COPILOT_GITHUB_TOKEN` remains available for Copilot authenticati
 Standard proxy and certificate variables also remain available.
 The wrapper uses `DEPENDABOT_WORKER_STARTED` to record startup and `DEPENDABOT_FAILURE_REPORTED` to confirm failure-report persistence.
 `DEPENDABOT_FALLBACK_ALERT_SENT` records an emergency notification when report storage fails.
-Across runs, `dependabot-automerge.outage.json` beside the report records which failure kinds already sent a fallback banner.
-Each kind sends one banner until a clean run sends one recovery line and clears the record.
-While GitHub is unreachable and a banner is out, the handler skips the help-gist publish.
+Across runs, `dependabot-automerge.outage.json` beside the report records which failure kinds already sent a fallback alert.
+Each kind sends one alert until a clean run sends one recovery line and clears the record.
+While a GitHub-unreachable fallback alert is out, the handler skips the help-gist publish.
 Each alert, including the recovery line, goes through the local `job-alert` router when it is installed.
 The [operating guide](../../../docs/dependabot-automerge.md#route-alerts-through-job-alert) describes the routes and the Mac fallback.
 It removes all internal receipts when the invocation ends.

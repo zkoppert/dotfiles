@@ -430,7 +430,8 @@ If report storage fails, a generic private notification points to the diagnostic
 Receipt-directory failures use the same fallback, and helper-startup failures try another available Python interpreter.
 During an outage, each failure kind sends one fallback alert until a clean run.
 `dependabot-automerge.outage.json` beside the report records the kinds that already sent one.
-While GitHub is unreachable and a fallback alert is out, the handler skips the help-gist publish.
+While a GitHub-unreachable fallback alert is out, the handler skips the help-gist publish.
+It skips only runs that still see network errors and return no decisions.
 The first clean run sends any gist alert that the outage delayed, then one recovery line, and clears the record.
 The notifier uses the native Homebrew executable when available, rather than a potentially incompatible Ruby shim.
 Dry runs never send alerts. macOS notification settings and Focus mode still control presentation.
@@ -441,7 +442,9 @@ The router uses the route for the `triage-dependabot` job: Mac banners, an inbox
 A job without a route stays in mac mode.
 In mac mode, the router runs the same `terminal-notifier` call that the handler builds.
 Without an executable router, the handler runs that notifier call directly.
-A failed router call counts as a failed delivery, and later runs retry it as before.
+The handler builds the notifier call first, so every route needs `terminal-notifier` installed.
+A failed router call counts as a failed delivery.
+A failed delivery stays eligible for retry while the problem still applies.
 A router that fails before it starts the notifier shows no banner for that attempt.
 The recovery line goes as a `recovered` alert. Every other alert goes as an `action` alert.
 Each send uses a fresh request id, because the inbox drops a later send that reuses an id.

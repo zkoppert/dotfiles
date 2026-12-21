@@ -1,4 +1,4 @@
-"""Publish private reports and send one deduplicated, clickable macOS help alert."""
+"""Publish private reports and send one deduplicated, clickable help alert."""
 
 from __future__ import annotations
 

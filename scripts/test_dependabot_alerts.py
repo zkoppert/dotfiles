@@ -1344,6 +1344,22 @@ class AlertTests(unittest.TestCase):
         alerts.publish(report(), self.path)
         self.assertEqual(2, self.run.call_count)
 
+    def test_a_recurring_hold_goes_to_the_router_under_a_new_id(self):
+        # Operating guide: the inbox drops a reused id, so a recurring alert needs a new one.
+        clean = {
+            "decisions": [],
+            "errors": [],
+            "scope_confirmed": True,
+            "scope": scope_policy(),
+        }
+        with self.routed():
+            for payload in (report(), clean, report()):
+                alerts.publish(payload, self.path)
+        first, second = (options for options, _ in self.routed_sends())
+        self.assertEqual("action", second["--kind"])
+        self.assertEqual(first["--message"], second["--message"])
+        self.assertNotEqual(first["--id"], second["--id"])
+
     def test_corrupt_state_does_not_hide_actionable_items(self):
         self.path.with_suffix(".alerts.json").write_text("not JSON")
         alerts.publish(report(), self.path)
