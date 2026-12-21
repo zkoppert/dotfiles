@@ -462,6 +462,7 @@ It keeps the raw PyPI and Docker Hub responses, not the results of their checks,
 It drops the anonymous Docker Hub pull token, and it writes no file when the token response has none.
 It keeps only the login from your GitHub profile.
 It checks the output folder before the first GitHub read and writes through that open folder, so a path changed in the meantime can't move the file.
+It checks again just before the write that the folder hasn't moved into a Git checkout.
 It refuses an output that is a link or anything other than a regular file.
 
 Add `--assume-open` to simulate a closed or merged PR as open and replay its review path.

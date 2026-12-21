@@ -526,6 +526,20 @@ def _checkout_above(directory: int) -> bool:
         os.close(current)
 
 
+def refuse_checkout(directory: int, folder: Path) -> None:
+    """Refuse an open folder that is, or sits inside, a Git checkout."""
+    try:
+        inside = _checkout_above(directory)
+    except OSError as exc:
+        raise SnapshotError(
+            f"can't check the folders above {folder} for a Git checkout: {exc}"
+        ) from exc
+    if inside:
+        raise SnapshotError(
+            f"refusing to write a recording inside a Git checkout: {folder}"
+        )
+
+
 @contextlib.contextmanager
 def output_folder(path: Path):
     """Check the output folder before any GitHub read and keep it open to write.
@@ -551,14 +565,7 @@ def output_folder(path: Path):
     with stack:
         # Checked again through the open folder: a folder above it renamed after
         # the path check can't place the recording in a checkout.
-        try:
-            inside = _checkout_above(directory)
-        except OSError as exc:
-            raise SnapshotError(
-                f"can't check the folders above {folder} for a Git checkout: {exc}"
-            ) from exc
-        if inside:
-            raise SnapshotError(f"{refusal}: {folder}")
+        refuse_checkout(directory, folder)
         try:
             entry = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
         except FileNotFoundError:
@@ -591,6 +598,9 @@ def main(argv: list[str] | None = None) -> int:
         try:
             with output_folder(args.output) as (directory, name):
                 recording = record(args.repo, args.number, assume_open=args.assume_open)
+                # The open folder itself can be moved during the reads, so its
+                # place is checked again just before the write.
+                refuse_checkout(directory, args.output.parent)
                 dependency_review.write_private_json_at(directory, name, recording)
         except (SnapshotError, AutomationError, ReviewBlocked) as exc:
             print(f"record failed: {exc}", file=sys.stderr)

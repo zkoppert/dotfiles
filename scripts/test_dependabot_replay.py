@@ -1079,19 +1079,22 @@ class CommandLineTests(unittest.TestCase):
         subprocess.run(["git", "init", "-q", str(checkout)], check=True)
         (checkout / "recordings").mkdir(mode=0o700)
         opened = replay.dependency_review.cache_directory
+        reads = []
 
         def swap_then_open(folder, create=False):
             shared.rename(root / "moved")
             shared.symlink_to(checkout)
             return opened(folder, create)
 
+        def read_github(*args, **kwargs):
+            reads.append(args)
+            return {"decision": {"action": "hold"}, "assumed_open": False}
+
         with (
             mock.patch.object(
                 replay.dependency_review, "cache_directory", swap_then_open
             ),
-            mock.patch.object(
-                replay, "record", side_effect=AssertionError("read GitHub")
-            ),
+            mock.patch.object(replay, "record", side_effect=read_github),
         ):
             code, out, err = run_main(
                 ["record", "example/repo", "1", str(shared / "recordings" / "pr.json")]
@@ -1099,6 +1102,8 @@ class CommandLineTests(unittest.TestCase):
 
         self.assertEqual((1, ""), (code, out))
         self.assertIn("inside a Git checkout", err)
+        # Refused when the folder is opened, before any GitHub read.
+        self.assertEqual([], reads)
         self.assertEqual([], list((checkout / "recordings").iterdir()))
 
     def test_record_refuses_an_output_below_a_folder_it_cannot_read(self):
@@ -1180,6 +1185,30 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(
             recording, json.loads((root / "checked" / "pr.json").read_text())
         )
+
+    def test_record_refuses_a_folder_moved_into_a_checkout_during_recording(self):
+        # Bug: the open folder followed a move into a checkout made while GitHub
+        # was read, so the recording landed inside that checkout.
+        root = private_folder(self)
+        folder = root / "recordings"
+        folder.mkdir(mode=0o700)
+        checkout = root / "checkout"
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+        moved = checkout / "recordings"
+        decision = {"decision": {"action": "hold"}, "assumed_open": False}
+
+        def move_then_record(*args, **kwargs):
+            folder.rename(moved)
+            return decision
+
+        with mock.patch.object(replay, "record", side_effect=move_then_record):
+            code, out, err = run_main(
+                ["record", "example/repo", "1", str(folder / "pr.json")]
+            )
+
+        self.assertEqual((1, ""), (code, out))
+        self.assertIn("inside a Git checkout", err)
+        self.assertEqual([], os.listdir(moved))
 
     def test_record_refuses_an_output_that_is_a_link(self):
         # Bug: a linked pr.json wrote a sibling of the link's target and left the
