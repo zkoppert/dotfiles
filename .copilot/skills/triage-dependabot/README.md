@@ -25,6 +25,8 @@ The wrapper uses `DEPENDABOT_WORKER_STARTED` to record startup and `DEPENDABOT_F
 Across runs, `dependabot-automerge.outage.json` beside the report records which failure kinds already sent a fallback banner.
 Each kind sends one banner until a clean run sends one recovery line and clears the record.
 While GitHub is unreachable and a banner is out, the handler skips the help-gist publish.
+Each alert, including the recovery line, goes through the local `job-alert` router when it is installed.
+The [operating guide](../../../docs/dependabot-automerge.md#route-alerts-through-job-alert) describes the routes and the Mac fallback.
 It removes all internal receipts when the invocation ends.
 A standard-library helper can report startup failures before third-party Python packages become available.
 The reviewer invokes `/opt/homebrew/bin/copilot` with a fixed system tool path, not the parent's executable search path.

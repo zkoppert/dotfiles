@@ -70,6 +70,81 @@ class AlertTests(unittest.TestCase):
         )
         self.run = patch.start()
         self.addCleanup(patch.stop)
+        # A test must never reach the router installed on the machine running it.
+        router = mock.patch.object(
+            alerts, "JOB_ALERT_PATH", Path(directory.name) / "no-router"
+        )
+        router.start()
+        self.addCleanup(router.stop)
+
+    def routed(self):
+        router = self.path.parent / "job-alert"
+        router.write_text("#!/bin/sh\nexit 0\n")
+        router.chmod(0o755)
+        return mock.patch.object(alerts, "JOB_ALERT_PATH", router)
+
+    def routed_sends(self):
+        """The router options of every send, by flag, with each send's native call."""
+        sends = []
+        for call in self.run.call_args_list:
+            command = call.args[0]
+            split = command.index("--")
+            options = dict(zip(command[1:split:2], command[2:split:2]))
+            sends.append((options, command[split + 1 :]))
+        return sends
+
+    def test_routed_alert_wraps_the_unchanged_native_call(self):
+        # Operating guide: in mac mode the router runs the notifier call unchanged.
+        with self.routed():
+            alerts.send_alert("Needs a look", GIST_URL)
+        command = self.run.call_args.args[0]
+        alert_id = command[4]
+        notifier = command[command.index("--") + 1]
+        self.assertRegex(alert_id, r"^[0-9a-f]{16}$")
+        # The notifier is Homebrew's when installed, else the PATH lookup stubbed in setUp.
+        self.assertEqual("terminal-notifier", Path(notifier).name)
+        self.assertEqual(
+            [
+                str(self.path.parent / "job-alert"),
+                "--source", "triage-dependabot",
+                "--id", alert_id,
+                "--kind", "action",
+                "--title", "Dependabot needs attention",
+                "--message", "Needs a look",
+                "--url", GIST_URL,
+                "--",
+                notifier,
+                "-title", "Dependabot needs attention",
+                "-message", "Needs a look",
+                "-group", "dependabot-automerge-help",
+                "-open", GIST_URL,
+            ],
+            command,
+        )
+        self.assertEqual(90, self.run.call_args.kwargs["timeout"])
+
+    def test_without_an_executable_router_the_notifier_runs_directly(self):
+        # Operating guide: a missing or non-executable router leaves the Mac notifier call.
+        unusable = self.path.parent / "job-alert"
+        unusable.write_text("#!/bin/sh\nexit 0\n")
+        unusable.chmod(0o644)
+        for router in (self.path.parent / "missing", unusable):
+            with self.subTest(router=router.name), mock.patch.object(
+                alerts, "JOB_ALERT_PATH", router
+            ):
+                alerts.send_alert("Needs a look", GIST_URL)
+                command = self.run.call_args.args[0]
+                self.assertEqual("terminal-notifier", Path(command[0]).name)
+                self.assertEqual(
+                    [
+                        "-title", "Dependabot needs attention",
+                        "-message", "Needs a look",
+                        "-group", "dependabot-automerge-help",
+                        "-open", GIST_URL,
+                    ],
+                    command[1:],
+                )
+                self.assertEqual(15, self.run.call_args.kwargs["timeout"])
 
     def snapshot(self):
         snapshots = (self.path.parent / "report-alerts").glob("*.json")
@@ -266,6 +341,76 @@ class AlertTests(unittest.TestCase):
         self.run.side_effect = None
         alerts.publish(self.clean_report(), self.path)
         self.assertIn("recovered", self.banners()[-1])
+        self.assertFalse(alerts.outage_path(self.path).exists())
+
+    def test_outage_through_the_router_keeps_one_fallback_then_the_gist_and_recovery(self):
+        # Operating guide: one fallback alert for the outage, then the first clean run
+        # sends the gist alert the outage delayed and one recovery line, each under its own id.
+        self.gist.side_effect = alerts.AutomationError(NETWORK_DOWN)
+        with self.routed():
+            for _ in range(28):
+                alerts.publish(self.outage_report(), self.path)
+            self.assertEqual(1, self.gist.call_count)
+            self.gist.side_effect = None
+            alerts.publish(self.clean_report(), self.path)
+            alerts.publish(self.clean_report(), self.path)
+        sends = self.routed_sends()
+        ids = [options.pop("--id") for options, _ in sends]
+        for alert_id in ids:
+            self.assertRegex(alert_id, r"^[0-9a-f]{16}$")
+        self.assertEqual(3, len(set(ids)))
+        common = {"--source": "triage-dependabot", "--title": "Dependabot needs attention"}
+        self.assertEqual(
+            [
+                {
+                    **common,
+                    "--kind": "action",
+                    "--message": "Dependabot couldn't publish its help report. "
+                    "Check ~/Library/Logs/triage-dependabot.log.",
+                },
+                {
+                    **common,
+                    "--kind": "action",
+                    "--message": "1 new or changed item needs attention. "
+                    "Select to open the details.",
+                    "--url": GIST_URL,
+                },
+                {
+                    **common,
+                    "--kind": "recovered",
+                    "--message": "Dependabot recovered. Reports are publishing again.",
+                },
+            ],
+            [options for options, _ in sends],
+        )
+        self.assertEqual(
+            [options["--message"] for options, _ in sends],
+            [native[native.index("-message") + 1] for _, native in sends],
+        )
+        self.assertFalse(alerts.outage_path(self.path).exists())
+
+    def test_a_retried_recovery_line_goes_to_the_router_under_a_new_id(self):
+        # Operating guide: the inbox drops a reused id, so each send has a fresh one,
+        # and a failed recovery line is sent again by the next clean run.
+        self.gist.side_effect = alerts.AutomationError(NETWORK_DOWN)
+        with self.routed():
+            alerts.publish(self.outage_report(), self.path)
+            self.gist.side_effect = None
+            self.run.side_effect = [
+                subprocess.CompletedProcess([], 0),
+                subprocess.CalledProcessError(1, "job-alert"),
+            ]
+            alerts.publish(self.clean_report(), self.path)
+            self.assertTrue(alerts.outage_path(self.path).exists())
+            self.run.side_effect = None
+            alerts.publish(self.clean_report(), self.path)
+        sends = [options for options, _ in self.routed_sends()]
+        self.assertEqual(
+            ["action", "action", "recovered", "recovered"],
+            [options["--kind"] for options in sends],
+        )
+        self.assertEqual(sends[2]["--message"], sends[3]["--message"])
+        self.assertNotEqual(sends[2]["--id"], sends[3]["--id"])
         self.assertFalse(alerts.outage_path(self.path).exists())
 
     def test_excluded_previous_holds_are_not_published_during_an_unrelated_scan_error(

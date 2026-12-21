@@ -1,6 +1,6 @@
 ---
 name: triage-dependabot
-description: Preview or handle Dependabot PRs using the private repository policy, dependency security review, and deduplicated macOS help alerts. Use for Dependabot triage, upgrade review, and routine dependency approval requests.
+description: Preview or handle Dependabot PRs using the private repository policy, dependency security review, and deduplicated help alerts. Use for Dependabot triage, upgrade review, and routine dependency approval requests.
 ---
 
 # Handle Dependabot updates safely
@@ -37,7 +37,9 @@ Read the printed JSON and diagnostic output.
 Distinguish completed merges from proposed actions in dry runs.
 Report actionable holds and worker errors without claiming that pending work succeeded.
 
-Normal runs send one macOS summary that opens a secret gist for new or changed actionable problems.
+Normal runs send one summary that opens a secret gist for new or changed actionable problems.
+The summary goes through the local `job-alert` router when it is installed, which shows it as a macOS banner, in an inbox, or both.
+Without the router, or with no route for `triage-dependabot`, it stays a macOS banner.
 Secret gists are unlisted; anyone with the URL can read them.
 Affected repository names and PR links can include private repositories.
 Anyone with the URL can also read earlier gist revisions.
