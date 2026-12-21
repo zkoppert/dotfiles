@@ -1140,8 +1140,8 @@ def docker_patch(old=OLD, new=NEW, tag="3.15.2-slim", image="python", tail=""):
     )
 
 
-class DockerDigestTests(unittest.TestCase):
-    """SCR-339 approved rule: same tag, official image, registry digest, passing CI."""
+class DockerRuleCase(unittest.TestCase):
+    """A Dockerfile digest refresh PR whose source review must never run."""
 
     def setUp(self):
         self.client = FakeGitHub()
@@ -1172,6 +1172,10 @@ class DockerDigestTests(unittest.TestCase):
         self.assertEqual("hold", result["action"])
         self.assertIn(text, result["reason"])
         self.assertEqual([], self.client.writes)
+
+
+class DockerDigestTests(DockerRuleCase):
+    """SCR-339 approved rule: same tag, official image, registry digest, passing CI."""
 
     def test_verified_digest_refresh_is_approved_and_merged_on_the_exact_head(self):
         result = self.handle()
@@ -1260,8 +1264,115 @@ class DockerDigestTests(unittest.TestCase):
         self.assertEqual([], self.client.writes)
 
     def test_ordinary_unknown_upgrades_keep_their_hold(self):
-        self.client.pr["title"] = "Bump python from `abc1234` to `def5678`"
-        self.assertEqual("prerelease or unknown upgrade", self.handle()["reason"])
+        for title in (
+            "Bump python from latest to stable",
+            "chore(deps): bump python from `65a65fc` to 3.15.2-slim",
+            "chore(deps): bump python from `65a65` to `08a4c`",
+            "chore(deps): bump python from `65A65FC` to `08A4C22`",
+            "chore(deps): bump python from 65a65fc to 08a4c22",
+            "chore(deps): bump python from `65a65fc` to `08a4c22` in /docker",
+        ):
+            self.client.pr["title"] = title
+            with self.subTest(title=title):
+                self.assertEqual(
+                    "prerelease or unknown upgrade", self.handle()["reason"]
+                )
+        self.assertEqual([], self.client.writes)
+
+
+# Recorded from a real digest-only refresh: one Dockerfile, one FROM line, with
+# Dependabot's conventional-commit title naming the first 7 digest characters.
+REAL_OLD = "65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928"
+REAL_NEW = "08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e"
+REAL_TITLE = "chore(deps): bump python from `65a65fc` to `08a4c22`"
+REAL_BODY = (
+    "Bumps python from `65a65fc` to `08a4c22`.\n\n\n"
+    "[![Dependabot compatibility score](https://dependabot-badges.githubapp.com/"
+    "badges/compatibility_score?dependency-name=python&package-manager=docker"
+    "&previous-version=3.15.2-slim&new-version=3.15.2-slim)](https://docs.github.com/"
+    "en/github/managing-security-vulnerabilities/about-dependabot-security-updates"
+    "#about-compatibility-scores)\n\n"
+    "Dependabot will resolve any conflicts with this PR as long as you don't alter "
+    "it yourself. You can also trigger a rebase manually by commenting "
+    "`@dependabot rebase`.\n"
+)
+REAL_PATCH = (
+    "@@ -1,7 +1,7 @@\n"
+    " #checkov:skip=CKV_DOCKER_2\n"
+    " #checkov:skip=CKV_DOCKER_3\n"
+    " #trivy:ignore:AVD-DS-0002\n"
+    f"-FROM python:3.15.2-slim@sha256:{REAL_OLD}\n"
+    f"+FROM python:3.15.2-slim@sha256:{REAL_NEW}\n"
+    ' LABEL com.github.actions.name="stale-repos" \\\n'
+    ' com.github.actions.description="Find stale repositories." \\\n'
+    ' com.github.actions.icon="check-square" \\'
+)
+
+
+class RealDockerDigestTitleTests(DockerRuleCase):
+    """Dependabot's real digest titles must reach the patch and registry checks."""
+
+    def setUp(self):
+        super().setUp()
+        self.client.pr.update(title=REAL_TITLE, body=REAL_BODY)
+        self.client.files[0]["patch"] = REAL_PATCH
+        self.registry = {("python", "3.15.2-slim"): f"sha256:{REAL_NEW}"}
+
+    def test_real_digest_titles_are_approved_and_merged_on_the_exact_head(self):
+        for title in (
+            REAL_TITLE,
+            "chore(deps): Bump python from `65a65fc` to `08a4c22`",
+            "Bump python from `65a65fc` to `08a4c22`",
+            "chore(deps): bump python from 3.15.2-slim to 3.15.2-slim",
+        ):
+            self.client.pr["title"], self.client.writes = title, []
+            with self.subTest(title=title):
+                result = self.handle()
+                self.assertEqual("merged", result["action"], result["reason"])
+                self.assertEqual(
+                    ["POST", "PUT"], [method for method, *_ in self.client.writes]
+                )
+                self.assertEqual("abc123", self.client.writes[-1][2]["sha"])
+                self.assertEqual(
+                    "digest-only refresh of official image python:3.15.2-slim "
+                    "matches the registry",
+                    result["security_review"]["summary"],
+                )
+
+    def test_real_title_reaches_the_registry_check(self):
+        self.registry[("python", "3.15.2-slim")] = f"sha256:{REAL_OLD}"
+        self.assert_held("new digest does not match the official registry")
+
+    def test_real_title_reaches_the_patch_check(self):
+        self.client.files[0]["patch"] = REAL_PATCH.replace(
+            "3.15.2-slim@sha256:" + REAL_NEW, "3.15.3-slim@sha256:" + REAL_NEW
+        )
+        self.assert_held("Docker patch changes more than the digest")
+        self.client.files[0]["patch"] = docker_patch(
+            REAL_OLD, REAL_NEW, tag="3.16.0a2-slim"
+        )
+        self.assert_held("Docker tag is a prerelease")
+
+    def test_title_must_name_the_patch_image_and_digest_prefixes(self):
+        for title in (
+            "Bump python from `abc1234` to `def5678`",
+            "chore(deps): bump python from `08a4c22` to `65a65fc`",
+            "chore(deps): bump python from `65a65fc` to `65a65fc`",
+            "chore(deps): bump pypy from `65a65fc` to `08a4c22`",
+            "chore(deps): bump python from 3.15.1-slim to 3.15.1-slim",
+        ):
+            self.client.pr["title"] = title
+            with self.subTest(title=title):
+                self.assert_held("Docker title does not match the patch")
+
+    def test_every_file_must_match_the_title_ids(self):
+        other = {**self.client.files[0], "filename": "tools/Dockerfile.ci"}
+        other["patch"] = docker_patch("c" * 64, REAL_NEW)
+        self.client.files.append(other)
+        self.client.pr["changed_files"] = 2
+        self.assert_held("Docker title does not match the patch")
+        other["patch"] = REAL_PATCH
+        self.assertEqual("merged", self.handle()["action"])
 
 
 class DockerHubTests(unittest.TestCase):
