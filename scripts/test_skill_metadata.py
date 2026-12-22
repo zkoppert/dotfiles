@@ -11,7 +11,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from scripts import skill_metadata
 from scripts.skill_metadata import skill_metadata_errors
 
 
@@ -144,6 +146,35 @@ class SkillMetadataTest(unittest.TestCase):
                     self.assertIn(expected_error, result.stderr)
                     self.assertFalse(attempted.exists())
                 self.assertNotIn("Traceback", result.stderr)
+
+    def slow_node(self, command: str) -> dict:
+        real_node = shutil.which("node")
+        assert real_node is not None
+        bin_dir = self.root / "slow-bin"
+        bin_dir.mkdir()
+        node = bin_dir / "node"
+        node.write_text(
+            "#!/bin/sh\n"
+            f'[ "$*" = --version ] && exec {shlex.quote(real_node)} --version\n'
+            f"{command.format(node=shlex.quote(real_node))}\n",
+            encoding="utf-8",
+        )
+        node.chmod(0o755)
+        return {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+
+    def test_sdk_load_slower_than_thirty_seconds_still_validates(self) -> None:
+        # Bug: scheduled runs on a busy computer failed at a 30 second limit.
+        path = self.write_skill("valid", "---\nname: gh-axi\ndescription: Valid\n---\n")
+        with patch.dict(os.environ, self.slow_node('sleep 31; exec {node} "$@"')):
+            self.assertEqual(skill_metadata_errors({path: "gh-axi"}), {str(path): []})
+
+    def test_sdk_timeout_is_reported_as_a_timeout(self) -> None:
+        # Bug: the log blamed the Pi SDK installation when validation only ran out of time.
+        path = self.write_skill("valid", "---\nname: gh-axi\ndescription: Valid\n---\n")
+        with patch.dict(os.environ, self.slow_node("exec sleep 30")), \
+                patch.object(skill_metadata, "SDK_TIMEOUT_SECONDS", 1), \
+                self.assertRaisesRegex(ValueError, "did not finish in 1 seconds"):
+            skill_metadata_errors({path: "gh-axi"})
 
     def test_suite_fails_when_required_tools_are_unavailable(self) -> None:
         empty_bin = self.root / "empty-bin"

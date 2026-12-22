@@ -8,11 +8,13 @@ import datetime as dt
 import fcntl
 import json
 import os
+import re
 import runpy
 import shutil
 import signal
 import subprocess
 import tempfile
+import time
 import uuid
 from pathlib import Path
 from typing import Iterator, Optional
@@ -20,10 +22,16 @@ from typing import Iterator, Optional
 RUNTIME_DIRECTORY = Path(__file__).resolve().parent
 NOTIFICATION_GROUP = "dotfiles-sync-attention"
 ROUTER_TIMEOUT_SECONDS = 90
+# A run that starts just after a restart can fail to fetch, so wait before giving up.
+FETCH_RETRY_DELAYS_SECONDS = (15, 45)
 
 
 class SyncError(RuntimeError):
     """An update or link check could not complete safely."""
+
+
+class CommandFailed(SyncError):
+    """A command ran to completion and reported failure."""
 
 
 class CheckoutNotReady(SyncError):
@@ -136,12 +144,23 @@ def run_command(command: list[str], repository: Path, *, timeout: float = 120) -
                     os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
         if process.returncode:
-            raise SyncError(f"{Path(command[0]).name} {command[1]} failed (exit {process.returncode})")
+            raise CommandFailed(f"{Path(command[0]).name} {command[1]} failed (exit {process.returncode})")
     return output
 
 
 def git(repository: Path, *arguments: str) -> str:
     return run_command(["git", *arguments], repository).strip()
+
+
+def fetch_branch(repository: Path, branch: str, remote_ref: str) -> None:
+    for delay in (*FETCH_RETRY_DELAYS_SECONDS, None):
+        try:
+            git(repository, "fetch", "--no-recurse-submodules", "origin", f"refs/heads/{branch}:{remote_ref}")
+            return
+        except CommandFailed:
+            if delay is None:
+                raise
+            time.sleep(delay)
 
 
 def require_clean_branch(repository: Path, branch: str) -> str:
@@ -171,6 +190,39 @@ def link_state(source: Path, target: Path) -> str:
     return "conflict" if target.exists() else "missing"
 
 
+def installed_by_own_installer(home: Path, name: str) -> bool:
+    """Report whether a skill's Copilot entry has the layout that its own installer writes."""
+    entry = home / ".copilot/skills" / name
+    try:
+        if name == "triage-dependabot":
+            if not entry.is_symlink():
+                return False
+            resolved = entry.resolve(strict=True)
+            releases = (home / ".local/share/dependabot-automerge/releases").resolve(strict=True)
+            commit = resolved.relative_to(releases).parts[0]
+            if not re.fullmatch(r"[0-9a-f]{40}", commit) or resolved != releases / commit / ".copilot/skills" / name:
+                return False
+            manifest = json.loads((releases / commit / "INSTALL.json").read_text(encoding="utf-8"))
+            return isinstance(manifest, dict) and manifest.get("source_commit") == commit
+        if name == "subagent-monitor":
+            skill = entry / "SKILL.md"
+            return (not entry.is_symlink() and not skill.is_symlink()
+                    and "<!-- Managed by pi-subagent-monitor. -->" in skill.read_text(encoding="utf-8"))
+    except (OSError, RuntimeError, ValueError, IndexError):
+        return False
+    return False
+
+
+def installed_skill_state(installed: Path, target: Path) -> str:
+    if not target.is_symlink() and not target.exists():
+        return "missing"
+    try:
+        same = (target / "SKILL.md").resolve(strict=True) == (installed / "SKILL.md").resolve(strict=True)
+    except (OSError, RuntimeError):
+        return "conflict"
+    return "managed" if same else "conflict"
+
+
 def synchronize(
     repository: Path, home: Path, branch: str, *, check: bool = False,
     pi_agent_dir: Optional[Path] = None,
@@ -184,7 +236,7 @@ def synchronize(
     before = require_clean_branch(repository, branch)
     if not check:
         remote_ref = f"refs/remotes/origin/{branch}"
-        git(repository, "fetch", "--no-recurse-submodules", "origin", f"refs/heads/{branch}:{remote_ref}")
+        fetch_branch(repository, branch, remote_ref)
         require_clean_branch(repository, branch)
         # FETCH_HEAD can be replaced by an unrelated fetch between these commands.
         git(repository, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", remote_ref)
@@ -205,14 +257,22 @@ def synchronize(
     instructions = repository / ".github/copilot-instructions.md"
     if ".github/copilot-instructions.md" not in tracked_paths or not instructions.is_file():
         raise SyncError("global instruction source is missing")
-    links = [(path.parent, home / root / name)
-             for path, name in sorted(manifests.items())
-             for root in (".copilot/skills", ".agents/skills")]
+    links = []
+    states = []
+    for path, name in sorted(manifests.items()):
+        # Another installer owns these entries; a checkout link would replace a pinned or installed copy.
+        installed = home / ".copilot/skills" / name if installed_by_own_installer(home, name) else None
+        for root in (".copilot/skills", ".agents/skills"):
+            target = home / root / name
+            if installed:
+                states.append((installed, target, installed_skill_state(installed, target)))
+            else:
+                links.append((path.parent, target))
     links.extend([
         (instructions, home / ".copilot/copilot-instructions.md"),
         (instructions, agent_dir / "AGENTS.md"),
     ])
-    states = [(source, target, link_state(source, target)) for source, target in links]
+    states.extend((source, target, link_state(source, target)) for source, target in links)
     conflicts = [str(target) for _, target, state in states if state == "conflict"]
     if conflicts:
         raise SyncError("existing destinations were preserved; resolve link conflicts: " + ", ".join(conflicts))
@@ -236,6 +296,7 @@ def synchronize(
         "skills": len(manifests),
         "missing": [str(target) for _, target in missing] if check else [],
         "created": created,
+        "managed": [str(target) for _, target, state in states if state == "managed"],
     }
 
 
