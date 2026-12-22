@@ -13,11 +13,13 @@ import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from typing import Optional
 from pathlib import Path
 from unittest.mock import patch
 
 from scripts import dotfiles_sync as sync
+from scripts import pi_subagent_monitor as monitor
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -265,6 +267,122 @@ class DotfilesSyncTests(unittest.TestCase):
             sync.install_runtime(self.repo, self.home, "main", runtime_root=self.repo / "unsafe-runtime")
         self.assertFalse((self.repo / "unsafe-runtime").exists())
 
+    def install_pinned_triage(self, commit: str = "a" * 40) -> Path:
+        # The release installer needs launchd and a live reviewer, so this writes the layout it leaves behind.
+        release = self.home / ".local/share/dependabot-automerge/releases" / commit
+        skill = release / ".copilot/skills/triage-dependabot"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("---\nname: triage-dependabot\n---\n# Pinned release\n")
+        (release / "INSTALL.json").write_text(json.dumps({"source_commit": commit}))
+        entry = self.home / ".copilot/skills/triage-dependabot"
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        entry.symlink_to(skill, target_is_directory=True)
+        return entry
+
+    def publish_installer_skills(self) -> None:
+        self.add_skill("triage-dependabot")
+        self.add_skill("subagent-monitor")
+        self.publish()
+
+    def test_installer_managed_skills_are_accepted_and_left_in_place(self) -> None:
+        # Bug: the daily run failed on the entries that two skills' own installers write.
+        self.publish_installer_skills()
+        monitor.install(self.home, self.root / "monitor-state", bootstrap=False)
+        entry = self.install_pinned_triage()
+        alias = self.home / ".agents/skills/triage-dependabot"
+        alias.symlink_to("../../.copilot/skills/triage-dependabot")
+        managed = [self.home / root / name
+                   for name in ("subagent-monitor", "triage-dependabot")
+                   for root in (".copilot/skills", ".agents/skills")]
+        installed = [snapshot(path.parent) for path in managed]
+        release, alias_link = os.readlink(entry), os.readlink(alias)
+        result = self.run_sync()
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["managed"], [str(path) for path in managed])
+        self.assertEqual((os.readlink(entry), os.readlink(alias)), (release, alias_link))
+        for path, before in zip(managed, installed):
+            after = snapshot(path.parent)
+            self.assertEqual({key: after[key] for key in before}, before)
+        self.assertEqual((self.home / ".agents/skills/example").resolve(), self.repo / ".copilot/skills/example")
+
+    def test_missing_alias_of_a_pinned_skill_links_to_the_release_not_the_checkout(self) -> None:
+        self.publish_installer_skills()
+        entry = self.install_pinned_triage()
+        result = self.run_sync()
+        alias = self.home / ".agents/skills/triage-dependabot"
+        self.assertEqual(alias.resolve(), entry.resolve())
+        self.assertIn(str(alias), result["created"])
+        self.assertEqual(self.run_sync()["created"], [])
+
+    def test_entries_that_differ_from_their_installer_layout_stay_conflicts(self) -> None:
+        self.publish_installer_skills()
+        self.run_sync()
+        checkout = self.repo / ".copilot/skills"
+
+        def replace(path: Path, destination: Optional[Path] = None) -> None:
+            path.unlink()
+            if destination is None:
+                path.mkdir()
+                (path / "SKILL.md").write_text("my own skill")
+            else:
+                path.symlink_to(destination, target_is_directory=True)
+
+        def outside_releases(home: Path) -> Path:
+            replace(home / ".copilot/skills/triage-dependabot", home / "custom")
+            return home / ".copilot/skills/triage-dependabot"
+
+        def wrong_manifest(home: Path) -> Path:
+            entry = home / ".copilot/skills/triage-dependabot"
+            release = entry.resolve().parents[2]
+            (release / "INSTALL.json").write_text(json.dumps({"source_commit": "b" * 40}))
+            return entry
+
+        def alias_bypasses_pin(home: Path) -> Path:
+            return home / ".agents/skills/triage-dependabot"
+
+        def unmarked_folder(home: Path) -> Path:
+            replace(home / ".copilot/skills/subagent-monitor")
+            return home / ".copilot/skills/subagent-monitor"
+
+        def marker_under_another_name(home: Path) -> Path:
+            entry = home / ".copilot/skills/example"
+            replace(entry)
+            (entry / "SKILL.md").write_text("<!-- Managed by pi-subagent-monitor. -->")
+            return entry
+
+        for change in (outside_releases, wrong_manifest, alias_bypasses_pin, unmarked_folder, marker_under_another_name):
+            with self.subTest(change=change.__name__), tempfile.TemporaryDirectory(dir=self.root) as temporary:
+                self.home = Path(temporary)
+                (self.home / "custom").mkdir()
+                (self.home / "custom/SKILL.md").write_text("custom")
+                if change is not unmarked_folder and change is not marker_under_another_name:
+                    self.install_pinned_triage()
+                self.run_sync()
+                if change is alias_bypasses_pin:
+                    replace(self.home / ".agents/skills/triage-dependabot", checkout / "triage-dependabot")
+                target = change(self.home)
+                before = snapshot(self.home)
+                with self.assertRaisesRegex(sync.SyncError, "link conflicts: .*" + str(target)):
+                    self.run_sync()
+                self.assertEqual(snapshot(self.home), before)
+
+    def test_fetch_is_retried_until_the_remote_answers(self) -> None:
+        # Bug: runs just after a restart failed on their only fetch.
+        self.add_skill("second")
+        self.publish()
+        offline = self.root / "offline.git"
+        self.remote.rename(offline)
+        waits = []
+
+        def reconnect(seconds: float) -> None:
+            waits.append(seconds)
+            offline.rename(self.remote)
+
+        with patch.object(sync, "time", SimpleNamespace(sleep=reconnect)):
+            result = self.run_sync()
+        self.assertEqual(result["head_after"], self.git(self.seed, "rev-parse", "HEAD"))
+        self.assertEqual(waits, list(sync.FETCH_RETRY_DELAYS_SECONDS[:1]))
+
     def test_fast_forward_links_new_skills_and_preserves_existing_links(self) -> None:
         before = self.git(self.repo, "rev-parse", "HEAD")
         self.add_skill("second")
@@ -436,8 +554,11 @@ class DotfilesSyncTests(unittest.TestCase):
     def test_unreachable_remote_preserves_head_and_leaves_links_unchanged(self) -> None:
         before = self.git(self.repo, "rev-parse", "HEAD")
         self.remote.rename(self.root / "offline.git")
-        with self.assertRaises(sync.SyncError):
+        waits = []
+        with patch.object(sync, "time", SimpleNamespace(sleep=waits.append)), \
+                self.assertRaisesRegex(sync.SyncError, "git fetch failed"):
             self.run_sync()
+        self.assertEqual(waits, list(sync.FETCH_RETRY_DELAYS_SECONDS))
         self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), before)
         self.assertFalse((self.home / ".copilot").exists())
 

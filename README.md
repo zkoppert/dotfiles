@@ -350,11 +350,18 @@ The `com.zkoppert.dotfiles-sync` LaunchAgent checks this laptop's `~/repos/dotfi
 
 The scheduled runner uses an approved copy outside the checkout, with isolated Python startup. It never imports Python packages from the working tree. Dirty checkouts, another active branch, or unfinished Git operations cause a skipped update and a clickable Mac notification. Local edits remain untouched; nothing is stashed or restored.
 
-The updater requires a clean `main` checkout before updating. It fetches `origin main` and merges its explicit remote-tracking ref instead of shared `FETCH_HEAD`. Fast-forward flags prevent rebasing, automatic stashing, and overwriting ignored files. Authentication must work without interactive prompts. Git commands have a two-minute timeout, and timed-out process groups are terminated.
+The updater requires a clean `main` checkout before updating. It fetches `origin main` and merges its explicit remote-tracking ref instead of shared `FETCH_HEAD`. Fast-forward flags prevent rebasing, automatic stashing, and overwriting ignored files. Authentication must work without interactive prompts. Git commands have a two-minute timeout, and timed-out process groups are terminated. A failed fetch is retried after 15 seconds and again after 45 seconds, for runs that start just after a restart.
 
-The job requires Git, Pi, Node.js 22.19.0 or later, and Homebrew's `terminal-notifier`. The plist supplies the notifier path explicitly. After updating, it validates tracked skill metadata with the existing Pi SDK parser. It creates missing links in `~/.copilot/skills` and `~/.agents/skills` and ensures the shared instruction links. `PI_CODING_AGENT_DIR` selects the Pi instruction directory; `--pi-agent-dir` overrides it. The default is `~/.pi/agent`.
+The job requires Git, Pi, Node.js 22.19.0 or later, and Homebrew's `terminal-notifier`. The plist supplies the notifier path explicitly. After updating, it validates tracked skill metadata with the existing Pi SDK parser. Validation fails with its own message if it takes longer than 120 seconds. It creates missing links in `~/.copilot/skills` and `~/.agents/skills` and ensures the shared instruction links. `PI_CODING_AGENT_DIR` selects the Pi instruction directory; `--pi-agent-dir` overrides it. The default is `~/.pi/agent`.
 
-Existing files, directories, and conflicting symlinks remain unchanged and cause a reported failure. Broken links require manual resolution. Private catalog skills and removed repository skills aren't deleted. The updater doesn't run the broad installer or restore Git history after a failed validation. Existing links follow trusted merged checkout contents, as they do after a manual pull.
+Two skills have their own installers, and the updater leaves their entries in place:
+
+- `triage-dependabot` is accepted when `~/.copilot/skills/triage-dependabot` links into a release under `~/.local/share/dependabot-automerge/releases`. The release's `INSTALL.json` must name the same commit as its folder.
+- `subagent-monitor` is accepted when `~/.copilot/skills/subagent-monitor` is a folder whose `SKILL.md` carries the `pi-subagent-monitor` marker.
+
+The `~/.agents/skills` entry of such a skill must lead to the same `SKILL.md`. A missing one is linked to the installed copy, not to the checkout. The JSON result lists these entries under `managed`.
+
+Other existing files, directories, and conflicting symlinks remain unchanged and cause a reported failure. Broken links require manual resolution. Private catalog skills and removed repository skills aren't deleted. The updater doesn't run the broad installer or restore Git history after a failed validation. Existing links follow trusted merged checkout contents, as they do after a manual pull.
 
 The runner and metadata helper are copied from committed Git blobs into a versioned private directory. Updating dotfiles doesn't automatically replace that approved runner. Reinstall it from reviewed, clean `main` when either file changes. Old versions remain available for rollback.
 

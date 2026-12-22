@@ -13,6 +13,9 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+# A busy computer can take much longer than usual to load the Pi SDK.
+SDK_TIMEOUT_SECONDS = 120
+
 
 def pi_sdk_path(*, wrapper_path: Optional[Path] = None) -> Path:
     executable = shutil.which("pi")
@@ -108,8 +111,12 @@ console.log(JSON.stringify(results));
             capture_output=True,
             text=True,
             check=True,
-            timeout=30,
+            timeout=SDK_TIMEOUT_SECONDS,
         )
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(
+            f"skill metadata validation did not finish in {SDK_TIMEOUT_SECONDS} seconds"
+        ) from error
     except (OSError, subprocess.SubprocessError) as error:
         raise ValueError("skill metadata validation requires a working Pi SDK and Node.js") from error
     errors = json.loads(result.stdout)
