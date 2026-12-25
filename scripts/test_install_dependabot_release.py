@@ -343,7 +343,6 @@ class InstallTest(unittest.TestCase):
         """Fail the skill's rename, then refuse every later write but not renames."""
         rename = os.replace
         limits = resource.getrlimit(resource.RLIMIT_FSIZE)
-        self.addCleanup(resource.setrlimit, resource.RLIMIT_FSIZE, limits)
 
         def replace(source, destination):
             if Path(destination) == self.skill:
@@ -353,11 +352,13 @@ class InstallTest(unittest.TestCase):
 
         commit(self.source)
         self.set_enabled(False)
-        with (
-            mock.patch("os.replace", replace),
-            self.assertRaisesRegex(OSError, "No space left"),
-        ):
-            self.install()
+        with self.assertRaisesRegex(OSError, "No space left"):
+            try:
+                with mock.patch("os.replace", replace):
+                    self.install()
+            finally:
+                # A test that fails must still be able to write its report.
+                resource.setrlimit(resource.RLIMIT_FSIZE, limits)
 
     def test_failed_switch_returns_every_previous_route(self):
         self.write_previous_routes()
