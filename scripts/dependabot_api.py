@@ -32,6 +32,12 @@ def _diagnostics(stdout: Any, stderr: Any) -> str:
     return "\n".join(streams)
 
 
+def _toon_string(value: str) -> str:
+    # gh-axi quotes a string only for characters such as a comma or a colon, so a
+    # path with spaces can arrive bare or quoted.
+    return json.loads(value) if value.startswith('"') else value
+
+
 def latest_statuses(statuses: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Keep the first status for each context from GitHub's newest-first response."""
     latest = {}
@@ -179,10 +185,10 @@ class GitHub:
                 f"failed job log unavailable: {repo} job {job}\n"
                 + _diagnostics(result.stdout, result.stderr)
             )
-        saved = re.search(r"^  full_log: (\S+)$", result.stdout, re.MULTILINE)
+        saved = re.search(r"^  full_log: (.+)$", result.stdout, re.MULTILINE)
         if saved:
             # gh-axi saves an untruncated copy; the bounded tail is enough here.
-            path = Path(saved.group(1))
+            path = Path(_toon_string(saved.group(1)))
             if path.parent.name.startswith("gh-axi-logs-"):
                 path.unlink(missing_ok=True)
                 try:
@@ -192,8 +198,7 @@ class GitHub:
         match = re.search(r"^  output: (.*)$", result.stdout, re.MULTILINE)
         if not match or not result.stdout.startswith("run_log:"):
             raise AutomationError(f"failed job log response is malformed: job {job}")
-        value = match.group(1)
-        return json.loads(value) if value.startswith('"') else value
+        return _toon_string(match.group(1))
 
     def request(
         self, method: str, path: str, payload: Any = None, expression: str = "."
@@ -241,8 +246,7 @@ class GitHub:
         match = re.search(r"^\s*body:\s*(.+)$", result.stdout, re.MULTILINE)
         if not match or re.search(r"truncated:\s*true", result.stdout):
             raise AutomationError(f"invalid or truncated API response: {method} {path}")
-        text = match.group(1).strip()
-        encoded = json.loads(text) if text.startswith('"') else text
+        encoded = _toon_string(match.group(1).strip())
         return json.loads(base64.b64decode(encoded, validate=True))
 
     def pages(self, path: str, expression: str = ".") -> list[dict[str, Any]]:

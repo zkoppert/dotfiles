@@ -61,6 +61,36 @@ class ApiTests(unittest.TestCase):
         with self.assertRaises(api.AutomationError):
             api.GitHub().failed_job_log("o/r", "9; rm")
 
+    def test_saved_full_log_cleanup_handles_spaces_and_spares_other_folders(self):
+        # gh-axi 0.1.35 leaves a path with spaces bare and quotes one with a comma.
+        cases = (
+            ("Application Support", "gh-axi-logs-abc", str, False),
+            ("Logs, old copies", "gh-axi-logs-abc", json.dumps, False),
+            ("Application Support", "my notes", str, True),
+        )
+        for parent, folder, render, kept in cases:
+            with (
+                self.subTest(parent=parent, folder=folder),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                saved = Path(directory) / parent / folder / "9-job-9-log-failed.log"
+                saved.parent.mkdir(parents=True)
+                saved.write_text("full")
+                output = (
+                    'run_log:\n  run: "9"\n  mode: log-failed\n  output: short tail\n'
+                    f"  truncated: true\n  full_log: {render(str(saved))}\n"
+                    f"help[1]: full log saved to {saved} - grep it\n"
+                )
+                with mock.patch.object(
+                    api,
+                    "run_command",
+                    return_value=subprocess.CompletedProcess([], 0, output, ""),
+                ):
+                    log = api.GitHub().failed_job_log("example/repo", 9)
+                self.assertEqual("short tail", log)
+                self.assertEqual(kept, saved.exists())
+                self.assertEqual(kept, saved.parent.exists())
+
     def test_newest_first_statuses_preserve_current_failures_and_drop_old_results(self):
         statuses = [
             {"context": "lint", "state": "success", "id": 4},
