@@ -517,10 +517,26 @@ To test a rule change, replay the same recording with and without it. Check that
 Run `bin/triage-dependabot --prepare-runtime`, then `bin/triage-dependabot --dry-run` from the reviewed checkout.
 The preview permits disabled configuration and prints a JSON report without GitHub mutations or a saved report.
 A local lock prevents overlapping scans. Preview mode also uses the lock.
-After approval, install a fixed release snapshot and prepare its runtime with `bin/triage-dependabot --prepare-runtime`.
-Run that snapshot's `bin/triage-dependabot --dry-run` before changing either launcher.
-Then point both the LaunchAgent and local launcher at that version.
-Route the installed triage skill to the same snapshot; don't fall back to the historical notification runner.
+After approval, install a fixed release snapshot with `scripts/install_dependabot_release.py`.
+Run it from a clean checkout of the approved commit, with a Python that has PyYAML:
+
+```bash
+/opt/homebrew/bin/python3 scripts/install_dependabot_release.py . --stage-only
+```
+
+`--stage-only` works while the hourly job runs, and it changes no route.
+It exports the commit into `~/.local/share/dependabot-automerge/releases` and prepares the pinned packages.
+The export holds the entry point and every committed module that the runtime imports, whatever the module's name.
+It checks each package version against the pins in `bin/triage-dependabot`.
+Then it runs the release's entry point with launchd's environment. A release that doesn't start stops here.
+
+To install, set `enabled: false`, unload the LaunchAgent, and run the same command without `--stage-only`.
+The installer stages and starts the release first, so a broken release fails before it asks for the pause.
+Next it runs the live reviewer isolation tests, which use Copilot, and a full `--dry-run` preview.
+Any error up to this point leaves the routes unchanged.
+Then it saves the old routes under `installation-backups`. It points the LaunchAgent, the local launcher, and the triage skill at the release.
+Don't fall back to the historical notification runner.
+The installer leaves the job disabled.
 Set `enabled: true` and enable `com.zkoppert.triage-dependabot` with `launchctl`.
 The existing LaunchAgent runs hourly, including weekends, and loading it doesn't start an immediate scan.
 Set `enabled: false` to block later scans. Stop the LaunchAgent to interrupt an active scan.

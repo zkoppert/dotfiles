@@ -23,6 +23,7 @@ jobs:
       - name: Test Dependabot evidence and safety gates
         run: |
           python3 -m unittest discover -s scripts -p 'test_depend*.py'
+          python3 scripts/test_install_dependabot_release.py -b
           python3 test_triage_dependabot_wrapper.py
   test:
     # Keep Python 3.9 coverage on a runner with published interpreter builds.
