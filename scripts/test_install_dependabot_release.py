@@ -28,7 +28,6 @@ from install_dependabot_release import (
 from test_dependency_sources import ENV as GIT_ENV
 
 ROOT = Path(__file__).resolve().parents[1]
-WRAPPER = ROOT / "bin/triage-dependabot"
 
 
 def write(path, text, mode=0o644):
@@ -176,6 +175,7 @@ class InstallTest(unittest.TestCase):
         self.source = base / "source"
         self.log = base / "calls.log"
         self.log.touch()
+        self.output = io.StringIO()
         self.config = self.home / ".config/dependabot-automerge/config.yml"
         self.releases = self.home / ".local/share/dependabot-automerge/releases"
         self.agent = (
@@ -191,7 +191,7 @@ class InstallTest(unittest.TestCase):
         )
         commands = base / "commands"
         note = f">> {shlex.quote(str(self.log))}"
-        self.report = {
+        report = {
             "dry_run": True,
             "scope_confirmed": True,
             "errors": [],
@@ -202,7 +202,7 @@ class InstallTest(unittest.TestCase):
             commands / "python",
             f'case "$*" in *"dependabot_automerge.py --dry-run")\n'
             f"  echo preview {note}\n"
-            f"  echo {shlex.quote(json.dumps(self.report))}\n  exit 0 ;;\nesac\n",
+            f"  echo {shlex.quote(json.dumps(report))}\n  exit 0 ;;\nesac\n",
         )
         write_cli(commands / "gh-axi", pinned_versions(self.source)[1])
         write(
@@ -249,10 +249,8 @@ class InstallTest(unittest.TestCase):
         write(self.config, f"enabled: {str(value).lower()}\n")
 
     def install(self, **options):
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
+        with contextlib.redirect_stdout(self.output):
             install(self.source, **options)
-        return output.getvalue()
 
     def calls(self):
         return self.log.read_text().splitlines()
@@ -274,13 +272,9 @@ class InstallTest(unittest.TestCase):
 
     def test_running_job_is_asked_to_pause_only_after_the_release_started(self):
         commit(self.source)
-        output = io.StringIO()
-        with (
-            contextlib.redirect_stdout(output),
-            self.assertRaisesRegex(RuntimeError, "Pause automation"),
-        ):
-            install(self.source)
-        self.assertIn("It starts.", output.getvalue())
+        with self.assertRaisesRegex(RuntimeError, "Pause automation"):
+            self.install()
+        self.assertIn("It starts.", self.output.getvalue())
         self.assert_nothing_live_was_touched()
 
     def test_stage_only_command_succeeds_while_the_job_runs(self):
