@@ -317,6 +317,47 @@ class InstallTest(unittest.TestCase):
         )
         self.assertEqual("enabled: false\n", self.config.read_text())
 
+    def routes(self):
+        return {
+            path.name: os.readlink(path)
+            if path.is_symlink()
+            else (path.read_text(), path.stat().st_mode & 0o777)
+            if path.exists()
+            else None
+            for path in (self.agent, self.launcher, self.skill)
+        }
+
+    def assert_failed_route_write_changes_no_route(self, failing):
+        commit(self.source)
+        self.set_enabled(False)
+        before = self.routes()
+        failing.parent.mkdir(parents=True, exist_ok=True)
+        failing.parent.chmod(0o500)
+        self.addCleanup(failing.parent.chmod, 0o700)
+        with self.assertRaises(PermissionError):
+            self.install()
+        self.assertIn("launchctl disable", self.calls())
+        self.assertEqual(before, self.routes())
+
+    def write_previous_routes(self):
+        previous = self.releases / "previous/.copilot/skills/triage-dependabot"
+        previous.mkdir(parents=True)
+        write(self.agent, "previous agent\n")
+        write(self.launcher, f"#!/bin/sh\n{installer.MARKER}\n", 0o755)
+        self.skill.parent.mkdir(parents=True)
+        self.skill.symlink_to(previous)
+
+    def test_previous_routes_return_when_the_skill_link_fails(self):
+        self.write_previous_routes()
+        self.assert_failed_route_write_changes_no_route(self.skill)
+
+    def test_previous_routes_return_when_the_launcher_fails(self):
+        self.write_previous_routes()
+        self.assert_failed_route_write_changes_no_route(self.launcher)
+
+    def test_failed_first_installation_leaves_no_route(self):
+        self.assert_failed_route_write_changes_no_route(self.skill)
+
     def test_release_staged_without_a_needed_module_is_not_reused(self):
         commit(self.source)
         revision = subprocess.check_output(
@@ -408,6 +449,9 @@ class RuntimePermissionsTest(unittest.TestCase):
             write_python(python)
             before = python.stat().st_mode
             (dependencies / "python/bin/python").symlink_to(python)
+            # uv names the last link after the interpreter's minor version.
+            for name in ("python3", "python3.14"):
+                (dependencies / "python/bin" / name).symlink_to("python")
             try:
                 with mock.patch.object(installer, "PYTHON", python):
                     seal_runtime(root)
@@ -439,6 +483,23 @@ class RuntimePermissionsTest(unittest.TestCase):
                     seal_runtime(root)
                 self.assertEqual(before, target.stat().st_mode)
                 self.assertEqual("preserve\n", target.read_text())
+
+    def test_interpreter_links_must_be_named_for_and_reach_the_trusted_python(self):
+        for name, trusted in (("python3.14", False), ("pip", True)):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory).resolve()
+                python = base / "host-python"
+                write_python(python)
+                other = base / "other-python"
+                write_python(other)
+                link = base / "release/.dependabot-runtime/python/bin" / name
+                link.parent.mkdir(parents=True)
+                link.symlink_to(python if trusted else other)
+                with (
+                    mock.patch.object(installer, "PYTHON", python),
+                    self.assertRaisesRegex(RuntimeError, "Unexpected symlink"),
+                ):
+                    seal_runtime(base / "release")
 
     def test_hard_links_cannot_change_files_outside_the_release(self):
         with tempfile.TemporaryDirectory() as directory:

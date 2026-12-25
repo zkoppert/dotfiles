@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -84,6 +85,37 @@ def atomic_text(path, text, mode=0o600):
     os.replace(temporary, path)
 
 
+def point_link(link, target):
+    link.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=link.parent) as directory:
+        replacement = Path(directory) / link.name
+        replacement.symlink_to(target, target_is_directory=True)
+        os.replace(replacement, link)
+
+
+@contextlib.contextmanager
+def restoring_routes(files, link):
+    """Put every route back when a later one can't be written."""
+    saved = {
+        path: (path.read_text(), path.stat().st_mode) if path.exists() else None
+        for path in files
+    }
+    target = os.readlink(link) if link.is_symlink() else None
+    try:
+        yield
+    except BaseException:
+        for path, previous in saved.items():
+            if previous is None:
+                path.unlink(missing_ok=True)
+            else:
+                atomic_text(path, *previous)
+        if target is None:
+            link.unlink(missing_ok=True)
+        else:
+            point_link(link, target)
+        raise
+
+
 def seal_runtime(runtime):
     if runtime.is_symlink():
         raise RuntimeError("The release directory must not be a symlink.")
@@ -100,7 +132,7 @@ def seal_runtime(runtime):
             ) and target.is_relative_to(dependencies)
             python_interpreter = (
                 path.parent == dependencies / "python/bin"
-                and path.name in {"python", "python3", "python3.13"}
+                and re.fullmatch(r"python(?:3(?:\.\d+)?)?", path.name)
                 and target == PYTHON.resolve()
             )
             if not (internal_dependency or python_interpreter):
@@ -353,19 +385,14 @@ def install(root, stage_only=False):
     )
     template["ProgramArguments"] = [str(runtime / "bin/triage-dependabot")]
     template["RunAtLoad"] = False
-    atomic_text(agent, plistlib.dumps(template).decode())
-    atomic_text(
-        launcher,
-        f'#!/bin/sh\n{MARKER}\nexec {shlex.quote(str(runtime / "bin/triage-dependabot"))} "$@"\n',
-        mode=0o700,
-    )
-    skill.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=skill.parent) as directory:
-        replacement = Path(directory) / "triage-dependabot"
-        replacement.symlink_to(
-            runtime / ".copilot/skills/triage-dependabot", target_is_directory=True
+    with restoring_routes((agent, launcher), skill):
+        atomic_text(agent, plistlib.dumps(template).decode())
+        atomic_text(
+            launcher,
+            f'#!/bin/sh\n{MARKER}\nexec {shlex.quote(str(runtime / "bin/triage-dependabot"))} "$@"\n',
+            mode=0o700,
         )
-        os.replace(replacement, skill)
+        point_link(skill, runtime / ".copilot/skills/triage-dependabot")
     print(
         json.dumps(
             {
