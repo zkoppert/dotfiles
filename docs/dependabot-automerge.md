@@ -371,6 +371,7 @@ A Treehouse lease that can't be returned stays as `leftover` too. Later scans re
 
 ### Activate and roll back
 1. Install a release that includes `scripts/dependabot_repair.py`, `scripts/dependabot_strict.py`, `scripts/repo_guards.py`, `bin/pr-marker`, and the test-quality and record-demo skills.
+   `scripts/install_dependabot_release.py` doesn't copy `bin/pr-marker` or the files of those two skills yet. Without them the lane holds with `strict_unavailable`.
 2. Grant the Codespace scope with `gh auth refresh -s codespace` for the account that runs the job.
 3. Make sure `treehouse` is on the job's `PATH`. The `checkout` clone must have no repository-local hooks, and `origin` must fetch from and push to only the target repository.
 4. Build the digest-pinned validation image. Install every dependency, or only Python, pip, and the test tools when you use `packages`.
