@@ -26,6 +26,7 @@ from dependency_failures import REASONS
 LOG = logging.getLogger("dependabot-automerge")
 GROUP = "dependabot-automerge-help"
 JOB_ALERT_PATH = Path.home() / ".local/bin/job-alert"
+ENV_LAUNCH_FAILURES = (126, 127)
 
 
 NETWORK_MARKERS = ("enetunreach", "timed out", "network", "could not resolve host")
@@ -394,7 +395,7 @@ def job_alert_command(
 
     In mac mode, the router's default for a job without a route, it runs
     ``native`` unchanged. Without an executable router the command runs
-    directly. A failed router call raises like a failed notifier call.
+    directly.
     """
     router = JOB_ALERT_PATH
     if not os.access(router, os.X_OK):
@@ -422,6 +423,27 @@ def job_alert_command(
     return [*wrapped, "--", *native]
 
 
+def never_started(router: str, failure: Exception) -> bool:
+    """Whether a failed router call stopped before the router ran and sent anything.
+
+    ``env`` exits 126 or 127 when it can't run the router's interpreter. The
+    router can exit the same way after it showed or queued the alert: it passes
+    on the notifier's status, and gives 127 when the notifier times out. Only a
+    call that sends nothing, its help, tells the two apart.
+    """
+    if isinstance(failure, OSError):
+        return True
+    if getattr(failure, "returncode", None) not in ENV_LAUNCH_FAILURES:
+        return False
+    try:
+        probe = subprocess.run(
+            [router, "--help"], capture_output=True, timeout=15, check=False
+        )
+    except subprocess.TimeoutExpired:
+        return False
+    return probe.returncode in ENV_LAUNCH_FAILURES
+
+
 def send_alert(message: str, destination: str = "", kind: str = "action") -> None:
     binary = "/opt/homebrew/bin/terminal-notifier"
     executable = binary if Path(binary).exists() else shutil.which("terminal-notifier")
@@ -439,14 +461,23 @@ def send_alert(message: str, destination: str = "", kind: str = "action") -> Non
         *(["-open", destination] if destination else []),
     ]
     command = job_alert_command(native, kind, title, message, destination)
-    subprocess.run(
-        command,
-        capture_output=True,
-        text=True,
-        # The router may call the inbox and the Mac notifier in turn.
-        timeout=15 if command is native else 90,
-        check=True,
-    )
+    try:
+        subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            # The router may call the inbox and the Mac notifier in turn.
+            timeout=15 if command is native else 90,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        if command is native or not never_started(command[0], exc):
+            raise
+        LOG.warning(
+            "job-alert did not start; sending the Mac alert directly: %s",
+            (getattr(exc, "stderr", None) or str(exc)).strip(),
+        )
+        subprocess.run(native, capture_output=True, text=True, timeout=15, check=True)
 
 
 def notify(report: dict[str, Any], report_path: Path) -> None:
