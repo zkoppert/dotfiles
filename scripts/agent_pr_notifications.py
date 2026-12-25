@@ -177,7 +177,6 @@ def prune_idle(root, *, apply=False):
 
 
 def active_prs(root, *, now=None, budget=LOOKUP_BUDGET):
-    now = time.time() if now is None else now
     directory = root / "claims"
     # A missing installation is not evidence that no agents own work.
     paths = list(directory.iterdir())
@@ -197,6 +196,8 @@ def active_prs(root, *, now=None, budget=LOOKUP_BUDGET):
             if not directory.is_dir() or path.is_symlink():
                 raise
             continue
+        # Take the time after the read: a heartbeat can land mid-scan, and an earlier time would make it look future-dated.
+        read_at = time.time() if now is None else now
         if (record.get("version") != 1 or record.get("state") not in {"active", "idle"}
                 or not isinstance(record.get("prs"), list)
                 or any(not isinstance(pr, str) or canonical_pr(pr) != pr for pr in record["prs"])):
@@ -216,7 +217,7 @@ def active_prs(root, *, now=None, budget=LOOKUP_BUDGET):
             continue
         stamp = record.get("updated_at")
         if (type(stamp) not in {int, float} or not math.isfinite(stamp)
-                or not 0 <= now - stamp <= MAX_AGE):
+                or not 0 <= read_at - stamp <= MAX_AGE):
             raise ValueError(f"Stale agent heartbeat: {path.name}")
         active.update(record["prs"])
     return active

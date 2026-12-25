@@ -398,6 +398,25 @@ class OwnershipTests(unittest.TestCase):
                 self.assertIn(gate.WARNING, notify.call_args.args[0])
                 (self.root / "health.json").unlink()
 
+    def test_heartbeat_written_during_a_scan_keeps_ownership_without_a_warning(self):
+        self.claim()
+        record = gate.record_path(self.root, self.session)
+        claimed_at = json.loads(record.read_text())["updated_at"]
+        real = Path.read_text
+        beats = []
+
+        def beat_before_the_scan_reads(path, *args, **kwargs):
+            if path == record and not beats:
+                beats.append(path)
+                gate.update(self.root, self.session, self.pid, "heartbeat")
+            return real(path, *args, **kwargs)
+        with mock.patch.object(Path, "read_text", beat_before_the_scan_reads), mock.patch.object(gate, "native", return_value=0) as notify:
+            self.assertTrue(gate.check(self.root, PR))
+        self.assertEqual(len(beats), 1)
+        self.assertGreater(json.loads(record.read_text())["updated_at"], claimed_at)
+        notify.assert_not_called()
+        self.assertEqual(json.loads((self.root / "health.json").read_text())["error"], "")
+
     def test_malformed_partial_snapshot_overrides_even_a_confirmed_match(self):
         self.claim()
         (self.root / "claims/bad.json").write_text("{broken")
