@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -110,7 +111,7 @@ REAL_DOCKER_IMAGE = os.environ.get("DEPENDABOT_REPAIR_DOCKER_IMAGE")
 
 # A strict stand-in for the docker CLI: it rejects flags the real lane must not
 # need, records every invocation, and emulates read-only bind mounts.
-FAKE_DOCKER = """#!{python}
+FAKE_DOCKER = """\
 import json, os, shutil, subprocess, sys, tempfile
 args = sys.argv[1:]
 with open(os.environ["FAKE_DOCKER_LOG"], "a") as log:
@@ -119,9 +120,9 @@ if args[:1] in (["info"], ["pull"]):
     sys.exit(1 if os.environ.get("FAKE_DOCKER_MISSING") else 0)
 if args[:1] != ["run"]:
     sys.exit(125)
-flags = {{"--pull", "--network", "--cap-drop", "--security-opt", "--pids-limit",
-    "--memory", "--user", "--tmpfs", "--env", "--workdir", "--volume", "--entrypoint"}}
-index, env, mounts, workdir = 1, {{}}, {{}}, None
+flags = {"--pull", "--network", "--cap-drop", "--security-opt", "--pids-limit",
+    "--memory", "--user", "--tmpfs", "--env", "--workdir", "--volume", "--entrypoint"}
+index, env, mounts, workdir = 1, {}, {}, None
 while args[index].startswith("--"):
     flag = args[index]
     if flag in ("--rm", "--read-only"):
@@ -368,8 +369,12 @@ class LocalCodespace(repair.Codespace):
         bin_directory = temp / "codespace-bin"
         bin_directory.mkdir(exist_ok=True)
         if not REAL_DOCKER_IMAGE:
+            script = bin_directory / "docker.py"
+            script.write_text(FAKE_DOCKER)
+            # A "#!" line cannot hold an interpreter path that contains a space.
+            interpreter = shlex.quote(sys.executable)
             (bin_directory / "docker").write_text(
-                FAKE_DOCKER.format(python=sys.executable)
+                f'#!/bin/sh\nexec {interpreter} {shlex.quote(str(script))} "$@"\n'
             )
             (bin_directory / "docker").chmod(0o755)
         for name in ("container-home", "codespace-home", "work"):
@@ -774,6 +779,20 @@ class LaneTests(LaneHarness):
         self.assertHeld("codespace_unavailable", self.attempt())
         self.assertUnpublished()
         self.assertEqual([], self.codespace.docker_runs())
+
+    @unittest.skipIf(REAL_DOCKER_IMAGE, "the real Docker CLI replaces the fake")
+    def test_fake_docker_starts_when_the_interpreter_path_has_a_space(self):
+        interpreter = self.root / "virtual env" / "python"
+        interpreter.parent.mkdir()
+        interpreter.symlink_to(sys.executable)
+
+        with mock.patch.object(sys, "executable", str(interpreter)):
+            codespace = LocalCodespace(
+                self.api, str(self.root / "codespace"), self.store
+            )
+        result = codespace.run(["codespace", "ssh"], timeout=30, input="docker info")
+
+        self.assertEqual(0, result.returncode, codespace.outputs)
 
     def test_regression_test_that_passes_without_the_fix_never_publishes(self):
         trivial = PREAMBLE + (
