@@ -1175,7 +1175,7 @@ class DockerRuleCase(unittest.TestCase):
 
 
 class DockerDigestTests(DockerRuleCase):
-    """SCR-339 approved rule: same tag, official image, registry digest, passing CI."""
+    """Approved Docker digest refresh rule: same tag, official image, registry digest, passing CI."""
 
     def test_verified_digest_refresh_is_approved_and_merged_on_the_exact_head(self):
         result = self.handle()
