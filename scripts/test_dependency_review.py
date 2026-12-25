@@ -1555,7 +1555,7 @@ class OversizedConfigurationAPI(EvidenceAPI):
 
 
 class EarlyConfigurationHoldTests(unittest.TestCase):
-    """Intent: an oversized consumer configuration stops upstream downloads (DOTF-14)."""
+    """Intent: an oversized consumer configuration stops upstream downloads."""
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()

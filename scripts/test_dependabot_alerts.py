@@ -316,7 +316,7 @@ class AlertTests(unittest.TestCase):
         }
 
     def test_hourly_outage_sends_one_banner_then_one_recovery_line(self):
-        """SCR-339 part 4: 28 unreachable runs sent 28 banners and 28 failed gist publishes."""
+        """Regression: a 28-run outage sent 28 banners and 28 failed gist publishes. It must send one banner."""
         self.gist.side_effect = alerts.AutomationError(NETWORK_DOWN)
         for _ in range(28):
             alerts.publish(self.outage_report(), self.path)
