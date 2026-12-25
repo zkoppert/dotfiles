@@ -1296,6 +1296,122 @@ class AlertTests(unittest.TestCase):
         # A failed router call must not fall back to a second, direct notifier call.
         self.assertFalse(direct.exists())
 
+    def real_delivery(self, notifier_exit=0):
+        """Run real scratch scripts; returns the router's path and a notifier call reader."""
+        calls = self.path.parent / "notifier-calls"
+        notifier = self.path.parent / "notifier"
+        notifier.write_text(
+            f"#!/bin/sh\nprintf '%s|' \"$@\" >> '{calls}'\necho >> '{calls}'\n"
+            f"exit {notifier_exit}\n"
+        )
+        notifier.chmod(0o700)
+        router = self.path.parent / "job-alert"
+        for patch in (
+            self.without_homebrew_notifier(),
+            mock.patch.object(alerts.shutil, "which", return_value=str(notifier)),
+            mock.patch.object(alerts.subprocess, "run", side_effect=REAL_RUN),
+            mock.patch.object(alerts, "JOB_ALERT_PATH", router),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return router, lambda: (
+            calls.read_text().splitlines() if calls.exists() else []
+        )
+
+    def test_a_router_that_never_starts_sends_one_direct_mac_alert(self):
+        # Operating guide: the notifier runs directly when the router can't start.
+        routers = {
+            "interpreter missing": b"#!/nonexistent/python3\n",
+            "env exit 127": b"#!/usr/bin/env no-such-python3\n",
+            "env exit 126": b"#!/usr/bin/env /etc/hosts\n",
+            "not a program": b"\x00\x01\x02\x03",
+            "empty file": b"",
+            "directory": None,
+        }
+        directory = self.path.parent
+        for name, content in routers.items():
+            with self.subTest(router=name):
+                self.path = directory / name.replace(" ", "-") / "report.json"
+                self.path.parent.mkdir()
+                router, notifier_calls = self.real_delivery()
+                if content is None:
+                    router.mkdir()
+                else:
+                    router.write_bytes(content)
+                    router.chmod(0o700)
+                with self.assertLogs(alerts.LOG, "WARNING") as logs:
+                    alerts.publish(report(), self.path)
+                self.assertIn("job-alert did not start", logs.output[0])
+                saved = json.loads(self.path.read_text())
+                self.assertFalse(saved["notification_pending"])
+                self.assertEqual([], saved["errors"])
+                # The delivered problem stays silent on the next hourly run.
+                alerts.publish(report(), self.path)
+                self.assertEqual(
+                    [
+                        "-title|Dependabot needs attention|-message|1 new or changed item "
+                        "needs attention. Select to open the details."
+                        f"|-group|dependabot-automerge-help|-open|{GIST_URL}|"
+                    ],
+                    notifier_calls(),
+                )
+
+    def test_a_router_that_ran_keeps_the_alert_pending_on_env_launch_statuses(self):
+        # The router passes on its notifier's status and gives 127 when the notifier
+        # times out, so it can exit like env after it showed or queued the alert.
+        script = "#!/bin/sh\n[ \"$1\" = --help ] && exit 0\nexit {}\n"
+        router, notifier_calls = self.real_delivery()
+        for status in (126, 127):
+            with self.subTest(status=status):
+                self.path = self.path.with_name(f"report-{status}.json")
+                router.write_text(script.format(status))
+                router.chmod(0o700)
+                alerts.publish(report(), self.path)
+                saved = json.loads(self.path.read_text())
+                self.assertTrue(saved["notification_pending"])
+                self.assertIn(f"exit status {status}", saved["errors"][0])
+                router.write_text(script.format(0))
+                alerts.publish(report(), self.path)
+                self.assertFalse(
+                    json.loads(self.path.read_text())["notification_pending"]
+                )
+        self.assertEqual([], notifier_calls())
+
+    def test_a_router_that_hangs_keeps_the_alert_pending(self):
+        hang = subprocess.TimeoutExpired("job-alert", 90)
+        env_status = subprocess.CalledProcessError(127, "job-alert")
+        for name, results in {
+            "alert call": [hang],
+            "start check after an env status": [env_status, hang],
+        }.items():
+            with self.subTest(hangs=name), self.routed():
+                self.run.reset_mock()
+                self.run.side_effect = results
+                self.path = self.path.with_name(f"report-{len(results)}.json")
+                alerts.publish(report(), self.path)
+                self.assertTrue(
+                    json.loads(self.path.read_text())["notification_pending"]
+                )
+                router = str(self.path.parent / "job-alert")
+                self.assertEqual(
+                    [router] * len(results),
+                    [call.args[0][0] for call in self.run.call_args_list],
+                )
+
+    def test_a_failed_direct_alert_stays_pending_until_the_notifier_works(self):
+        router, notifier_calls = self.real_delivery(notifier_exit=7)
+        router.write_text("#!/usr/bin/env no-such-python3\n")
+        router.chmod(0o700)
+        alerts.publish(report(), self.path)
+        saved = json.loads(self.path.read_text())
+        self.assertTrue(saved["notification_pending"])
+        self.assertIn("exit status 7", saved["errors"][0])
+        self.assertEqual(1, len(notifier_calls()))
+        self.real_delivery()
+        alerts.publish(report(), self.path)
+        self.assertFalse(json.loads(self.path.read_text())["notification_pending"])
+        self.assertEqual(2, len(notifier_calls()))
+
     def test_interruption_after_a_clean_report_cannot_hide_a_recurring_error(self):
         alerts.publish({"decisions": [], "errors": ["worker failure: A"]}, self.path)
         with (

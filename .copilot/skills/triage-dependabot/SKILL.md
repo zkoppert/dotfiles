@@ -39,7 +39,7 @@ Report actionable holds and worker errors without claiming that pending work suc
 
 Normal runs send one summary that opens a secret gist for new or changed actionable problems.
 The summary goes through the local `job-alert` router when it is installed, which shows it as a macOS banner, in an inbox, or both.
-Without the router, or with no route for `triage-dependabot`, it stays a macOS banner.
+Without a router that can start, or with no route for `triage-dependabot`, it stays a macOS banner.
 Secret gists are unlisted; anyone with the URL can read them.
 Affected repository names and PR links can include private repositories.
 Anyone with the URL can also read earlier gist revisions.

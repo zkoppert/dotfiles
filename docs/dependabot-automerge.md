@@ -450,10 +450,13 @@ The router uses the route for the `triage-dependabot` job: Mac banners, an inbox
 A job without a route stays in mac mode.
 In mac mode, the router runs the same `terminal-notifier` call that the handler builds.
 Without an executable router, the handler runs that notifier call directly.
+When an executable router can't start, for example because `python3` is missing, the handler logs a warning and does the same.
+The alert is then one Mac banner, whatever the route.
 The handler builds the notifier call first, so every route needs `terminal-notifier` installed.
-A failed router call counts as a failed delivery.
+Any other failed router call counts as a failed delivery, because the router may already have shown or queued the alert.
+The handler doesn't make a second, direct notifier call for it.
+Exit 126 or 127 can mean either case, so the handler then runs `job-alert --help`, which sends nothing, to see whether the router starts.
 A failed delivery stays eligible for retry while the problem still applies.
-When the router call fails, the handler doesn't make a second, direct notifier call.
 A routed gist alert passes its secret gist link to the router, and an inbox note carries that link.
 The recovery line goes as a `recovered` alert. Every other alert goes as an `action` alert.
 Each send uses a fresh request id, because the inbox drops a later send that reuses an id.
