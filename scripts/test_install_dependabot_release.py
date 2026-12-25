@@ -1,11 +1,13 @@
 """A release must hold everything it needs and start before anyone pauses the job."""
 
 import contextlib
+import errno
 import io
 import json
 import os
 import plistlib
 import re
+import resource
 import shlex
 import subprocess
 import sys
@@ -327,36 +329,72 @@ class InstallTest(unittest.TestCase):
             for path in (self.agent, self.launcher, self.skill)
         }
 
-    def assert_failed_route_write_changes_no_route(self, failing):
-        commit(self.source)
-        self.set_enabled(False)
-        before = self.routes()
-        failing.parent.mkdir(parents=True, exist_ok=True)
-        failing.parent.chmod(0o500)
-        self.addCleanup(failing.parent.chmod, 0o700)
-        with self.assertRaises(PermissionError):
-            self.install()
-        self.assertIn("launchctl disable", self.calls())
-        self.assertEqual(before, self.routes())
-
     def write_previous_routes(self):
         previous = self.releases / "previous/.copilot/skills/triage-dependabot"
         previous.mkdir(parents=True)
-        write(self.agent, "previous agent\n")
+        plist = self.home / "checkout/agent.plist"
+        write(plist, "previous agent\n")
         write(self.launcher, f"#!/bin/sh\n{installer.MARKER}\n", 0o755)
-        self.skill.parent.mkdir(parents=True)
-        self.skill.symlink_to(previous)
+        for link, target in ((self.agent, plist), (self.skill, previous)):
+            link.parent.mkdir(parents=True)
+            link.symlink_to(target)
 
-    def test_previous_routes_return_when_the_skill_link_fails(self):
-        self.write_previous_routes()
-        self.assert_failed_route_write_changes_no_route(self.skill)
+    def fail_last_switch_on_a_full_disk(self):
+        """Fail the skill's rename, then refuse every later write but not renames."""
+        rename = os.replace
+        limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_FSIZE, limits)
 
-    def test_previous_routes_return_when_the_launcher_fails(self):
+        def replace(source, destination):
+            if Path(destination) == self.skill:
+                resource.setrlimit(resource.RLIMIT_FSIZE, (0, limits[1]))
+                raise OSError(errno.ENOSPC, "No space left on device")
+            rename(source, destination)
+
+        commit(self.source)
+        self.set_enabled(False)
+        with (
+            mock.patch("os.replace", replace),
+            self.assertRaisesRegex(OSError, "No space left"),
+        ):
+            self.install()
+
+    def test_failed_switch_returns_every_previous_route(self):
         self.write_previous_routes()
-        self.assert_failed_route_write_changes_no_route(self.launcher)
+        before = self.routes()
+        self.fail_last_switch_on_a_full_disk()
+        self.assertEqual(before, self.routes())
+        for route in (self.agent, self.launcher, self.skill):
+            self.assertEqual([route.name], os.listdir(route.parent))
+
+    def test_failed_switch_returns_a_link_whose_target_is_gone(self):
+        self.write_previous_routes()
+        self.agent.resolve().unlink()
+        before = self.routes()
+        self.fail_last_switch_on_a_full_disk()
+        self.assertEqual(before, self.routes())
 
     def test_failed_first_installation_leaves_no_route(self):
-        self.assert_failed_route_write_changes_no_route(self.skill)
+        self.fail_last_switch_on_a_full_disk()
+        self.assertEqual({None}, set(self.routes().values()))
+
+    def test_unwritable_folder_stops_before_any_route_changes(self):
+        self.write_previous_routes()
+        before = self.routes()
+        commit(self.source)
+        self.set_enabled(False)
+        self.skill.parent.chmod(0o500)
+        self.addCleanup(self.skill.parent.chmod, 0o700)
+        with (
+            mock.patch(
+                "install_dependabot_release.os.replace", wraps=os.replace
+            ) as move,
+            self.assertRaises(PermissionError),
+        ):
+            self.install()
+        self.assertEqual(before, self.routes())
+        switched = {Path(call.args[1]) for call in move.call_args_list}
+        self.assertFalse(switched & {self.agent, self.launcher, self.skill})
 
     def test_release_staged_without_a_needed_module_is_not_reused(self):
         commit(self.source)

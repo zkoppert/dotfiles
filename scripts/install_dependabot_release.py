@@ -10,6 +10,7 @@ import os
 import plistlib
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -85,35 +86,35 @@ def atomic_text(path, text, mode=0o600):
     os.replace(temporary, path)
 
 
-def point_link(link, target):
-    link.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=link.parent) as directory:
-        replacement = Path(directory) / link.name
-        replacement.symlink_to(target, target_is_directory=True)
-        os.replace(replacement, link)
+def switch_routes(writers):
+    """Switch every route, or leave them all as they were.
 
-
-@contextlib.contextmanager
-def restoring_routes(files, link):
-    """Put every route back when a later one can't be written."""
-    saved = {
-        path: (path.read_text(), path.stat().st_mode) if path.exists() else None
-        for path in files
-    }
-    target = os.readlink(link) if link.is_symlink() else None
-    try:
-        yield
-    except BaseException:
-        for path, previous in saved.items():
-            if previous is None:
-                path.unlink(missing_ok=True)
-            else:
-                atomic_text(path, *previous)
-        if target is None:
-            link.unlink(missing_ok=True)
-        else:
-            point_link(link, target)
-        raise
+    The new routes and copies of the old ones are written beside their
+    destinations first. The switch and its undo are then only renames, so a full
+    disk can't stop either one halfway.
+    """
+    with contextlib.ExitStack() as cleanup:
+        folders = {}
+        for route, write in writers.items():
+            route.parent.mkdir(parents=True, exist_ok=True)
+            folders[route] = folder = Path(
+                cleanup.enter_context(tempfile.TemporaryDirectory(dir=route.parent))
+            )
+            write(folder / "new")
+            if os.path.lexists(route):
+                shutil.copy2(route, folder / "old", follow_symlinks=False)
+        try:
+            for route, folder in folders.items():
+                os.replace(folder / "new", route)
+        except BaseException:
+            for route, folder in folders.items():
+                if os.path.lexists(folder / "new"):
+                    continue
+                if os.path.lexists(folder / "old"):
+                    os.replace(folder / "old", route)
+                else:
+                    route.unlink()
+            raise
 
 
 def seal_runtime(runtime):
@@ -380,19 +381,25 @@ def install(root, stage_only=False):
         + "\n",
     )
     subprocess.run(["launchctl", "disable", service], check=True)
+    entry_point = runtime / "bin/triage-dependabot"
     template = plistlib.loads(
         (runtime / "LaunchAgents/com.zkoppert.triage-dependabot.plist").read_bytes()
     )
-    template["ProgramArguments"] = [str(runtime / "bin/triage-dependabot")]
+    template["ProgramArguments"] = [str(entry_point)]
     template["RunAtLoad"] = False
-    with restoring_routes((agent, launcher), skill):
-        atomic_text(agent, plistlib.dumps(template).decode())
-        atomic_text(
-            launcher,
-            f'#!/bin/sh\n{MARKER}\nexec {shlex.quote(str(runtime / "bin/triage-dependabot"))} "$@"\n',
-            mode=0o700,
-        )
-        point_link(skill, runtime / ".copilot/skills/triage-dependabot")
+    switch_routes(
+        {
+            agent: lambda new: atomic_text(new, plistlib.dumps(template).decode()),
+            launcher: lambda new: atomic_text(
+                new,
+                f'#!/bin/sh\n{MARKER}\nexec {shlex.quote(str(entry_point))} "$@"\n',
+                mode=0o700,
+            ),
+            skill: lambda new: new.symlink_to(
+                runtime / ".copilot/skills/triage-dependabot", target_is_directory=True
+            ),
+        }
+    )
     print(
         json.dumps(
             {

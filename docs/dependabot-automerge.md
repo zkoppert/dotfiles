@@ -536,7 +536,7 @@ The installer stages and starts the release first, so a broken release fails bef
 Next it runs the live reviewer isolation tests, which use Copilot, and a full `--dry-run` preview.
 Any error up to this point leaves the routes unchanged.
 Then it saves the old routes under `installation-backups`. It points the LaunchAgent, the local launcher, and the triage skill at the release.
-If one of those three writes fails, it puts back all the old routes.
+It switches all three or none: after an error, the old routes are back.
 Don't fall back to the historical notification runner.
 The installer leaves the job disabled.
 Set `enabled: true` and enable `com.zkoppert.triage-dependabot` with `launchctl`.
