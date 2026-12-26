@@ -34,6 +34,53 @@ def scope_policy(excluded=()):
     }
 
 
+# Scan starts and held updates as the job recorded them on 2026-12-26 (DOTF-277).
+FIRST_SCAN = "2026-12-26T11:00:06.497080+00:00"
+SECOND_SCAN = "2026-12-26T12:00:06.496664+00:00"
+THIRD_SCAN = "2026-12-26T13:00:03.983077+00:00"
+INNERSOURCE = "github-community-projects/measure-innersource"
+HELD = {
+    275: (
+        "9258a61d25ce60a935f966106cca9654e7f8a7d8",
+        "source_unavailable",
+        "security review unavailable: patch unavailable: uv.lock",
+    ),
+    276: (
+        "ec07648f8de0b8a555e874a293cd031a381246a7",
+        "large_review_required",
+        "security review unavailable: file exceeds the inline source-review "
+        "limit: lib/entry-points.js",
+    ),
+}
+
+
+def scan(started, *numbers, errors=()):
+    return {
+        "started_at": started,
+        "scope_confirmed": True,
+        "scope": {
+            "organizations": ["github-community-projects"],
+            "repositories": [],
+            "exclude_repositories": [],
+        },
+        "completed_repositories": [INNERSOURCE],
+        "failed_prs": [],
+        "decisions": [
+            {
+                "repo": INNERSOURCE,
+                "number": number,
+                "sha": HELD[number][0],
+                "action": "hold",
+                "reason_code": HELD[number][1],
+                "reason": HELD[number][2],
+                "url": f"https://github.com/{INNERSOURCE}/pull/{number}",
+            }
+            for number in numbers
+        ],
+        "errors": list(errors),
+    }
+
+
 def report():
     return {
         "scope_confirmed": True,
@@ -160,6 +207,100 @@ class AlertTests(unittest.TestCase):
             )
 
         return mock.patch.object(alerts.Path, "exists", new=exists)
+
+    def delivered(self):
+        return sorted(
+            key.partition("@")[0].rpartition("#")[2]
+            for key in json.loads(self.path.with_suffix(".alerts.json").read_text())
+        )
+
+    def test_an_update_merged_inside_the_wait_sends_nothing(self):
+        # DOTF-278: DOTF-277's case, held at 3:00 and 4:00, merged before 5:00.
+        for payload in (
+            scan(FIRST_SCAN, 276, 275),
+            scan(SECOND_SCAN, 276, 275),
+            scan(THIRD_SCAN),
+        ):
+            alerts.publish(payload, self.path)
+            self.assertEqual([], self.delivered())
+        self.run.assert_not_called()
+        self.gist.assert_not_called()
+
+    def test_an_update_still_held_after_two_hours_alerts_once(self):
+        # DOTF-278: measured between scan starts, with five minutes of tolerance.
+        for second_rescan, sends in (
+            ("2026-12-26T12:55:06.497080+00:00", 1),
+            ("2026-12-26T12:55:06.497079+00:00", 0),
+        ):
+            with self.subTest(second_rescan=second_rescan):
+                self.run.reset_mock()
+                path = self.path.with_name(f"wait-{sends}.json")
+                alerts.publish(scan(FIRST_SCAN, 276), path)
+                self.run.assert_not_called()
+                alerts.publish(scan(second_rescan, 276), path)
+                self.assertEqual(sends, self.run.call_count)
+                if sends:
+                    alerts.publish(scan("2026-12-26T14:00:06+00:00", 276), path)
+                    self.assertEqual(1, self.run.call_count)
+
+    def test_the_gist_count_and_alerts_file_leave_out_a_waiting_update(self):
+        # DOTF-278: the GitHub monitor reads an alerts-file key as a delivered note.
+        alerts.publish(scan(FIRST_SCAN, 276), self.path)
+        alerts.publish(scan(THIRD_SCAN, 276, 275), self.path)
+        self.assertEqual(["276"], self.delivered())
+        self.assertIn("1 new or changed item needs", self.banners()[0])
+        body = alerts.report_markdown(self.gist.call_args.args[0])
+        self.assertIn(f"{INNERSOURCE}/pull/276", body)
+        self.assertNotIn(f"{INNERSOURCE}/pull/275", body)
+
+    def test_a_new_commit_or_reason_does_not_restart_the_wait(self):
+        # DOTF-278: one timer for each pull request.
+        alerts.publish(scan(FIRST_SCAN, 276), self.path)
+        changed = scan(SECOND_SCAN, 276)
+        changed["decisions"][0].update(sha=HELD[275][0], reason_code=HELD[275][1])
+        alerts.publish(changed, self.path)
+        self.run.assert_not_called()
+        alerts.publish({**changed, "started_at": THIRD_SCAN}, self.path)
+        self.assertEqual(1, self.run.call_count)
+
+    def test_a_scan_that_no_longer_holds_an_update_restarts_its_wait(self):
+        # DOTF-278: a merge, a close or a released hold clears the timer.
+        alerts.publish(scan(FIRST_SCAN, 276), self.path)
+        alerts.publish(scan(SECOND_SCAN), self.path)
+        alerts.publish(scan(THIRD_SCAN, 276), self.path)
+        self.run.assert_not_called()
+
+    def test_a_failed_read_keeps_the_timer_and_its_error_does_not_wait(self):
+        # DOTF-278: scan errors keep today's timing and do not clear a hold.
+        alerts.publish(scan(FIRST_SCAN, 276), self.path)
+        failed = scan(SECOND_SCAN, errors=[f"{INNERSOURCE}#276: timed out"])
+        failed["failed_prs"] = [f"{INNERSOURCE}#276"]
+        alerts.publish(failed, self.path)
+        self.assertEqual(1, self.run.call_count)
+        self.assertIn("1 new or changed item needs", self.banners()[0])
+        alerts.publish(scan(THIRD_SCAN, 276), self.path)
+        self.assertEqual(2, self.run.call_count)
+
+    def test_an_unreadable_timer_file_alerts_and_a_failed_delivery_stays_due(self):
+        # DOTF-278: losing the timers must not drop or delay an alert.
+        for content in ("not JSON", "[]", '{"a#1": "2026-12-26T11:00:00"}'):
+            with self.subTest(content=content):
+                self.run.reset_mock()
+                path = self.path.with_name(f"unreadable-{len(content)}.json")
+                path.with_suffix(".timers.json").write_text(content)
+                self.run.side_effect = subprocess.TimeoutExpired("notifier", 15)
+                alerts.publish(scan(FIRST_SCAN, 276), path)
+                self.run.side_effect = None
+                alerts.publish(scan(SECOND_SCAN, 276), path)
+                self.assertFalse(json.loads(path.read_text())["notification_pending"])
+                self.assertEqual(2, self.run.call_count)
+
+    def test_a_previously_held_update_without_a_timer_alerts(self):
+        # DOTF-278: the first scan after installation, or after a lost timer.
+        alerts.publish(scan(FIRST_SCAN, 276), self.path)
+        self.path.with_suffix(".timers.json").unlink()
+        alerts.publish(scan(SECOND_SCAN, 276), self.path)
+        self.assertEqual(1, self.run.call_count)
 
     def snapshot(self):
         snapshots = (self.path.parent / "report-alerts").glob("*.json")
@@ -837,13 +978,13 @@ class AlertTests(unittest.TestCase):
                 second_inside.set()
             original_publish(payload, path)
 
-        def gated(payload, path):
+        def gated(payload, path, previously_held):
             if payload is first:
                 payload["notification_attempted"] = True
                 entered.set()
                 release.wait(5)
                 raise OSError("delivery unavailable")
-            original_notify(payload, path)
+            original_notify(payload, path, previously_held)
 
         def run_second():
             attempted.set()
