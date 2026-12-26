@@ -410,7 +410,9 @@ The full repository scope, raw logs, review findings, and source patches stay lo
 Startup failure reports withhold PR references until a scan confirms the current scope.
 Unconfirmed holds stay queued locally and aren't acknowledged as delivered.
 Unchanged issues stay silent. A new revision, changed reason, or recurring issue after resolution can alert again.
-Pending CI, mergeability calculations, and rebase waits don't trigger alerts.
+A recurring hold waits two hours again. A new revision or changed reason doesn't restart a running timer.
+Pending CI, mergeability calculations, and rebase waits don't start an alert.
+A held update keeps its timer through a wait on the same commit, so it can alert then.
 Disabled configuration and overlapping worker invocations stay silent after startup.
 A separate helper reports bootstrap failures before the worker starts; this helper needs no third-party Python packages.
 Dry-run and help requests suppress bootstrap alerts too.
@@ -443,6 +445,29 @@ Otherwise the handler keeps the record and tries again on a later clean scan.
 A failed recovery send also logs a warning.
 The notifier uses the native Homebrew executable when available, rather than a potentially incompatible Ruby shim.
 Dry runs never send alerts. macOS notification settings and Focus mode still control presentation.
+
+### How long does a held update wait?
+Someone often merges a held update soon after it opens, so a new hold doesn't alert at once.
+The handler alerts when a scan still holds the update two hours after the first scan that held it.
+It measures between scan start times and allows five minutes of early start.
+In hourly runs, the first scan and the next one stay quiet, and the third one alerts.
+Time counts through sleep, so the first scan after a long sleep can alert.
+
+Each pull request has one timer. A new commit or a changed reason doesn't restart it.
+A scan that decides wait or rebase on the same commit keeps the hold, so the timer runs on.
+That scan can send the alert when the two hours are over.
+The timer clears when the update stops being held, for example after a merge or a close.
+A new commit that is still waiting for CI isn't held, so it also clears the timer.
+A scan that can't read the pull request keeps the timer.
+The gist and the alert count leave out updates that are still in the wait.
+Scan errors, startup failures, outage notices and recovery lines don't wait.
+
+The timers live beside the report in `dependabot-automerge.timers.json`.
+They stay out of the alerts file.
+A separate GitHub notification monitor reads a key in that file as a delivered note.
+The handler alerts at once when it can't read the timer file or the scan start time.
+It also alerts at once when the previous report held an update that has no timer.
+This covers the first scan after installation. The latest report lists waiting updates in `waiting_updates`.
 
 ### Route alerts through job-alert
 When `~/.local/bin/job-alert` is installed and executable, each alert goes through that local router.

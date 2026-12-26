@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import fcntl
 import hashlib
 import json
@@ -27,6 +28,10 @@ LOG = logging.getLogger("dependabot-automerge")
 GROUP = "dependabot-automerge-help"
 JOB_ALERT_PATH = Path.home() / ".local/bin/job-alert"
 ENV_LAUNCH_FAILURES = (126, 127)
+# A held update is often merged by hand soon after it opens. Wait before alerting.
+ALERT_WAIT = dt.timedelta(hours=2)
+# Hourly scans don't start exactly an hour apart, so the second rescan can be early.
+ALERT_WAIT_TOLERANCE = dt.timedelta(minutes=5)
 
 
 NETWORK_MARKERS = ("enetunreach", "timed out", "network", "could not resolve host")
@@ -74,15 +79,78 @@ def save(path: Path, payload: Any) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def identity_of(item: dict[str, Any]) -> str:
+    return f"{item['repo']}#{item['number']}"
+
+
 def held_decisions(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Held updates to tell the operator about, without those still in the wait."""
     scope = confirmed_scope(report)
     if scope is None:
         return []
+    waiting = set(report.get("waiting_updates", []))
     return [
         item
         for item in [*report.get("previous_holds", []), *report.get("decisions", [])]
-        if item["action"] == "hold" and in_scope(item["repo"], scope)
+        if item["action"] == "hold"
+        and in_scope(item["repo"], scope)
+        and identity_of(item) not in waiting
     ]
+
+
+def scan_time(value: Any) -> dt.datetime:
+    parsed = dt.datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        raise ValueError("scan time has no time zone")
+    return parsed
+
+
+def waiting_updates(
+    report: dict[str, Any], report_path: Path, previously_held: set[str] | None
+) -> list[str]:
+    """Held updates still inside the wait; saves one first-held time for each.
+
+    The times stay out of the alerts file, where the GitHub monitor reads a key
+    as a delivered note.
+    """
+    report.pop("waiting_updates", None)
+    scope = confirmed_scope(report)
+    if scope is None:
+        return []
+    try:
+        started = scan_time(report.get("started_at"))
+    except (TypeError, ValueError):
+        return []  # The wait can't be measured, so nothing waits.
+    timers_path = report_path.with_suffix(".timers.json")
+    unreadable = False
+    timers = {}
+    try:
+        stored = json.loads(timers_path.read_text())
+        timers = {key: scan_time(value) for key, value in stored.items()}
+    except FileNotFoundError:
+        pass
+    except (AttributeError, TypeError, ValueError, OSError) as exc:
+        LOG.warning("Alert timers unreadable; alerting without the wait: %s", exc)
+        unreadable = True
+    kept = {}
+    waiting = []
+    for identity in sorted({identity_of(item) for item in held_decisions(report)}):
+        first = timers.get(identity)
+        if unreadable or (first is None and identity in (previously_held or ())):
+            # Backdated so the update stays due if this delivery fails.
+            first = started - ALERT_WAIT
+        elif previously_held is not None and identity not in previously_held:
+            # A timer the last report did not hold is left over from a failed save.
+            first = None
+        kept[identity] = first or started
+        if started - kept[identity] < ALERT_WAIT - ALERT_WAIT_TOLERANCE:
+            waiting.append(identity)
+    try:
+        save(timers_path, {key: value.isoformat() for key, value in kept.items()})
+    except OSError:
+        # The next scan finds a held update without a timer and alerts.
+        LOG.warning("Unable to save alert timers")
+    return waiting
 
 
 def actionable(report: dict[str, Any]) -> dict[str, tuple[str, str]]:
@@ -480,7 +548,10 @@ def send_alert(message: str, destination: str = "", kind: str = "action") -> Non
         subprocess.run(native, capture_output=True, text=True, timeout=15, check=True)
 
 
-def notify(report: dict[str, Any], report_path: Path) -> None:
+def notify(
+    report: dict[str, Any], report_path: Path, previously_held: set[str] | None
+) -> None:
+    report["waiting_updates"] = waiting_updates(report, report_path, previously_held)
     state_path = report_path.with_suffix(".alerts.json")
     try:
         previous = (
@@ -649,6 +720,7 @@ def recover(report: dict[str, Any], report_path: Path) -> None:
 def _publish(report: dict[str, Any], path: Path) -> None:
     report.pop("previous_errors", None)
     report["notification_attempted"] = False
+    previously_held: set[str] | None = set()
     try:
         previous = json.loads(path.read_text()) if path.exists() else {}
         if not isinstance(previous, dict):
@@ -685,6 +757,8 @@ def _publish(report: dict[str, Any], path: Path) -> None:
         ]:
             if not isinstance(held, dict):
                 raise TypeError("previous decisions must be mappings")
+            if held.get("action") == "hold":
+                previously_held.add(identity_of(held))
             if held.get("action") != "hold" or (
                 scope is not None and not in_scope(held["repo"], scope)
             ):
@@ -708,6 +782,7 @@ def _publish(report: dict[str, Any], path: Path) -> None:
         report["previous_holds"] = list(retained.values())
     except (OSError, TypeError, ValueError, KeyError) as exc:
         report["errors"].append(f"previous alert report unavailable: {exc}")
+        previously_held = None
     report["notification_pending"] = True
     history_invalid = report.get("alert_history_invalid", False)
     # A stopped publication cannot prove which history changes reached disk.
@@ -715,7 +790,7 @@ def _publish(report: dict[str, Any], path: Path) -> None:
     save(path, report)
     report["alert_history_invalid"] = history_invalid
     try:
-        notify(report, path)
+        notify(report, path, previously_held)
         report["notification_pending"] = False
     except AlertHistoryError as exc:
         message = f"alert history persistence failed: {exc}"
