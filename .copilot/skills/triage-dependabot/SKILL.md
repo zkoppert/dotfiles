@@ -38,6 +38,7 @@ Distinguish completed merges from proposed actions in dry runs.
 Report actionable holds and worker errors without claiming that pending work succeeded.
 
 Normal runs send one summary that opens a secret gist for new or changed actionable problems.
+A held update alerts only when it's still held two hours after its first holding scan; `waiting_updates` in the report lists those still waiting.
 The summary goes through the local `job-alert` router when it is installed, which shows it as a macOS banner, in an inbox, or both.
 Without a router that can start, or with no route for `triage-dependabot`, it stays a macOS banner.
 Secret gists are unlisted; anyone with the URL can read them.

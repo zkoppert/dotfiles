@@ -34,7 +34,7 @@ def scope_policy(excluded=()):
     }
 
 
-# Scan starts and held updates as the job recorded them on 2026-12-26 (DOTF-277).
+# Scan starts and held updates as the job recorded them on 2026-12-26.
 FIRST_SCAN = "2026-12-26T11:00:06.497080+00:00"
 SECOND_SCAN = "2026-12-26T12:00:06.496664+00:00"
 THIRD_SCAN = "2026-12-26T13:00:03.983077+00:00"
@@ -215,7 +215,7 @@ class AlertTests(unittest.TestCase):
         )
 
     def test_an_update_merged_inside_the_wait_sends_nothing(self):
-        # DOTF-278: DOTF-277's case, held at 3:00 and 4:00, merged before 5:00.
+        # Operating guide: held at 3:00 and 4:00, merged before 5:00, no alert.
         for payload in (
             scan(FIRST_SCAN, 276, 275),
             scan(SECOND_SCAN, 276, 275),
@@ -227,7 +227,7 @@ class AlertTests(unittest.TestCase):
         self.gist.assert_not_called()
 
     def test_an_update_still_held_after_two_hours_alerts_once(self):
-        # DOTF-278: measured between scan starts, with five minutes of tolerance.
+        # Operating guide: measured between scan starts, with five minutes of tolerance.
         for second_rescan, sends in (
             ("2026-12-26T12:55:06.497080+00:00", 1),
             ("2026-12-26T12:55:06.497079+00:00", 0),
@@ -244,7 +244,7 @@ class AlertTests(unittest.TestCase):
                     self.assertEqual(1, self.run.call_count)
 
     def test_the_gist_count_and_alerts_file_leave_out_a_waiting_update(self):
-        # DOTF-278: the GitHub monitor reads an alerts-file key as a delivered note.
+        # Operating guide: the GitHub monitor reads an alerts-file key as a delivered note.
         alerts.publish(scan(FIRST_SCAN, 276), self.path)
         alerts.publish(scan(THIRD_SCAN, 276, 275), self.path)
         self.assertEqual(["276"], self.delivered())
@@ -254,7 +254,7 @@ class AlertTests(unittest.TestCase):
         self.assertNotIn(f"{INNERSOURCE}/pull/275", body)
 
     def test_a_new_commit_or_reason_does_not_restart_the_wait(self):
-        # DOTF-278: one timer for each pull request.
+        # Operating guide: one timer for each pull request.
         alerts.publish(scan(FIRST_SCAN, 276), self.path)
         changed = scan(SECOND_SCAN, 276)
         changed["decisions"][0].update(sha=HELD[275][0], reason_code=HELD[275][1])
@@ -264,14 +264,14 @@ class AlertTests(unittest.TestCase):
         self.assertEqual(1, self.run.call_count)
 
     def test_a_scan_that_no_longer_holds_an_update_restarts_its_wait(self):
-        # DOTF-278: a merge, a close or a released hold clears the timer.
+        # Operating guide: the timer clears when the update stops being held.
         alerts.publish(scan(FIRST_SCAN, 276), self.path)
         alerts.publish(scan(SECOND_SCAN), self.path)
         alerts.publish(scan(THIRD_SCAN, 276), self.path)
         self.run.assert_not_called()
 
     def test_a_failed_read_keeps_the_timer_and_its_error_does_not_wait(self):
-        # DOTF-278: scan errors keep today's timing and do not clear a hold.
+        # Operating guide: scan errors don't wait and don't clear a hold.
         alerts.publish(scan(FIRST_SCAN, 276), self.path)
         failed = scan(SECOND_SCAN, errors=[f"{INNERSOURCE}#276: timed out"])
         failed["failed_prs"] = [f"{INNERSOURCE}#276"]
@@ -282,7 +282,7 @@ class AlertTests(unittest.TestCase):
         self.assertEqual(2, self.run.call_count)
 
     def test_an_unreadable_timer_file_alerts_and_a_failed_delivery_stays_due(self):
-        # DOTF-278: losing the timers must not drop or delay an alert.
+        # Operating guide: losing the timers must not drop or delay an alert.
         for content in ("not JSON", "[]", '{"a#1": "2026-12-26T11:00:00"}'):
             with self.subTest(content=content):
                 self.run.reset_mock()
@@ -296,7 +296,7 @@ class AlertTests(unittest.TestCase):
                 self.assertEqual(2, self.run.call_count)
 
     def test_a_previously_held_update_without_a_timer_alerts(self):
-        # DOTF-278: the first scan after installation, or after a lost timer.
+        # Operating guide: the first scan after installation, or after a lost timer.
         alerts.publish(scan(FIRST_SCAN, 276), self.path)
         self.path.with_suffix(".timers.json").unlink()
         alerts.publish(scan(SECOND_SCAN, 276), self.path)
