@@ -270,6 +270,28 @@ class AlertTests(unittest.TestCase):
         alerts.publish(scan(THIRD_SCAN, 276), self.path)
         self.run.assert_not_called()
 
+    def test_a_timer_left_by_a_failed_clear_does_not_shorten_the_next_wait(self):
+        # Operating guide: the timer clears when the update stops being held.
+        real_save = alerts.save
+
+        def save(path, value):
+            if path.name.endswith(".timers.json"):
+                raise OSError("No space left on device")
+            real_save(path, value)
+
+        alerts.publish(scan(FIRST_SCAN, 276), self.path)
+        with mock.patch.object(alerts, "save", new=save):
+            alerts.publish(scan(SECOND_SCAN), self.path)
+        alerts.publish(scan(THIRD_SCAN, 276), self.path)
+        self.run.assert_not_called()
+
+    def test_an_unreadable_previous_report_keeps_the_timers(self):
+        # Operating guide: losing state must not drop or delay an alert.
+        alerts.publish(scan(FIRST_SCAN, 276), self.path)
+        self.path.write_text("not JSON")
+        alerts.publish(scan(THIRD_SCAN, 276), self.path)
+        self.assertIn("276", self.delivered())
+
     def test_a_failed_read_keeps_the_timer_and_its_error_does_not_wait(self):
         # Operating guide: scan errors don't wait and don't clear a hold.
         alerts.publish(scan(FIRST_SCAN, 276), self.path)

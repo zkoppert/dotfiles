@@ -106,7 +106,7 @@ def scan_time(value: Any) -> dt.datetime:
 
 
 def waiting_updates(
-    report: dict[str, Any], report_path: Path, previously_held: set[str]
+    report: dict[str, Any], report_path: Path, previously_held: set[str] | None
 ) -> list[str]:
     """Held updates still inside the wait; saves one first-held time for each.
 
@@ -136,9 +136,12 @@ def waiting_updates(
     waiting = []
     for identity in sorted({identity_of(item) for item in held_decisions(report)}):
         first = timers.get(identity)
-        if unreadable or (first is None and identity in previously_held):
+        if unreadable or (first is None and identity in (previously_held or ())):
             # Backdated so the update stays due if this delivery fails.
             first = started - ALERT_WAIT
+        elif previously_held is not None and identity not in previously_held:
+            # A timer the last report did not hold is left over from a failed save.
+            first = None
         kept[identity] = first or started
         if started - kept[identity] < ALERT_WAIT - ALERT_WAIT_TOLERANCE:
             waiting.append(identity)
@@ -546,7 +549,7 @@ def send_alert(message: str, destination: str = "", kind: str = "action") -> Non
 
 
 def notify(
-    report: dict[str, Any], report_path: Path, previously_held: set[str]
+    report: dict[str, Any], report_path: Path, previously_held: set[str] | None
 ) -> None:
     report["waiting_updates"] = waiting_updates(report, report_path, previously_held)
     state_path = report_path.with_suffix(".alerts.json")
@@ -717,7 +720,7 @@ def recover(report: dict[str, Any], report_path: Path) -> None:
 def _publish(report: dict[str, Any], path: Path) -> None:
     report.pop("previous_errors", None)
     report["notification_attempted"] = False
-    previously_held: set[str] = set()
+    previously_held: set[str] | None = set()
     try:
         previous = json.loads(path.read_text()) if path.exists() else {}
         if not isinstance(previous, dict):
@@ -779,6 +782,7 @@ def _publish(report: dict[str, Any], path: Path) -> None:
         report["previous_holds"] = list(retained.values())
     except (OSError, TypeError, ValueError, KeyError) as exc:
         report["errors"].append(f"previous alert report unavailable: {exc}")
+        previously_held = None
     report["notification_pending"] = True
     history_invalid = report.get("alert_history_invalid", False)
     # A stopped publication cannot prove which history changes reached disk.
