@@ -183,6 +183,11 @@ The detailed rules moved to `github-operations`. Load `gh-axi` first and `github
 The detailed rules moved to `actions-security`. Load that skill before changing or reviewing workflow files or action metadata.
 
 ## Git & Version Control
+- Before coding, list the change as small steps. Each step does one thing.
+- Make one commit for each step. Don't start the next step until the current step works.
+- When a step changes behavior, include its tests in the same commit. Tests stay optional under the `relaxed` profile.
+- Keep refactors, renames, and behavior changes in separate commits.
+- Name what changed in the summary line. If the summary needs "and", split the commit.
 - Commit messages should be clear and descriptive with a summary line and body when needed
 - Always include the Co-authored-by trailer for Copilot: `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>`
 - Always include a `Signed-off-by` trailer in commit messages (use `--signoff` flag) to satisfy DCO checks
