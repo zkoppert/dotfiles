@@ -2,7 +2,7 @@
   "schema_version": 2,
   "baseline": {
     "path": "tests/fixtures/instruction-migration/global-instructions-2026-11-06.txt",
-    "sha256": "6b7fcbf3476d53c5fbba3d4f2ac25d238a70f48338822aa4c11a82f96788886a"
+    "sha256": "6ce966d3893cac107a32fb884ebb9ae93ad0efc384d1d7617f5cf7e5152c5290"
   },
   "blocks": [
     {
@@ -95,49 +95,49 @@
     },
     {
       "id": "Git & Version Control",
-      "sha256": "69ad2c782387bc805601484a4f9d7bfa35f47f78c09a616444f773c974fd7ca5",
+      "sha256": "9df6c80f1b45aff3d27bfa6ea8b18a9d6b1ff1b6749c18b9bfbfd1212280a87b",
       "source_start_line": 319,
-      "source_end_line": 330,
+      "source_end_line": 329,
       "destination": ".github/copilot-instructions.md",
       "scope": "Always loaded global guidance."
     },
     {
       "id": "Excel & Report Generation",
       "sha256": "4019864844f59029d6f40616d6143a7bcf124ac99c41828efdf40b6015d2b32f",
-      "source_start_line": 331,
-      "source_end_line": 336,
+      "source_start_line": 330,
+      "source_end_line": 335,
       "destination": ".copilot/skills/spreadsheet-report-generation/SKILL.md",
       "scope": "Every spreadsheet and generated-report task."
     },
     {
       "id": "Writing Style",
       "sha256": "a5a8e2bf67bcdecd1ec2996475aa952c4cd36e888e9c2bfde2ea1a786037f7d5",
-      "source_start_line": 337,
-      "source_end_line": 477,
+      "source_start_line": 336,
+      "source_end_line": 476,
       "destination": ".github/copilot-instructions.md",
       "scope": "Always loaded global guidance."
     },
     {
       "id": "File & Project Organization",
       "sha256": "b8b671261221963f3c33ba8b22f8ed17f049582af73a6572da20f55fead135dc",
-      "source_start_line": 478,
-      "source_end_line": 483,
+      "source_start_line": 477,
+      "source_end_line": 482,
       "destination": ".copilot/skills/engineering-practices/SKILL.md",
       "scope": "Every project-structure change."
     },
     {
       "id": "macOS Environment",
       "sha256": "3866f0545d343eb55787211fc1100e51d6eddaf028ee4891e6b5df15dc1fa1e8",
-      "source_start_line": 484,
-      "source_end_line": 490,
+      "source_start_line": 483,
+      "source_end_line": 489,
       "destination": ".github/copilot-instructions.md",
       "scope": "Always loaded global guidance."
     },
     {
       "id": "My Open Source GitHub Actions: Shared Patterns",
       "sha256": "317f3c347caa65d8b6551bb6ccec834f02f39c628c9c2cc48588a059024c9884",
-      "source_start_line": 491,
-      "source_end_line": 567,
+      "source_start_line": 490,
+      "source_end_line": 566,
       "destination": ".copilot/skills/open-source-actions-maintenance/SKILL.md",
       "scope": "Every task in the named shared-architecture repositories."
     }
