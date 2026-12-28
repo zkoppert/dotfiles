@@ -317,6 +317,11 @@ When creating or modifying GitHub Actions workflows:
 5. When filtering activity data for reports, exclude Dependabot PRs from summaries (they add noise)
 
 ## Git & Version Control
+- Before coding, list the change as small steps. Each step does one thing.
+- Make one commit for each step. Don't start the next step until the current step works.
+- When a step changes behavior, include its tests in the same commit. Tests stay optional under the `relaxed` profile.
+- Keep refactors, renames, and behavior changes in separate commits.
+- Name what changed in the summary line. If the summary needs "and", split the commit.
 - Commit messages should be clear and descriptive with a summary line and body when needed
 - Always include a `Signed-off-by` trailer in commit messages (use `--signoff` flag) to satisfy DCO checks
 - Use `--ff-only` for pulls to avoid unexpected merge commits
