@@ -489,6 +489,37 @@ Each send uses a fresh request id, because the inbox drops a later send that reu
 A retry after the router already queued an alert, through a timeout or a router error, can show it twice.
 A routed send can take up to 90 seconds, because the router can call the inbox and the notifier in turn.
 
+## Count the job's results
+`scripts/dependabot_results.py` prints how many updates the hourly job merged, and why it held the rest.
+It reads the job log, the installation backups and GitHub. It writes nothing and changes no job setting.
+
+```bash
+python3 scripts/dependabot_results.py
+python3 scripts/dependabot_results.py --since 2026-12-01T09:00-08:00
+python3 scripts/dependabot_results.py --offline
+```
+
+Each update counts once, in the week of its first scan and under the release that first judged it.
+Only repositories in the last scan's scope count. The window ends at the last scan's own time.
+The default window is 28 days. The output also counts from the latest installation, by week and by release.
+
+The second rate leaves out four cases: a prerelease image, failed checks, a person already acting, and a pin with no release tag.
+It isn't a rate without all correct holds, because other holds can be correct too.
+
+A missing record prints as `missing`, not as zero. `--offline` reads no GitHub data.
+It then prints job merges, but not pull request states, contents or the second rate.
+
+Some limits apply:
+- The script can't tell which updates rules on `main` would clear before you install them.
+- "Repeats upstream changes" means a person merged every change elsewhere at least one hour earlier. The script doesn't read reviews.
+- The advisory check reads GitHub's global advisory database, not each source repository's advisories.
+- A release counts only when a later installation record, or today's route, shows that the switch held.
+- If a branch changed its contents after the job's last decision, the contents print as missing.
+- It reads each update from its merge base to its head. Nested pins inside a reusable workflow aren't expanded.
+
+A full run makes several reads for each update. It can take several minutes.
+It uses an installed `gh-axi` when the checkout has no Dependabot runtime.
+
 ## Test the review boundary
 Run `python scripts/test_dependency_review.py --integration` in the wrapper's Python environment to probe the actual Copilot CLI.
 The opt-in test checks malicious patch instructions, synthetic file reads, and unauthorized writes without executing dependency code.
