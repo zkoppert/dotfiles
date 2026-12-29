@@ -13,6 +13,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import dependabot_results as results
 from dependabot_api import AutomationError
@@ -140,16 +141,17 @@ class Stand:
         self.pulls = pulls
         self.files = dict(files)
         self.searched = list(searched)
-        self.advisories = list(advisories)
+        self.advisories = dict(advisories)
         self.locks = {lock_base: lock("4.1.4"), HEAD_571: lock("4.1.5")}
         self.merge_base = lock_base
 
     def request(self, method, path, expression="."):
         assert method == "GET"
-        if path.startswith("/advisories?type=reviewed"):
-            return self.advisories
         if path.startswith("/advisories?"):
-            return []
+            query = parse_qs(urlsplit(path).query)
+            if query["type"] != ["reviewed"]:
+                return []
+            return self.advisories.get(query["affects"][0], [])
         if "/compare/" in path:
             return {"sha": self.merge_base}
         if "/contents/uv.lock?ref=" in path:
@@ -248,6 +250,21 @@ class ResultTests(unittest.TestCase):
         self.assertIn("  state missing: 1", unread)
         self.assertIn("Since the latest installation: missing", unread)
         self.assertIn("not recorded: job merged 1 of 2", unread)
+        self.assertIn(
+            "a person had to approve in the window: missing "
+            "(state for 1 updates missing)",
+            unread,
+        )
+
+        merged = Stand(
+            pulls={(CONTRIBUTORS, 572): pull("2026-12-07T20:00:00Z")},
+            files={(CONTRIBUTORS, 572): []},
+        )
+        self.assertIn(
+            "a person had to approve in the window: missing "
+            "(contents for 1 updates missing)",
+            self.run_counter(runs, merged),
+        )
 
     def test_contents_are_read_from_merge_base_to_head_and_repeats_are_found(self):
         moved_base = "303e1167f613dd787bdec9a162e51ec384dc12d5"
@@ -317,18 +334,52 @@ class ResultTests(unittest.TestCase):
             "published_at": "2026-10-22T16:18:57Z",
             "withdrawn_at": None,
         }
+        digest_only = decision(
+            CONTRIBUTORS,
+            573,
+            "merged",
+            "digest rule with passing checks",
+            security_review={"decision": "allow", "dependencies": []},
+        )
+        sub_action = decision(
+            CONTRIBUTORS,
+            574,
+            "merged",
+            "stable upgrade with passing checks",
+            security_review={
+                "decision": "allow",
+                "dependencies": [
+                    {
+                        "name": "github/codeql-action",
+                        "ecosystem": "actions",
+                        "new_version": "v4.32.0",
+                        "advisory_names": [
+                            "github/codeql-action",
+                            "github/codeql-action/init",
+                        ],
+                    }
+                ],
+            },
+        )
         narrow = {**SCOPE, "repositories": ["example-org/elsewhere"]}
         output = self.run_counter(
             [
-                scan("2026-12-07T21:00:04+00:00", MERGED_571),
+                scan("2026-12-07T21:00:04+00:00", MERGED_571, digest_only, sub_action),
                 scan("2026-12-08T21:00:04+00:00", outside),
                 scan("2026-12-29T17:00:07+00:00", scope=narrow),
             ],
-            Stand(pulls={}, advisories=[advisory]),
+            Stand(
+                pulls={},
+                advisories={
+                    "pylint@4.1.5": [advisory],
+                    "github/codeql-action/init@4.32.0": [advisory],
+                },
+            ),
         )
         self.assertIn(
-            f"public advisory before the merge: 1 found: {CONTRIBUTORS}#571 "
-            "(GHSA-cg8m-r9f2-5wm2); record missing for 1: example-org/elsewhere#1",
+            f"public advisory before the merge: 2 found: {CONTRIBUTORS}#571 "
+            f"(GHSA-cg8m-r9f2-5wm2), {CONTRIBUTORS}#574 (GHSA-cg8m-r9f2-5wm2); "
+            f"record missing for 2: {CONTRIBUTORS}#573, example-org/elsewhere#1",
             output,
         )
         self.assertIn(

@@ -446,26 +446,29 @@ def classify(update, sources, tags, end) -> str:
 def advisory_status(client, merge) -> str:
     """Whether an advisory public before the job's merge covers what it merged."""
     review = merge.get("security_review") or {}
-    if "dependencies" not in review:
+    # Digest-only image merges record an empty list, so nothing was looked up for them.
+    if not review.get("dependencies"):
         return "missing"
     try:
         for item in review["dependencies"]:
             version = item["new_version"].removeprefix("v")
-            query = quote(f"{item['name']}@{version}", safe="")
-            for kind in ("reviewed", "malware", "unreviewed"):
-                batch = client.request(
-                    "GET",
-                    f"/advisories?type={kind}&ecosystem={item['ecosystem']}"
-                    f"&affects={query}&per_page=100",
-                    expression="map({ghsa_id, published_at, withdrawn_at})",
-                )
-                if len(batch) >= 100:
-                    return "missing"
-                for advisory in batch:
-                    if not advisory["withdrawn_at"] and (
-                        parse_time(advisory["published_at"]) <= merge["at"]
-                    ):
-                        return advisory["ghsa_id"]
+            # The job also records sub-action names, and some advisories name only those.
+            for name in item.get("advisory_names") or [item["name"]]:
+                query = quote(f"{name}@{version}", safe="")
+                for kind in ("reviewed", "malware", "unreviewed"):
+                    batch = client.request(
+                        "GET",
+                        f"/advisories?type={kind}&ecosystem={item['ecosystem']}"
+                        f"&affects={query}&per_page=100",
+                        expression="map({ghsa_id, published_at, withdrawn_at})",
+                    )
+                    if len(batch) >= 100:
+                        return "missing"
+                    for advisory in batch:
+                        if not advisory["withdrawn_at"] and (
+                            parse_time(advisory["published_at"]) <= merge["at"]
+                        ):
+                            return advisory["ghsa_id"]
     except READ_ERRORS:
         return "missing"
     return "none"
@@ -591,11 +594,17 @@ def report(runs, bad, releases, since, client) -> str:
     approved = [u for u in window if outcome(u, end) == "person merged"]
     changes = set().union(*(u.changes or () for u in approved))
     unread = sum(u.changes is None for u in approved)
+    unknown = outcomes.count("state missing")
+    partial = [
+        f"{reason} for {count} updates"
+        for reason, count in (("state", unknown), ("contents", unread))
+        if count
+    ]
+    total = "missing" if not client or partial else str(len(changes))
     lines += [
         "",
-        "Distinct upstream changes a person had to approve in the window: "
-        + (str(len(changes)) if client else "missing")
-        + (f" (contents missing for {unread} updates)" if unread else ""),
+        f"Distinct upstream changes a person had to approve in the window: {total}"
+        + (f" ({', '.join(partial)} missing)" if client and partial else ""),
         "",
         "Hold classes in the window",
         (
