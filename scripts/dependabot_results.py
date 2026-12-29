@@ -22,12 +22,14 @@ from pathlib import Path
 from urllib.parse import quote
 
 from dependabot_api import AutomationError, GitHub
+from dependabot_docker import PRERELEASE_TAG
 from dependabot_scope import confirmed_scope, in_scope
 
 DEFAULT_LOG = Path.home() / "Library/Logs/triage-dependabot.log"
 DEFAULT_RELEASES = (
     Path.home() / ".local/share/dependabot-automerge/installation-backups"
 )
+DEFAULT_ROUTE = Path.home() / ".copilot/skills/triage-dependabot"
 READ_ERRORS = (AutomationError, ValueError, KeyError, TypeError, OSError)
 NOT_RECORDED = "not recorded"
 
@@ -94,6 +96,7 @@ class Update:
     job_merges: list[dict] = field(default_factory=list)
     state: dict | None = None
     changes: frozenset | None = None
+    judged_sha: str | None = None
 
     @property
     def key(self):
@@ -129,20 +132,34 @@ def read_runs(path: Path) -> tuple[list[dict], int]:
     return sorted(live, key=lambda run: parse_time(run["started_at"])), bad
 
 
-def read_releases(folder: Path) -> list[tuple[dt.datetime, str]]:
+def read_releases(folder: Path, route: Path) -> list[tuple[dt.datetime, str]]:
     """Each installation backup marks when the job switched to another release."""
-    releases = []
+    backups = []
     for backup in sorted(folder.glob("*Z")):
         try:
             switched = dt.datetime.strptime(backup.name, "%Y%m%dT%H%M%SZ")
         except ValueError:
             continue
+        backups.append((switched.replace(tzinfo=dt.UTC), backup))
+    # The installer writes its record before it switches, and undoes a failed switch.
+    # Only the route the next installation found, or today's, shows the switch held.
+    routes = []
+    for _, backup in backups[1:]:
         try:
-            commit = json.loads((backup / "validation.json").read_text())
-            name = commit["source_commit"][:7]
+            before = json.loads((backup / "routing.json").read_text())
+            routes.append(str(before["skill_target"]))
+        except READ_ERRORS:
+            routes.append("")
+    routes.append(str(route.readlink()) if route.is_symlink() else "")
+    releases = []
+    for (switched, backup), following in zip(backups, routes):
+        try:
+            record = json.loads((backup / "validation.json").read_text())
+            commit = record["source_commit"]
+            name = commit[:7] if commit in following else NOT_RECORDED
         except READ_ERRORS:
             name = NOT_RECORDED
-        releases.append((switched.replace(tzinfo=dt.UTC), name))
+        releases.append((switched, name))
     return releases
 
 
@@ -169,6 +186,7 @@ def judged_updates(runs, releases) -> tuple[dict, dict]:
                 update = updates[key] = Update(
                     *key, moment, release_at(releases, moment)
                 )
+            update.judged_sha = decision.get("sha")
             if decision["action"] == "hold":
                 reason = " ".join(decision["reason"].split())
                 update.holds.append(reason)
@@ -184,7 +202,7 @@ ACTION_LINE = re.compile(
     r"^([-+])\s*(?:-\s+)?uses:\s*[\"']?([\w.-]+/[\w.-]+)(?:/[^@\s]+)?@([^\s\"'#]+)"
 )
 IMAGE_LINE = re.compile(r"^([-+])FROM\s+(?:--platform=\S+\s+)?([\w./-]+):(\S+)")
-PIN_LINE = re.compile(r"^([-+])([A-Za-z0-9_.-]+)==([^\s;\\]+)")
+PIN_LINE = re.compile(r"^([-+])([A-Za-z0-9_.-]+)(?:\[[^\]]*\])?==([^\s;\\]+)")
 
 
 def paired(pattern, ecosystem, patch) -> set:
@@ -232,25 +250,16 @@ def file_text(client, repo, path, ref) -> str:
     return base64.b64decode(body["content"]).decode("utf-8")
 
 
-def read_changes(client, repo, number, pull) -> frozenset | None:
+def read_changes(client, repo, files, merge_base, head) -> frozenset | None:
     """Upstream changes from the merge base to the head, or None if any can't be read."""
-    files = client.pages(
-        f"/repos/{repo}/pulls/{number}/files", expression="map({filename, patch})"
-    )
-    changes, merge_base = set(), None
+    changes = set()
     for item in files:
         path, patch = item["filename"], item.get("patch")
         name = path.rpartition("/")[2]
         if name in {"uv.lock", "package-lock.json"}:
-            if merge_base is None:
-                merge_base = client.request(
-                    "GET",
-                    f"/repos/{repo}/compare/{pull['base']}...{pull['head']}",
-                    expression="{sha: .merge_base_commit.sha}",
-                )["sha"]
             old, new = (
                 locked_versions(path, file_text(client, repo, path, ref))
-                for ref in (merge_base, pull["head"])
+                for ref in (merge_base, head)
             )
             ecosystem = "pip" if name == "uv.lock" else "npm"
             changes |= {
@@ -277,7 +286,36 @@ def read_changes(client, repo, number, pull) -> frozenset | None:
     return frozenset(changes) or None
 
 
-def read_update(client, repo, number) -> tuple[dict | None, frozenset | None]:
+def compare(client, repo, base, head) -> dict:
+    return client.request(
+        "GET",
+        f"/repos/{repo}/compare/{base}...{head}",
+        expression="{sha: .merge_base_commit.sha, files: [.files[] | {filename, patch}]}",
+    )
+
+
+def read_contents(client, repo, number, pull, judged_sha) -> frozenset | None:
+    files = client.pages(
+        f"/repos/{repo}/pulls/{number}/files", expression="map({filename, patch})"
+    )
+    merge_base = None
+    if any(
+        item["filename"].endswith(("uv.lock", "package-lock.json")) for item in files
+    ):
+        merge_base = compare(client, repo, pull["base"], pull["head"])["sha"]
+    changes = read_changes(client, repo, files, merge_base, pull["head"])
+    if judged_sha and judged_sha != pull["head"]:
+        # The branch moved after the job's last decision. Contents the job never
+        # judged can't stand in for the ones it did.
+        judged = compare(client, repo, pull["base"], judged_sha)
+        before = read_changes(client, repo, judged["files"], judged["sha"], judged_sha)
+        if before != changes:
+            return None
+    return changes
+
+
+def read_update(client, repo, number, judged_sha=None):
+    """Return the pull request's state and contents, each None if it can't be read."""
     try:
         pull = client.request(
             "GET",
@@ -287,7 +325,7 @@ def read_update(client, repo, number) -> tuple[dict | None, frozenset | None]:
     except READ_ERRORS:
         return None, None
     try:
-        return pull, read_changes(client, repo, number, pull)
+        return pull, read_contents(client, repo, number, pull, judged_sha)
     except READ_ERRORS:
         return pull, None
 
@@ -335,7 +373,9 @@ def read_github(client, updates, scope, since) -> tuple[list[Update], dict, list
         gaps.append(f"merged updates the job never judged: missing ({exc})")
     keys = list(updates) + others
     with ThreadPoolExecutor(max_workers=4) as pool:
-        records = dict(zip(keys, pool.map(lambda key: read_update(client, *key), keys)))
+        judged = {key: update.judged_sha for key, update in updates.items()}
+        read = pool.map(lambda key: read_update(client, *key, judged.get(key)), keys)
+        records = dict(zip(keys, read))
         for key, update in updates.items():
             update.state, update.changes = records[key]
         unjudged = [
@@ -412,7 +452,7 @@ def classify(update, sources, tags, end) -> str:
         return MERGED
     last = update.holds[-1] if update.holds else ""
     images = [c for c in update.changes or () if c[0] == "docker"]
-    if any(re.search(r"\d(a|b|rc)\d", new.split("@")[0]) for *_, new in images):
+    if any(PRERELEASE_TAG.search(new.split("@")[0]) for *_, new in images):
         return PRERELEASE
     if "CI checks failing" in last:
         return FAILED_CHECKS
@@ -553,14 +593,16 @@ def report(runs, bad, releases, since, client) -> str:
     lines += gaps
 
     lines += ["", f"Window {day(since)} to {day(end)}: {both_rates(window)}"]
-    if releases:
+    if releases and releases[-1][1] != NOT_RECORDED:
         switched, name = releases[-1]
         installed = [u for u in judged if switched <= u.first_scan <= end]
         lines.append(
             f"Since release {name} was installed ({when(switched)}): {both_rates(installed)}"
         )
     else:
-        lines.append("Since the latest installation: missing, no installation record")
+        lines.append(
+            "Since the latest installation: missing, no confirmed installation record"
+        )
 
     lines += ["", "By week of first scan (weeks start Monday)"]
     weeks: dict[dt.date, list] = {}
@@ -635,6 +677,7 @@ def main(argv: list[str] | None = None, client=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--log", type=Path, default=DEFAULT_LOG)
     parser.add_argument("--releases", type=Path, default=DEFAULT_RELEASES)
+    parser.add_argument("--route", type=Path, default=DEFAULT_ROUTE)
     parser.add_argument(
         "--since",
         type=parse_time,
@@ -651,7 +694,11 @@ def main(argv: list[str] | None = None, client=None) -> int:
         if not runs:
             raise AutomationError("the log holds no scan")
         client = None if args.offline else client or Reader()
-        print(report(runs, bad, read_releases(args.releases), args.since, client))
+        print(
+            report(
+                runs, bad, read_releases(args.releases, args.route), args.since, client
+            )
+        )
     except READ_ERRORS as exc:
         print(f"Results unavailable: {exc}", file=sys.stderr)
         return 1

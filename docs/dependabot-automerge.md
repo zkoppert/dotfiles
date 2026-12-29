@@ -513,6 +513,8 @@ Some limits apply:
 - The script can't tell which updates rules on `main` would clear before you install them.
 - "Repeats upstream changes" means a person merged every change elsewhere at least one hour earlier. The script doesn't read reviews.
 - The advisory check reads GitHub's global advisory database, not each source repository's advisories.
+- A release counts only when a later installation record, or today's route, shows that the switch held.
+- If a branch changed its contents after the job's last decision, the contents print as missing.
 - It reads each update from its merge base to its head. Nested pins inside a reusable workflow aren't expanded.
 
 A full run makes several reads for each update. It can take several minutes.

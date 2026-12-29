@@ -27,6 +27,7 @@ SCOPE = {
 }
 MERGE_BASE_571 = "04c2ba0108dc399a4a38aef9f259dab9810f8118"
 HEAD_571 = "b6da4be34533a1a7bfcd867fd91d8ee9e3e237fe"
+RELEASE = "44312020a067cc9b527e9e5911d299401fec5591"
 HEAD_572 = "5b748a09b1bdddb0b49175ebe7134deb45f95a7d"
 HARDEN = (
     "aebdcf6156ab6691adf63218240e476564a1ed4c",
@@ -136,8 +137,15 @@ class Stand:
     """Answer the reads the counter makes, and refuse every other one."""
 
     def __init__(
-        self, pulls, files=(), searched=(), advisories=(), lock_base=MERGE_BASE_571
+        self,
+        pulls,
+        files=(),
+        searched=(),
+        advisories=(),
+        lock_base=MERGE_BASE_571,
+        compared=(),
     ):
+        self.compared = dict(compared)
         self.pulls = pulls
         self.files = dict(files)
         self.searched = list(searched)
@@ -153,7 +161,8 @@ class Stand:
                 return []
             return self.advisories.get(query["affects"][0], [])
         if "/compare/" in path:
-            return {"sha": self.merge_base}
+            head = path.rpartition("...")[2]
+            return {"sha": self.merge_base, "files": self.compared.get(head, [])}
         if "/contents/uv.lock?ref=" in path:
             text = self.locks[path.rpartition("=")[2]]
             return {
@@ -196,9 +205,9 @@ class ResultTests(unittest.TestCase):
         self.releases = self.folder / "installation-backups"
         backup = self.releases / "20261204T175110Z"
         backup.mkdir(parents=True)
-        (backup / "validation.json").write_text(
-            json.dumps({"source_commit": "44312020a067cc9b527e9e5911d299401fec5591"})
-        )
+        (backup / "validation.json").write_text(json.dumps({"source_commit": RELEASE}))
+        self.route = self.folder / "triage-dependabot"
+        self.route.symlink_to(self.folder / "releases" / RELEASE)
 
     def run_counter(self, runs, client=None, *options):
         log = self.folder / "triage-dependabot.log"
@@ -207,6 +216,7 @@ class ResultTests(unittest.TestCase):
         )
         output = io.StringIO()
         arguments = ["--log", str(log), "--releases", str(self.releases), *options]
+        arguments += ["--route", str(self.route)]
         if client is None:
             arguments.append("--offline")
         with contextlib.redirect_stdout(output):
@@ -236,6 +246,15 @@ class ResultTests(unittest.TestCase):
             "Window Dec 1 to Dec 29: job merged 1 of 2 updates judged", output
         )
         self.assertIn("Since release 4431202 was installed", output)
+
+        # A failed switch leaves the earlier route in place.
+        self.route.unlink()
+        self.route.symlink_to(self.folder / "releases" / ("0" * 40))
+        unconfirmed = self.run_counter([scan("2026-12-14T21:00:06+00:00", CHECKS_572)])
+        self.assertIn(
+            "Since the latest installation: missing, no confirmed", unconfirmed
+        )
+        self.assertIn("  not recorded: job merged 0 of 1", unconfirmed)
         self.assertIn("  Dec 14: job merged 0 of 1 updates judged", output)
 
     def test_missing_records_are_reported_as_missing_not_zero(self):
@@ -324,6 +343,64 @@ class ResultTests(unittest.TestCase):
         )
         self.assertIn(f"  {results.FAILED_CHECKS}: 1", output)
         self.assertNotIn("without correct holds", output)
+
+    def test_contents_the_job_never_judged_are_missing(self):
+        judged = decision(
+            CONTRIBUTORS, 572, "hold", "CI checks failing", sha=MERGE_BASE_571
+        )
+        runs = [
+            scan("2026-12-14T21:00:06+00:00", judged),
+            scan("2026-12-29T17:00:07+00:00"),
+        ]
+        merged = {(CONTRIBUTORS, 572): pull("2026-12-18T21:42:52Z")}
+        files = {(CONTRIBUTORS, 572): PATCHES_572}
+
+        rebased = Stand(merged, files, compared={MERGE_BASE_571: PATCHES_572})
+        self.assertIn(
+            "a person had to approve in the window: 3\n",
+            self.run_counter(runs, rebased),
+        )
+        changed = Stand(merged, files, compared={MERGE_BASE_571: PATCHES_572[:1]})
+        self.assertIn(
+            "a person had to approve in the window: missing "
+            "(contents for 1 updates missing)",
+            self.run_counter(runs, changed),
+        )
+
+    def test_extras_pins_and_worker_prerelease_tags_are_counted(self):
+        patches = [
+            {
+                "filename": "requirements.txt",
+                "patch": "-requests[socks]==2.31.0\n+requests[socks]==2.32.0\n"
+                "-idna==3.6\n+idna==3.7",
+            },
+        ]
+        image = [
+            {
+                "filename": "Dockerfile",
+                "patch": "-FROM python:3.14.0-slim\n+FROM python:3.15.0-beta.2-slim",
+            }
+        ]
+        client = Stand(
+            pulls={
+                (CONTRIBUTORS, 572): pull("2026-12-14T22:00:00Z"),
+                (CONTRIBUTORS, 571): pull(),
+            },
+            files={(CONTRIBUTORS, 572): patches, (CONTRIBUTORS, 571): image},
+        )
+        output = self.run_counter(
+            [
+                scan(
+                    "2026-12-14T21:00:06+00:00",
+                    CHECKS_572,
+                    decision(CONTRIBUTORS, 571, "hold", "needs a person"),
+                ),
+                scan("2026-12-29T17:00:07+00:00"),
+            ],
+            client,
+        )
+        self.assertIn("a person had to approve in the window: 2\n", output)
+        self.assertIn(f"  {results.PRERELEASE}: 1", output)
 
     def test_job_merges_with_a_public_advisory_or_weak_records_are_named(self):
         outside = decision(
