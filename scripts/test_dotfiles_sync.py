@@ -189,26 +189,18 @@ class DotfilesSyncTests(unittest.TestCase):
 
     def test_router_that_ran_is_not_followed_by_a_native_alert(self) -> None:
         # The router passes on its notifier's status and gives 127 when the notifier times out, so it can
-        # exit like env after it showed or queued the alert. Exit 3 proves that it ran, even if python3 has
-        # gone by the time of the start check.
+        # exit like env after it showed or queued the alert. Only env's own error, before any other output,
+        # proves that it never ran.
         worker = self.dirty_worker()
-        for status, check in ((126, 0), (127, 0), (3, 127)):
-            with self.subTest(router_exit=status, start_check_exit=check):
-                self.job_alert(f'#!/bin/sh\n[ "$1" = --help ] && exit {check}\nexit {status}\n')
+        for status, errors in ((127, ""), (126, "terminal-notifier: line 2: cannot execute\n"),
+                               (127, "notifier failed\nenv: ruby: No such file or directory\n"),
+                               (3, "env: python3: No such file or directory\n")):
+            with self.subTest(router_exit=status, errors=errors):
+                self.job_alert(f"#!/bin/sh\ncat >&2 <<'END'\n{errors}END\nexit {status}\n")
                 result = self.invoke_installed(worker)
                 self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
                 self.assertIs(json.loads(result.stdout)["notification_sent"], False)
                 self.assertFalse((self.root / "notification.args").exists())
-
-    def test_inconclusive_start_check_reports_the_alert_unsent_without_a_native_alert(self) -> None:
-        self.job_alert("#!/bin/sh\n")
-        router = str(self.home / ".local/bin/job-alert")
-        for failure in (subprocess.TimeoutExpired(router, 10), FileNotFoundError(router)):
-            with self.subTest(failure=type(failure).__name__), patch.object(
-                    sync.subprocess, "run", side_effect=[subprocess.CompletedProcess(router, 127), failure]) as run:
-                sent = sync.notify_skipped(self.repo, "message", self.root / "notifier", self.home, "dirty_checkout")
-                self.assertIs(sent, False)
-                self.assertEqual([call.args[0][0] for call in run.call_args_list], [router, router])
 
     def test_router_failure_reports_the_alert_unsent_without_a_native_alert(self) -> None:
         worker = self.dirty_worker()
