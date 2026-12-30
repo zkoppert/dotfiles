@@ -549,7 +549,8 @@ class LaneHarness(unittest.TestCase):
         return RepairAPI(directory)
 
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
+        # CI's temporary path has no space, so this name catches unquoted paths.
+        directory = tempfile.TemporaryDirectory(prefix="with space ")
         self.addCleanup(directory.cleanup)
         self.root = root = Path(directory.name)
         (root / "git").mkdir()

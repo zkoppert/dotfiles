@@ -253,7 +253,8 @@ class WheelTests(unittest.TestCase):
 @unittest.skipUnless(PIP, "pip is required for the real download contract")
 class DownloadTests(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
+        # CI's temporary path has no space, so this name catches unquoted paths.
+        directory = tempfile.TemporaryDirectory(prefix="with space ")
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.wheel = make_wheel("demo-lib", "2.0", {"demo_lib/__init__.py": "V = 2\n"})
