@@ -1,6 +1,6 @@
 ---
 name: record-demo
-description: This skill should be used AFTER code changes have been reviewed and tested in a Codespace, and BEFORE drafting the PR, to record a demo of the change and capture before/after images. It drives Playwright against a Codespace-forwarded app to screenshot the baseline branch and the feature branch, records a before/after video walkthrough (preferred), saves artifacts in a standard per-branch layout, and writes the `demo` marker that gh-guard's `gh pr create` gate requires. Also triggered when the user asks to "record a demo", "capture before/after", "make a demo video", or "screenshot the change in a codespace".
+description: This skill should be used AFTER code changes have been reviewed and tested in a Codespace, and BEFORE drafting the PR, to record a demo of the change and capture before/after images. It drives Playwright against a Codespace-forwarded app to screenshot the baseline branch and the feature branch, records a before/after video walkthrough (preferred), narrates every demo video in Zack's AI voice, saves artifacts in a standard per-branch layout, and writes the `demo` marker that gh-guard's `gh pr create` gate requires. Also triggered when the user asks to "record a demo", "capture before/after", "make a demo video", "narrate the demo", "add a voice over", or "screenshot the change in a codespace".
 ---
 
 # record-demo: capture a before/after demo before opening a PR
@@ -177,7 +177,86 @@ with sync_playwright() as p:
     browser.close()
 ```
 
-## Step 4: write the demo marker
+## Step 4: narrate every demo video in Zack's AI voice
+
+Every demo video gets a voice-over in Zack's own voice, made by AI from one
+short sample that already exists. Do not ask him to record lines. Do not use a
+built-in system voice or any other voice. Stills-only and `N/A` demos need no
+narration.
+
+Narration runs only on Zack's Mac, where the sample is. If you recorded the
+video in a Codespace, copy the video there first.
+
+### Privacy rules for the sample
+
+- The only sample is in `~/Library/Application Support/infinitary/own-voice/`.
+- Never copy, upload, commit, print, play or transcribe it.
+- The voice and check models run locally with the network off.
+- Commit no audio and no transcript. Keep audio in the demo artifacts directory.
+- Zack posts the narrated video. Do not post or upload it unless he asks.
+
+If the sample is missing, stop and tell Zack. Do not record or borrow another.
+
+### Write the script the way Zack talks
+
+Write one line for each scene, in a plain text file.
+
+- Open with what you are showing and why it matters, before how it works.
+- Don't assume the viewer saw an earlier demo.
+- Say what you are doing as you do it: "I'll go ahead and open up a PR".
+- Link ideas with "So", "And then" and "Now".
+- Explain why, in whole sentences. For example: "If you hover over one of the
+  dots, it shows you why that aspect of the PR is rated that way."
+- Say "PR", not "pull request".
+- No clipped instructions and no list of features.
+
+Check every claim against the code or the page before the AI reads it. When a
+line talks about a thing, show that thing on screen, not only a diagram of it.
+
+### Read the script
+
+```bash
+~/.local/share/uv/tools/mlx-audio/bin/python \
+  ~/.copilot/skills/record-demo/narrate.py script.txt <artifacts-dir>/narration
+```
+
+It writes `line1.wav`, `line2.wav` and so on, and transcribes each one to check
+the words. It exits 1 when a line differs. Read what it heard. If a word is wrong
+or missing, reword the line and rerun. The checker writes many numbers as digits,
+so write them that way in the script, such as `800` and not "eight hundred".
+
+The run needs about 7 GB of memory. It takes about two minutes for four lines,
+and longer on a busy computer.
+
+### Fit the pictures to the voice
+
+Cut each scene from the original footage to the length of its line, with 0.35 s
+before the voice and 0.3 s after it. Do not freeze a frame to fill time. For one
+scene that starts at `START` seconds in `demo.webm`:
+
+```bash
+LEN=$(ffprobe -v error -show_entries format=duration -of csv=p=0 line1.wav)
+SCENE=$(echo "$LEN + 0.65" | bc)
+ffmpeg -v error -ss "$START" -t "$SCENE" -i demo.webm -i line1.wav \
+  -filter_complex "[1:a]adelay=350:all=1,apad,loudnorm=I=-16:TP=-1.5,aresample=48000[a]" \
+  -map 0:v -map "[a]" -r 30 -c:v libx264 -pix_fmt yuv420p -c:a aac -ac 1 \
+  -t "$SCENE" scene1.mp4
+```
+
+Join the scenes with `ffmpeg -v error -f concat -safe 0 -i scenes.txt -c copy demo.mp4`,
+where `scenes.txt` has one `file 'scene1.mp4'` line per scene.
+
+You cannot listen. Check the transcript, the length and the volume, and ask Zack
+to judge the sound. Never start a clip in the middle of the story. If a card or
+page limits clip length, split at scene ends and also attach the whole video.
+
+### Show the script and disclose the AI voice
+
+Every demo card, PR description or message that carries the video must show the
+script and say: "The voice-over is AI-generated from my own voice." Add the same
+two things to the demo marker.
+
+## Step 5: write the demo marker
 
 Assemble a short summary that references the captured artifacts, then write it
 through `pr-marker` so it lands at the exact path the gate checks:
@@ -203,7 +282,7 @@ python3 ~/.copilot/skills/record-demo/scaffold.py na \
 That writes a valid `N/A` demo marker (with the required alternative-aid line) and
 satisfies the gate.
 
-## Step 5: verify the capture
+## Step 6: verify the capture
 
 ```bash
 python3 ~/.copilot/skills/record-demo/scaffold.py check
