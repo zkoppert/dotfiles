@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -324,6 +325,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--runtime-root", type=Path)
     parser.add_argument("--check", action="store_true", help="inspect local state without updating Git or creating links")
     args = parser.parse_args(argv)
+    updates_checkout = not args.check and not args.install_runtime
     code = 0
     try:
         if args.check and args.install_runtime:
@@ -344,12 +346,19 @@ def main(argv: Optional[list[str]] = None) -> int:
             code = 2
     except CheckoutNotReady as error:
         sent = False
-        if not args.check and not args.install_runtime:
+        if updates_checkout:
             sent = notify_attention(args.repository, str(error), args.notifier, args.home, error.reason)
         result = {"status": "skipped", "reason": error.reason, "message": str(error), "notification_sent": sent}
         code = 0 if sent else 1
     except (OSError, ValueError, SyncError) as error:
-        result = {"status": "error", "error": str(error)}
+        sent = False
+        if updates_checkout:
+            # The digest keeps a second, different failure on one day from being dropped as a repeat.
+            reason = "error-" + hashlib.sha256(os.fsencode(str(error))).hexdigest()[:8]
+            # terminal-notifier drops text that starts with "[", as "[Errno 2]" does, so other words come first.
+            text = f"The sync failed: {error}."
+            sent = notify_attention(args.repository, text, args.notifier, args.home, reason)
+        result = {"status": "error", "error": str(error), "notification_sent": sent}
         code = 1
     result["timestamp"] = dt.datetime.now(dt.timezone.utc).isoformat()
     print(json.dumps(result, sort_keys=True))
