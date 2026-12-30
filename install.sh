@@ -36,7 +36,18 @@ if [ -d "$DOTFILES_DIR/.copilot/skills" ]; then
   for skill_path in "$DOTFILES_DIR/.copilot/skills/"*/; do
     [ -d "$skill_path" ] || continue
     skill_name="$(basename "$skill_path")"
-    for target in "$HOME/.copilot/skills/$skill_name" "$HOME/.agents/skills/$skill_name"; do
+    installed="$HOME/.copilot/skills/$skill_name"
+    targets=("$installed" "$HOME/.agents/skills/$skill_name")
+    case "$(readlink "$installed")" in
+      */.local/share/dependabot-automerge/releases/*)
+        # install_dependabot_release.py owns this link. Keep even a broken one: a checkout link
+        # would run code that no release check covered, and the daily sync would report it as ok.
+        echo "✓ Kept pinned release of skill $skill_name → $installed"
+        skill_path="$installed"
+        targets=("$HOME/.agents/skills/$skill_name")
+        ;;
+    esac
+    for target in "${targets[@]}"; do
       if [ -L "$target" ] || [ ! -e "$target" ]; then
         ln -sfn "$skill_path" "$target"
         echo "✓ Linked skill $skill_name → $target"

@@ -425,6 +425,74 @@ class InstallScriptTest(unittest.TestCase):
         for warning_target in sentinels.values():
             self.assertIn(f"{warning_target} exists and is not a symlink", result.stdout)
 
+    def publish_local_skill(self, name: str) -> Path:
+        skill = self.repo / ".copilot" / "skills" / name
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("# Checkout copy\n", encoding="utf-8")
+        return skill
+
+    def pinned_release_link(self) -> Path:
+        # The release installer needs launchd and a live reviewer, so this writes the link it leaves behind.
+        release = self.home / ".local/share/dependabot-automerge/releases" / ("a" * 40)
+        entry = self.home / ".copilot/skills/triage-dependabot"
+        entry.parent.mkdir(parents=True)
+        entry.symlink_to(release / ".copilot/skills/triage-dependabot", target_is_directory=True)
+        return entry
+
+    def test_pinned_release_link_survives_repeated_installs(self) -> None:
+        checkout = self.publish_local_skill("triage-dependabot")
+        other = self.publish_local_skill("example")
+        entry = self.pinned_release_link()
+        release = Path(os.readlink(entry))
+        release.mkdir(parents=True)
+        (release / "SKILL.md").write_text("# Pinned release\n", encoding="utf-8")
+        alias = self.home / ".agents/skills/triage-dependabot"
+        alias.parent.mkdir(parents=True)
+        for case, existing_alias in (
+            ("missing", None),
+            ("relative link to the pinned entry", "../../.copilot/skills/triage-dependabot"),
+            ("checkout link from an earlier install", str(checkout)),
+        ):
+            with self.subTest(alias=case):
+                alias.unlink(missing_ok=True)
+                if existing_alias:
+                    alias.symlink_to(existing_alias)
+
+                self.run_installer()
+
+                self.assertEqual(os.readlink(entry), str(release))
+                self.assertEqual((alias / "SKILL.md").read_text(encoding="utf-8"), "# Pinned release\n")
+                for root in (".copilot", ".agents"):
+                    self.assertEqual((self.home / root / "skills/example").resolve(), other.resolve())
+
+        # A later release replaces only the Copilot entry, so the alias must follow it.
+        upgrade = release.parents[3] / ("b" * 40) / ".copilot/skills/triage-dependabot"
+        upgrade.mkdir(parents=True)
+        entry.unlink()
+        entry.symlink_to(upgrade, target_is_directory=True)
+        self.assertEqual(alias.resolve(), upgrade.resolve())
+
+    def test_damaged_pinned_release_is_not_replaced_by_the_checkout(self) -> None:
+        self.publish_local_skill("triage-dependabot")
+        entry = self.pinned_release_link()
+        pinned = os.readlink(entry)
+
+        self.run_installer()
+
+        self.assertEqual(os.readlink(entry), pinned)
+        self.assertFalse((self.home / ".agents/skills/triage-dependabot").exists())
+
+    def test_triage_skill_link_outside_the_releases_moves_to_this_checkout(self) -> None:
+        checkout = self.publish_local_skill("triage-dependabot")
+        entry = self.home / ".copilot/skills/triage-dependabot"
+        entry.parent.mkdir(parents=True)
+        entry.symlink_to(self.root / "old-checkout/.copilot/skills/triage-dependabot")
+
+        self.run_installer()
+
+        for root in (".copilot", ".agents"):
+            self.assertEqual((self.home / root / "skills/triage-dependabot").resolve(), checkout.resolve())
+
     def test_review_lab_alias_is_added_once_on_macos(self) -> None:
         self.run_installer()
         self.run_installer()
