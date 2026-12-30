@@ -4,6 +4,7 @@ import base64
 import hashlib
 import io
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -252,7 +253,8 @@ class WheelTests(unittest.TestCase):
 @unittest.skipUnless(PIP, "pip is required for the real download contract")
 class DownloadTests(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
+        # CI's temporary path has no space, so this name catches unquoted paths.
+        directory = tempfile.TemporaryDirectory(prefix="with space ")
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.wheel = make_wheel("demo-lib", "2.0", {"demo_lib/__init__.py": "V = 2\n"})
@@ -327,7 +329,9 @@ class DownloadTests(unittest.TestCase):
         probe = self.root / "bin"
         probe.mkdir()
         seen = self.root / "environment"
-        (probe / "pip").write_text(f"#!/bin/sh\nenv > {seen}\nexit 1\n")
+        (probe / "pip").write_text(
+            f"#!/bin/sh\nenv > {shlex.quote(str(seen))}\nexit 1\n"
+        )
         (probe / "pip").chmod(0o755)
         downloader = wheels.Downloader(prefix=("env",), path=f"{probe}:/usr/bin:/bin")
         os.environ["GH_TOKEN"] = "worker-secret"

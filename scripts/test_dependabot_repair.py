@@ -112,7 +112,7 @@ REAL_DOCKER_IMAGE = os.environ.get("DEPENDABOT_REPAIR_DOCKER_IMAGE")
 # A strict stand-in for the docker CLI: it rejects flags the real lane must not
 # need, records every invocation, and emulates read-only bind mounts.
 FAKE_DOCKER = """\
-import json, os, shutil, subprocess, sys, tempfile
+import json, os, shlex, shutil, subprocess, sys, tempfile
 args = sys.argv[1:]
 with open(os.environ["FAKE_DOCKER_LOG"], "a") as log:
     log.write(json.dumps(args) + "\\n")
@@ -153,8 +153,8 @@ command = args[index + 2]
 # Emulate the container's private /tmp and the bundle mount by path rewriting.
 scratch = tempfile.mkdtemp()
 if "/packages" in mounts:
-    command = command.replace("/tmp/", scratch + "/").replace(
-        "/packages", mounts["/packages"][0]
+    command = command.replace("/tmp/", shlex.quote(scratch) + "/").replace(
+        "/packages", shlex.quote(mounts["/packages"][0])
     )
     env["PYTHONPATH"] = env["PYTHONPATH"].replace("/tmp/", scratch + "/")
 try:
@@ -549,7 +549,8 @@ class LaneHarness(unittest.TestCase):
         return RepairAPI(directory)
 
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
+        # CI's temporary path has no space, so this name catches unquoted paths.
+        directory = tempfile.TemporaryDirectory(prefix="with space ")
         self.addCleanup(directory.cleanup)
         self.root = root = Path(directory.name)
         (root / "git").mkdir()
@@ -589,9 +590,10 @@ class LaneHarness(unittest.TestCase):
             item.chmod(0o755)
         gitconfig = root / "operator-gitconfig"
         # The remote is the real GitHub address; only the transport is local.
+        # Git runs sshCommand through a shell, but reads hooksPath as a plain path.
         gitconfig.write_text(
             f"[core]\n\thooksPath = {hooks}\n"
-            f"\tsshCommand = {bin_directory / 'fake-ssh'}\n"
+            f"\tsshCommand = {shlex.quote(str(bin_directory / 'fake-ssh'))}\n"
         )
         self.gitconfig = gitconfig
         self.hook_log = root / "pre-push.log"
