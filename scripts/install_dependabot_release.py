@@ -30,6 +30,11 @@ FILES = (
     ".copilot/skills/triage-dependabot/README.md",
     "docs/dependabot-automerge.md",
     "LaunchAgents/com.zkoppert.triage-dependabot.plist",
+    # The repair lane opens these by path from its own release (TOOLS in
+    # dependabot_strict.py), so no import leads to them.
+    "bin/pr-marker",
+    ".copilot/skills/test-quality/check.py",
+    ".copilot/skills/record-demo/scaffold.py",
 )
 # The folders that the entry point puts on its import path.
 MODULE_FOLDERS = ("scripts", ".copilot/skills/triage-dependabot")

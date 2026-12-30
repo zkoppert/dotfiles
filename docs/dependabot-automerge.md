@@ -370,8 +370,8 @@ A Treehouse lease that can't be returned stays as `leftover` too. Later scans re
 - One supervised synthetic trial in a default-image Codespace created, reached, and deleted its Codespace. It fetched a head that isn't on the default branch and built the candidate tree. That trial used the earlier networked setup route, which the lane no longer has. The offline gates, the bootstrap checks, and Treehouse publication aren't proven live.
 
 ### Activate and roll back
-1. Install a release that includes `scripts/dependabot_repair.py`, `scripts/dependabot_strict.py`, `scripts/repo_guards.py`, `bin/pr-marker`, and the test-quality and record-demo skills.
-   `scripts/install_dependabot_release.py` doesn't copy `bin/pr-marker` or the files of those two skills yet. Without them the lane holds with `strict_unavailable`.
+1. Install a release with `scripts/install_dependabot_release.py`. The release holds the lane's modules and every file in `TOOLS` in `scripts/dependabot_strict.py`.
+   If one of those files is missing, the lane holds with `strict_unavailable`.
 2. Grant the Codespace scope with `gh auth refresh -s codespace` for the account that runs the job.
 3. Make sure `treehouse` is on the job's `PATH`. The `checkout` clone must have no repository-local hooks, and `origin` must fetch from and push to only the target repository.
 4. Build the digest-pinned validation image. Install every dependency, or only Python, pip, and the test tools when you use `packages`.
@@ -584,6 +584,7 @@ Run it from a clean checkout of the approved commit, with a Python that has PyYA
 `--stage-only` works while the hourly job runs, and it changes no route.
 It exports the commit into `~/.local/share/dependabot-automerge/releases` and prepares the pinned packages.
 The export holds the entry point and every committed module that the runtime imports, whatever the module's name.
+It also holds the validators that the optional repair lane opens by path.
 It checks each package version against the pins in `bin/triage-dependabot`.
 Then it runs the release's entry point with launchd's environment. A release that doesn't start stops here.
 
