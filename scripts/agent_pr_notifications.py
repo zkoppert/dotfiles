@@ -24,6 +24,7 @@ from pathlib import Path
 ROOT = Path.home() / ".local/state/agent-pr-notifications"
 NATIVE = "/opt/homebrew/bin/terminal-notifier"
 JOB_ALERT = Path.home() / ".local/bin/job-alert"
+ENV_LAUNCH_FAILURES = (126, 127)
 DEFER = 75
 MAX_AGE = 180
 LOOKUP_BUDGET = 5
@@ -235,18 +236,37 @@ def native(args, *, timeout=5):
     return subprocess.run([str(native_path()), *args], check=False, timeout=timeout).returncode
 
 
+def never_started(router, status, *, timeout):
+    """Whether a finished router call stopped before the router ran and sent anything.
+
+    env exits 126 or 127 when it can't run the router's interpreter. The router can exit the same way after it
+    showed or queued the alert, because it passes on the notifier's status.
+    Only a call that sends nothing, its help, tells the two apart.
+    """
+    if status not in ENV_LAUNCH_FAILURES:
+        return False
+    try:
+        probe = subprocess.run([str(router), "--help"], stdin=subprocess.DEVNULL, capture_output=True,
+                               check=False, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return probe.returncode in ENV_LAUNCH_FAILURES
+
+
 def route_alert(args, kind, alert_id, title, message, *, timeout):
     """Run a health alert's native call through job-alert, which runs it in mac and both modes.
 
     Without the router, or when it cannot be started, the native call runs directly.
     The router gets the native call's time limit: the notifier adapter sends this warning before the
-    original PR alert, and both must fit the producer's ten-second deadline.
+    original PR alert, and both must fit the producer's ten-second deadline. The check that the router
+    started shares that limit.
     The router runs in its own process group, and a timeout stops the whole group before the health lock
     is released. A notifier the router started cannot then remove a later outage's warning.
     The inbox records a request id once, so each outage and each clear has its own id.
     """
     router = JOB_ALERT
     if router.is_file():
+        deadline = time.monotonic() + timeout
         try:
             process = subprocess.Popen(
                 [str(router), "--source", "agent-activity-health", "--id", alert_id, "--kind", kind,
@@ -256,7 +276,7 @@ def route_alert(args, kind, alert_id, title, message, *, timeout):
         except OSError:
             return native(args, timeout=timeout)
         try:
-            return process.wait(timeout=timeout)
+            status = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
@@ -264,6 +284,9 @@ def route_alert(args, kind, alert_id, title, message, *, timeout):
                 pass
             process.wait()
             raise
+        if not never_started(router, status, timeout=deadline - time.monotonic()):
+            return status
+        LOGGER.warning("job-alert did not start (exit %s); running the native call directly", status)
     return native(args, timeout=timeout)
 
 

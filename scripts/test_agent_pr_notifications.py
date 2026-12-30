@@ -650,6 +650,59 @@ class OwnershipTests(unittest.TestCase):
                                         "-group", gate.HEALTH_GROUP], timeout=1)
         self.assertTrue(json.loads((self.root / "health.json").read_text())["warned"])
 
+    def use_router(self, script):
+        """Install a real router script and a notifier that logs each call; returns a reader of those calls."""
+        log = self.root / "native.log"
+        router = self.root / "job-alert"
+        notifier = self.root / "terminal-notifier"
+        for path, text in ((router, script), (notifier, f"#!/bin/sh\necho \"$*\" >> '{log}'\n")):
+            path.write_text(text)
+            path.chmod(0o755)
+        for name, value in (("JOB_ALERT", router), ("NATIVE", str(notifier)), ("ROOT", self.root)):
+            patcher = mock.patch.object(gate, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        def calls():
+            lines = log.read_text().splitlines() if log.exists() else []
+            log.unlink(missing_ok=True)
+            return lines
+        return calls
+
+    def test_router_that_env_cannot_run_warns_and_clears_natively_once(self):
+        for status, interpreter in ((127, "no-such-python3"), (126, "/etc/hosts")):
+            with self.subTest(env_exit=status):
+                calls = self.use_router(f"#!/usr/bin/env {interpreter}\n")
+                with self.assertLogs(gate.LOGGER, "WARNING") as logs:
+                    for error in ("lookup failed", "lookup failed", "", ""):
+                        gate.health(self.root, error)
+                self.assertEqual(calls(), [
+                    f"-title PR notification filter -message {gate.WARNING} -group {gate.HEALTH_GROUP}",
+                    f"-remove {gate.HEALTH_GROUP}"])
+                self.assertIn(f"job-alert did not start (exit {status})", logs.output[0])
+                state = json.loads((self.root / "health.json").read_text())
+                self.assertFalse(state["warned"])
+                self.assertFalse(state["cleanup_pending"])
+
+    def test_router_that_ran_and_exits_like_env_is_not_followed_by_a_native_warning(self):
+        # The router passes on its notifier's status, so it can exit like env after it queued the alert.
+        for status in (126, 127):
+            with self.subTest(router_exit=status):
+                calls = self.use_router(f'#!/bin/sh\n[ "$1" = --help ] && exit 0\nexit {status}\n')
+                gate.health(self.root, "lookup failed")
+                self.assertEqual(calls(), [])
+                self.assertFalse(json.loads((self.root / "health.json").read_text())["warned"])
+
+    def test_hung_start_check_sends_only_the_original_alert_inside_the_producer_deadline(self):
+        # README: the notifier adapter sends the warning and the original alert within the producer's ten-second deadline.
+        (self.root / "claims/bad.json").write_text("null")
+        calls = self.use_router('#!/bin/sh\n[ "$1" = --help ] && exec sleep 30\nexit 127\n')
+        started = time.monotonic()
+        self.assertEqual(gate.main(["notifier", "-title", "Original PR alert", "-message", PR]), 0)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(calls(), [f"-title Original PR alert -message {PR}"])
+        self.assertFalse(json.loads((self.root / "health.json").read_text())["warned"])
+
     def test_slow_router_still_leaves_the_original_alert_inside_the_producer_deadline(self):
         # README: the notifier adapter sends the warning and the original alert within the producer's ten-second deadline.
         (self.root / "claims/bad.json").write_text("null")
