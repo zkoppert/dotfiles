@@ -4,6 +4,7 @@ import base64
 import hashlib
 import io
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -327,7 +328,9 @@ class DownloadTests(unittest.TestCase):
         probe = self.root / "bin"
         probe.mkdir()
         seen = self.root / "environment"
-        (probe / "pip").write_text(f"#!/bin/sh\nenv > {seen}\nexit 1\n")
+        (probe / "pip").write_text(
+            f"#!/bin/sh\nenv > {shlex.quote(str(seen))}\nexit 1\n"
+        )
         (probe / "pip").chmod(0o755)
         downloader = wheels.Downloader(prefix=("env",), path=f"{probe}:/usr/bin:/bin")
         os.environ["GH_TOKEN"] = "worker-secret"

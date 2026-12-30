@@ -589,9 +589,10 @@ class LaneHarness(unittest.TestCase):
             item.chmod(0o755)
         gitconfig = root / "operator-gitconfig"
         # The remote is the real GitHub address; only the transport is local.
+        # Git runs sshCommand through a shell, but reads hooksPath as a plain path.
         gitconfig.write_text(
             f"[core]\n\thooksPath = {hooks}\n"
-            f"\tsshCommand = {bin_directory / 'fake-ssh'}\n"
+            f"\tsshCommand = {shlex.quote(str(bin_directory / 'fake-ssh'))}\n"
         )
         self.gitconfig = gitconfig
         self.hook_log = root / "pre-push.log"
