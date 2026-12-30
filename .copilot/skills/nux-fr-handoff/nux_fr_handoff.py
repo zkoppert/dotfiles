@@ -141,6 +141,14 @@ class HandoffError(RuntimeError):
     """Raised when the handoff workflow cannot complete safely."""
 
 
+class CommandFailed(HandoffError):
+    """Raised when a command ran to completion and reported failure."""
+
+    def __init__(self, message: str, returncode: int):
+        super().__init__(message)
+        self.returncode = returncode
+
+
 class AmbiguousIssueError(HandoffError):
     """Raised when more than one current handoff issue matches."""
 
@@ -248,9 +256,10 @@ def run_command(
             details = "\n".join(part for part in (stdout, stderr) if part)
         if len(details) > 4000:
             details = details[:4000] + "\n<truncated>"
-        raise HandoffError(
+        raise CommandFailed(
             f"command failed ({result.returncode}): {format_command_for_log(args)}"
-            + (f"\n{details}" if details else "")
+            + (f"\n{details}" if details else ""),
+            result.returncode,
         )
     return result
 
@@ -987,6 +996,26 @@ def verify_gist(
 
 
 JOB_ALERT = Path.home() / ".local/bin/job-alert"
+ENV_LAUNCH_FAILURES = (126, 127)
+
+
+def never_started(status: int) -> bool:
+    """Whether a finished router call stopped before the router ran and sent anything.
+
+    env exits 126 or 127 when it can't run the router's interpreter. The router can
+    exit the same way after it showed or queued the alert: it passes on the notifier's
+    status, and gives 127 when the notifier times out. Only a call that sends nothing,
+    its help, tells the two apart.
+    """
+    if status not in ENV_LAUNCH_FAILURES:
+        return False
+    try:
+        probe = run_command(
+            [str(JOB_ALERT), "--help"], timeout=15, accepted_codes=(0, *ENV_LAUNCH_FAILURES)
+        )
+    except (OSError, HandoffError):
+        return False
+    return probe.returncode in ENV_LAUNCH_FAILURES
 
 
 def route_alert(alert_id: str, title: str, message: str, url: str, native: list[str], *, timeout: int) -> None:
@@ -1008,6 +1037,13 @@ def route_alert(alert_id: str, title: str, message: str, url: str, native: list[
             return
         except OSError:
             pass
+        except CommandFailed as failure:
+            if not never_started(failure.returncode):
+                raise
+            LOGGER.warning(
+                "job-alert did not start (exit %s); sending the Mac alert directly",
+                failure.returncode,
+            )
     run_command(native, timeout=timeout)
 
 
