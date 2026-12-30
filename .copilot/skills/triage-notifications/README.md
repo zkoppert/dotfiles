@@ -136,10 +136,9 @@ in-memory snapshot.
 
 After a successful write, the tool stages `todo.yml` in the todo repo,
 skips the commit when there is no staged diff, and otherwise creates a
-signed-off local commit with the Copilot co-author trailer. It then tries
-`git pull --rebase --autostash` and `git push`. Pull or push failures
-are logged as warnings so launchd keeps running, while the local commit
-still records the change.
+signed-off local commit. It then tries `git pull --rebase --autostash`
+and `git push`. Pull or push failures are logged as warnings so launchd
+keeps running, while the local commit still records the change.
 
 When you move the todo to `status: done`, the next triage run will:
 

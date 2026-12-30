@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -1033,6 +1034,41 @@ def test_commit_todo_changes_runs_git_ops_under_lock(tmp_path):
     git_idxs = [i for i, e in enumerate(events) if e.startswith("git:")]
     assert git_idxs
     assert all(0 < i < len(events) - 1 for i in git_idxs)
+
+
+def test_commit_todo_changes_publishes_message_with_only_the_signoff_trailer(
+    tmp_path, monkeypatch
+):
+    # The owner's Git settings (signing, hooks, identity) must not reach these commits.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "Octo Cat")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "octo@example.com")
+
+    def git(*args):
+        return subprocess.run(
+            ["git", *args], check=True, capture_output=True, text=True
+        ).stdout
+
+    remote = tmp_path / "remote.git"
+    repo = tmp_path / "todo"
+    git("init", "--bare", "--initial-branch=main", str(remote))
+    git("init", "--initial-branch=main", str(repo))
+    todo_path = repo / "todo.yml"
+    todo_path.write_text("inbox: []\n", encoding="utf-8")
+    git("-C", str(repo), "add", "todo.yml")
+    git("-C", str(repo), "commit", "-m", "Start the list")
+    git("-C", str(repo), "remote", "add", "origin", str(remote))
+    git("-C", str(repo), "push", "--set-upstream", "origin", "main")
+    todo_path.write_text("inbox:\n  - id: one\n", encoding="utf-8")
+
+    assert triage.commit_todo_changes(todo_path, "Record todo updates") is True
+
+    published = git("-C", str(remote), "log", "-1", "--format=%B", "main")
+    assert published.strip() == (
+        "Record todo updates\n\nSigned-off-by: Octo Cat <octo@example.com>"
+    )
 
 
 def test_write_todo_atomic_cleans_up_on_failure(tmp_path):
