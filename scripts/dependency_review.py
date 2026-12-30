@@ -268,35 +268,15 @@ def pypi_release(name: str, version: str) -> tuple[str, str | None, str | None]:
             or sources_found[0][0] != sources_found[0][1]
             or len(re.findall(r"can\s+be\s+found\s+in", description, re.IGNORECASE)) != 1
             or len(re.findall(r"github\.com/python/typeshed/tree/", description, re.IGNORECASE)) != 1
+            # A repeat of the declared folder holds too: its name can't be told
+            # apart from the start of a longer one, such as stubs/pytz+x.
+            or re.search(r"stubs/", declaration.sub(" ", description), re.IGNORECASE)
         ):
             raise ReviewBlocked(
                 "PyPI typeshed source directory is missing or ambiguous",
                 "source_unavailable",
             )
         folder = sources_found[0][0]
-        # Any other stubs/<name> in the release text must be the declared folder
-        # (tree paths are case-sensitive), and what follows must be unambiguous:
-        # the closing mark of the delimiter it opened with, if any, then optional
-        # sentence punctuation, then a space or the end. Anything else, such as
-        # stubs/pytz+x, stubs/pytz." or a name split across lines, can't be told
-        # from part of another folder's name, so it holds.
-        mentions = declaration.sub(" ", description)
-        closers = {"`": "`", '"': '"', "'": "'", "[": "]", "(": ")", "<": ">"}
-        if any(
-            not (
-                mentions.startswith(folder, m.end())
-                and re.match(
-                    re.escape(closers.get(mentions[m.start() - 1 : m.start()], ""))
-                    + r"[.,;:!?]?(\s|$)",
-                    mentions[m.end() + len(folder) :],
-                )
-            )
-            for m in re.finditer(r"stubs/", mentions, re.IGNORECASE)
-        ):
-            raise ReviewBlocked(
-                "PyPI typeshed source directory is missing or ambiguous",
-                "source_unavailable",
-            )
     return "https://github.com/" + repository, revision, folder
 
 

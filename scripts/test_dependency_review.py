@@ -656,6 +656,16 @@ class EvidenceTests(unittest.TestCase):
             "a second mention elsewhere": TYPESHED_SOURCE
             + "It can be found in the\n"
             + "[`stubs/other`](" + tree + "other) directory.\n",
+            "the declared folder again in prose": TYPESHED_SOURCE
+            + "See stubs/pytz.\n",
+            "the declared folder again in a code span": TYPESHED_SOURCE
+            + "Also includes `stubs/pytz`.\n",
+            "a padded code span whose path ends in a period": TYPESHED_SOURCE
+            + "Also includes ` stubs/pytz. `.\n",
+            "a code span with text before the path": TYPESHED_SOURCE
+            + "Also includes `folder stubs/pytz. other`.\n",
+            "a quotation with text before the path": TYPESHED_SOURCE
+            + 'Also includes "folder stubs/pytz. other".\n',
         }
         for name, source in cases.items():
             response = io.BytesIO(
@@ -682,16 +692,12 @@ class EvidenceTests(unittest.TestCase):
             ):
                 security.pypi_release("types-pytz", "2.32.4")
 
-    def test_a_same_folder_mention_with_sentence_punctuation_still_reviews(self):
-        # Positive control for the token scan: only a complete, different name holds.
+    def test_release_text_about_stubs_without_a_path_still_reviews(self):
         commit = f"It was generated from typeshed commit\n[`{NEW}`](https://github.com/python/typeshed/commit/{NEW})."
         for name, mention in {
-            "sentence end": "See stubs/pytz.\n",
-            "comma": "See stubs/pytz, which is the folder.\n",
-            "parentheses": "The folder (stubs/pytz) is the source.\n",
-            "a code span with the exact folder": "Also includes `stubs/pytz`.\n",
-            "a closing mark then a period": "It is in (stubs/pytz).\n",
-            "a quoted exact folder then a comma": 'The folder "stubs/pytz", which is it.\n',
+            "no other mention": "",
+            "the word before punctuation": "These are type stubs. See the stubs, too.\n",
+            "another stub project": "Use [`pandas-stubs`](https://github.com/pandas-dev/pandas-stubs) (1.0) as well.\n",
         }.items():
             response = io.BytesIO(
                 json.dumps(
