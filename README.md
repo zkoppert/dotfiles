@@ -110,7 +110,7 @@ node --test tests/agent_pr_notifications.test.mjs
 
 The global file keeps rules that apply to every session. Task-specific guidance lives in skills that load before the related action.
 
-`install.sh` links the same global file for Copilot and Pi. It links local skills into `~/.copilot/skills` and `~/.agents/skills`, then mirrors installed catalog skills into `~/.agents/skills`. The linking steps preserve existing non-symlink paths.
+`install.sh` links the same global file for Copilot and Pi. It links local skills into `~/.copilot/skills` and `~/.agents/skills`, then mirrors installed catalog skills into `~/.agents/skills`. The linking steps preserve existing non-symlink paths. They also keep a `~/.copilot/skills` link into a [pinned Dependabot release](docs/dependabot-automerge.md#preview-and-activate), and link the matching `~/.agents/skills` entry to that installed copy.
 
 `verify-codespace-copilot-env` requires repository skills to resolve to this checkout and Pi catalog mirrors to resolve to their Copilot source. It checks Pi's first available context file, including `AGENTS.override.md`, against the shared instructions. Both the installer and verifier honor `PI_CODING_AGENT_DIR`; the default is `~/.pi/agent`. Use an absolute path, `~`, or a path starting with `~/`.
 
