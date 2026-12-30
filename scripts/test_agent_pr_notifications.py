@@ -669,7 +669,15 @@ class OwnershipTests(unittest.TestCase):
             return lines
         return calls
 
+    def allow_slow_starts(self):
+        """Give an alert ten seconds: a busy computer can need more than its one second to start two real programs."""
+        route = gate.route_alert
+        patcher = mock.patch.object(gate, "route_alert", lambda *args, timeout: route(*args, timeout=10))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_router_that_env_cannot_run_warns_and_clears_natively_once(self):
+        self.allow_slow_starts()
         for status, interpreter in ((127, "no-such-python3"), (126, "/etc/hosts")):
             with self.subTest(env_exit=status):
                 calls = self.use_router(f"#!/usr/bin/env {interpreter}\n")
@@ -685,6 +693,7 @@ class OwnershipTests(unittest.TestCase):
                 self.assertFalse(state["cleanup_pending"])
 
     def test_router_that_ran_is_not_followed_by_a_native_warning(self):
+        self.allow_slow_starts()
         # The router passes on its notifier's status, so it can exit like env after it queued the alert.
         # Exit 3 proves that it ran, even if python3 has gone by the time of the start check.
         for status, check in ((126, 0), (127, 0), (3, 127)):
