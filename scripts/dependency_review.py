@@ -211,9 +211,10 @@ def source_repo(url: str) -> str:
 
 
 # What a PyPI page can leave out of the text it shows: the marks Markdown reads as
-# escapes, emphasis, code or an image, and any character that may be invisible. A
-# list of those would age with Unicode, so all but whitespace and ASCII counts.
-UNSEEN = re.compile(r"[\\*_~`!]|[^\t\n\f\r -~]")
+# escapes, emphasis, code or an image, the padding inside a code span, and any
+# character that may be invisible. A list of those would age with Unicode, and a line
+# break can split the padding, so all whitespace and all but ASCII counts.
+UNSEEN = re.compile(r"[\\*_~`!]|[^!-~]")
 
 
 def names_stubs_path(text: str) -> bool:

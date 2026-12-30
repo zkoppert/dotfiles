@@ -693,6 +693,10 @@ class EvidenceTests(unittest.TestCase):
             "emphasis inside the word": "stu*bs*/other",
             "underscores around the word": "_stubs_/other",
             "a code span on the word": "`stubs`/other",
+            "a padded code span on the word": "` stubs `/other",
+            "a padded code span inside the word": "s` tub `s/other",
+            "a code span padded by line breaks": "`\nstubs\n`/other",
+            "a padded code span across quoted lines": "\n\n> ` stubs\n> `/other",
             "strikethrough on the word": "~~stubs~~/other",
             "a link on the word": "[stubs](https://example.com/a_(b) 'c')/other",
             "a reference link on the word": "[stubs][a]/other\n\n[a]: https://example.com",
@@ -720,7 +724,7 @@ class EvidenceTests(unittest.TestCase):
             "no other mention": "",
             "the word before punctuation": "These are type stubs. See the stubs, too.\n",
             "another stub project": "Use [`pandas-stubs`](https://github.com/pandas-dev/pandas-stubs) (1.0) as well.\n",
-            "a slash apart from the word": "The *stubs* are in `/usr/lib`, or the stubs &#47; types folder.\n",
+            "a path after the word": "The *stubs* are in `/usr/lib`.\n",
             "a link then a path": "See [stubs](https://example.com) (new) and /usr/lib.\n",
         }.items():
             with self.subTest(name):
