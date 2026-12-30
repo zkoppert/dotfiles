@@ -3,7 +3,8 @@
 
 Run it with the Python of the mlx-audio tool. Each line of the script becomes
 line1.wav, line2.wav and so on in the output folder, and each is transcribed to
-check its words. Exit codes: 0 all lines match, 1 a line differs, 2 cannot run.
+check its words. A rerun first removes the earlier lineN.wav files.
+Exit codes: 0 all lines match, 1 a line differs, 2 cannot run.
 """
 
 from __future__ import annotations
@@ -33,6 +34,11 @@ def words(text: str) -> list[str]:
 
 def read_lines(lines, out: Path, speak, hear) -> int:
     """Keep the closest of several takes of each line. Return how many differ."""
+    # Scene audio from an earlier script must not reach this one's demo, even if
+    # this run stops part way. Other files in the folder are not ours to remove.
+    for old in out.glob("line*.wav"):
+        if re.fullmatch(r"line[1-9]\d*\.wav", old.name):
+            old.unlink()
     differing = 0
     for number, line in enumerate(lines, 1):
         best = None
