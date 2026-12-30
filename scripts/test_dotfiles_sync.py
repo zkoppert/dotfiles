@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import datetime
 import io
 import json
 import os
@@ -196,6 +197,148 @@ class DotfilesSyncTests(unittest.TestCase):
         self.assertEqual(payload["reason"], "dirty_checkout")
         self.assertIs(payload["notification_sent"], False)
         self.assertFalse(capture.exists())
+
+    def run_main(self, *extra: str) -> tuple:
+        binary, _ = self.notifier()
+        output = io.StringIO()
+        with patch.dict(os.environ, {"NOTIFIER_CAPTURE": str(self.root / "notification.args"),
+                                     "ROUTER_CAPTURE": str(self.root / "router.args")}), \
+                patch.object(sync, "FETCH_RETRY_DELAYS_SECONDS", ()), contextlib.redirect_stdout(output):
+            code = sync.main(["--repository", str(self.repo), "--branch", "main", "--home", str(self.home),
+                              "--pi-agent-dir", str(self.home / ".pi/agent"), "--notifier", str(binary), *extra])
+        return code, json.loads(output.getvalue())
+
+    def test_link_conflict_in_a_scheduled_run_alerts_through_the_router_as_a_failure(self) -> None:
+        # Bug: the daily job failed for weeks and only its log said so.
+        conflict = self.home / ".agents/skills/example"
+        conflict.parent.mkdir(parents=True)
+        conflict.write_text("keep this file")
+        self.job_alert('#!/bin/sh\nprintf "%s\\0" "$@" > "$ROUTER_CAPTURE"\n')
+        with patch.object(sync, "skill_metadata_errors", return_value={}):
+            code, payload = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["status"], "error")
+        self.assertIs(payload["notification_sent"], True)
+        arguments = (self.root / "router.args").read_bytes().decode().split("\0")
+        self.assertEqual(arguments[arguments.index("--source") + 1], "dotfiles-sync")
+        self.assertEqual(arguments[arguments.index("--kind") + 1], "failure")
+        self.assertRegex(arguments[arguments.index("--id") + 1], r"^error-[0-9a-f]{8}-\d{4}-\d{2}-\d{2}$")
+        message = arguments[arguments.index("--message") + 1]
+        self.assertIn(f"resolve link conflicts: {conflict}", message)
+        native = arguments[arguments.index("--") + 1:]
+        self.assertEqual(native[native.index("-message") + 1], message)
+        self.assertEqual(native[native.index("-open") + 1], self.repo.as_uri())
+        self.assertFalse((self.root / "notification.args").exists())
+        self.assertEqual(conflict.read_text(), "keep this file")
+
+    def test_failed_fetch_without_a_router_shows_one_native_alert(self) -> None:
+        self.remote.rename(self.root / "offline.git")
+        code, payload = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["status"], "error")
+        self.assertIs(payload["notification_sent"], True)
+        arguments = (self.root / "notification.args").read_bytes().decode().split("\0")
+        self.assertEqual(arguments.count("-title"), 1)
+        self.assertIn("git fetch failed", arguments[arguments.index("-message") + 1])
+
+    def test_metadata_check_that_cannot_run_alerts_with_its_own_reason(self) -> None:
+        with patch("shutil.which", return_value=None):
+            code, payload = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertIs(payload["notification_sent"], True)
+        arguments = (self.root / "notification.args").read_bytes().decode().split("\0")
+        self.assertIn("Pi executable is missing from PATH", arguments[arguments.index("-message") + 1])
+
+    def test_unsent_error_alert_is_reported_in_the_result(self) -> None:
+        self.remote.rename(self.root / "offline.git")
+        self.job_alert("#!/bin/sh\nexit 3\n")
+        code, payload = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertIn("git fetch failed", payload["error"])
+        self.assertIs(payload["notification_sent"], False)
+        self.assertFalse((self.root / "notification.args").exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read every folder")
+    def test_unreadable_router_folder_falls_back_to_the_native_alert(self) -> None:
+        self.job_alert("#!/bin/sh\nexit 0\n")
+        unreadable = self.home / ".local"
+        unreadable.chmod(0)
+        self.addCleanup(unreadable.chmod, 0o700)
+        self.remote.rename(self.root / "offline.git")
+        code, payload = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertIn("git fetch failed", payload["error"])
+        self.assertIs(payload["notification_sent"], True)
+        arguments = (self.root / "notification.args").read_bytes().decode().split("\0")
+        self.assertIn("git fetch failed", arguments[arguments.index("-message") + 1])
+
+    def assert_alert_without_a_link(self, payload: dict) -> None:
+        self.assertEqual(payload["status"], "error")
+        self.assertIs(payload["notification_sent"], True)
+        arguments = (self.root / "notification.args").read_bytes().decode().split("\0")
+        self.assertIn(payload["error"], arguments[arguments.index("-message") + 1])
+        self.assertNotIn("Click to open", arguments[arguments.index("-message") + 1])
+        self.assertNotIn("-open", arguments)
+
+    def test_missing_checkout_alerts_without_a_link_to_it(self) -> None:
+        self.repo.rename(self.root / "moved")
+        code, payload = self.run_main()
+        self.assertEqual(code, 1)
+        self.assert_alert_without_a_link(payload)
+
+    def test_relative_checkout_in_a_removed_working_directory_still_alerts(self) -> None:
+        removed = self.root / "removed"
+        removed.mkdir()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(removed)
+        removed.rmdir()
+        code, payload = self.run_main("--repository", "dotfiles")
+        self.assertEqual(code, 1)
+        self.assert_alert_without_a_link(payload)
+
+    def test_only_a_different_error_gets_a_new_alert_id_on_the_same_day(self) -> None:
+        self.job_alert('#!/bin/sh\nprintf "%s\\0" "$@" > "$ROUTER_CAPTURE"\n')
+
+        capture = self.root / "router.args"
+        today = SimpleNamespace(today=lambda: datetime.date(2026, 12, 30))
+        clock = SimpleNamespace(date=today, datetime=datetime.datetime, timezone=datetime.timezone)
+
+        def alert_id() -> str:
+            capture.unlink(missing_ok=True)
+            with patch.object(sync, "dt", clock):
+                self.assertEqual(self.run_main()[0], 1)
+            arguments = capture.read_bytes().decode().split("\0")
+            return arguments[arguments.index("--id") + 1]
+
+        self.remote.rename(self.root / "offline.git")
+        offline = alert_id()
+        self.assertRegex(offline, r"^error-[0-9a-f]{8}-2026-12-30$")
+        self.assertEqual(alert_id(), offline)
+        self.repo.rename(self.root / "moved")
+        self.assertNotEqual(alert_id(), offline)
+
+    def test_operating_system_error_text_never_starts_the_alert(self) -> None:
+        # terminal-notifier shows nothing for a message that starts with "[", as "[Errno 2]" does.
+        self.repo.rename(self.root / "moved")
+        code, payload = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertTrue(payload["error"].startswith("[Errno 2]"), payload["error"])
+        arguments = (self.root / "notification.args").read_bytes().decode().split("\0")
+        message = arguments[arguments.index("-message") + 1]
+        self.assertRegex(message, r"^\w")
+        self.assertIn(payload["error"], message)
+
+    def test_errors_in_check_and_install_runs_do_not_alert(self) -> None:
+        self.job_alert('#!/bin/sh\ntouch "$ROUTER_CAPTURE"\n')
+        self.repo.rename(self.root / "moved")
+        for mode in ("--check", "--install-runtime"):
+            with self.subTest(mode=mode):
+                code, payload = self.run_main(mode)
+                self.assertEqual(code, 1)
+                self.assertEqual(payload["status"], "error")
+                self.assertIs(payload["notification_sent"], False)
+                self.assertFalse((self.root / "router.args").exists())
+                self.assertFalse((self.root / "notification.args").exists())
 
     def test_installed_worker_does_not_execute_code_from_another_branch(self) -> None:
         worker = self.installed_runtime()
@@ -669,7 +812,7 @@ class DotfilesSyncTests(unittest.TestCase):
         started, completed = self.root / "started", self.root / "completed"
         code = f"import time; from pathlib import Path; Path({str(started)!r}).touch(); time.sleep(5); Path({str(completed)!r}).touch()"
         parent = f"import subprocess,sys,time; subprocess.Popen([sys.executable,'-c',{code!r}]); time.sleep(10)"
-        with self.assertRaises(sync.SyncError):
+        with self.assertRaisesRegex(sync.SyncError, r"^\S+ -c timed out"):
             sync.run_command([sys.executable, "-c", parent], self.repo, timeout=3)
         self.assertTrue(started.exists())
         time.sleep(5.1)
