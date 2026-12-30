@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import subprocess
 import tempfile
@@ -217,6 +218,13 @@ class SettingTests(unittest.TestCase):
         ):
             with self.subTest(change), self.assertRaises(ValueError):
                 setting(**change)
+
+
+class ContinuousIntegrationTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("GITHUB_ACTIONS"), "only CI must have uv")
+    def test_ci_has_uv(self):
+        """Without uv the uv tests only skip, so CI would stay green (see #129)."""
+        self.assertIsNotNone(UV, f"uv is not on {wheels.TOOL_PATH}")
 
 
 @unittest.skipUnless(PACKAGING, "packaging is a runtime dependency")

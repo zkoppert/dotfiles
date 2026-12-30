@@ -19,10 +19,14 @@ jobs:
         with:
           python-version: '3.13'
       - name: Install Dependabot test dependencies
-        run: python3 -m pip install PyYAML==6.0.3 ruamel.yaml==0.18.16 packaging==26.4
+        # The tests look for uv only on TOOL_PATH in scripts/dependabot_wheels.py,
+        # which leaves out the folder where pip puts it.
+        run: |
+          python3 -m pip install PyYAML==6.0.3 ruamel.yaml==0.18.16 packaging==26.4 uv==0.14.0
+          sudo ln -s "$(command -v uv)" /usr/local/bin/uv
       - name: Test Dependabot evidence and safety gates
         run: |
-          python3 -m unittest discover -s scripts -p 'test_depend*.py'
+          python3 -m unittest discover -v -s scripts -p 'test_depend*.py'
           python3 scripts/test_install_dependabot_release.py -b
           python3 test_triage_dependabot_wrapper.py
   test:
