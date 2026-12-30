@@ -372,13 +372,15 @@ runner="$HOME/Library/Application Support/dotfiles-sync/runtime/current/dotfiles
 python3 -I -S -B "$runner" --repository "$HOME/repos/dotfiles" --branch main --check
 ```
 
-Check mode makes no remote-freshness claim. Exit status `2` means links are missing; status `1` reports a refusal or failure. A scheduled skip returns success only if the notification command accepts the request. Failed notification requests return status `1`. JSON distinguishes `skipped` from a completed update. Repeated alerts replace the same notification group, and clicking opens the checkout. A normal run creates missing links. Its nonblocking lock coordinates manual and scheduled runs; it doesn't lock out unrelated Git commands. Use Treehouse worktrees for feature work. Avoid other Git mutations in this managed checkout while an update runs.
+Check mode makes no remote-freshness claim. Exit status `2` means links are missing; status `1` reports a refusal or failure. A scheduled skip returns success only if the notification command accepts the request. Failed notification requests return status `1`. JSON distinguishes `skipped` from a completed update. Repeated alerts replace the same notification group, and clicking opens the checkout. A normal run creates missing links. Its nonblocking lock coordinates manual and scheduled runs; it doesn't lock out unrelated Git commands. A run that finds another sync holding the lock reports `already_running` and returns success. A runner install in the same situation returns status `1` instead. Use Treehouse worktrees for feature work. Avoid other Git mutations in this managed checkout while an update runs.
 
 ### Upgrade the existing laptop agent
 
 Merge and pull the reviewed installer before deploying the plist. Run the installer by its explicit path with `-I -S`, not through a checkout package. This plist uses absolute laptop paths and a Homebrew Python interpreter. Adjust those paths for another machine or a custom Pi agent directory. Confirm the current agent isn't running before reloading it. Loading the agent starts one immediate sync.
 
-The following upgrade preserves the original plist and restores it if loading the replacement fails:
+The install fails while another sync is running. Run the upgrade again when that sync finishes.
+
+The following upgrade preserves the original plist. If the install or the load fails, it restores the previous runner and plist and exits with status `1`:
 
 ```bash
 (
