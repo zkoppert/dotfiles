@@ -687,11 +687,13 @@ class LaneTests(LaneHarness):
         )
         message = self.api.git("cat-file", "commit", candidate).decode()
         self.assertIn("author Octo Cat <5+octo@users.noreply.github.com>", message)
-        self.assertIn(f"Dependabot-Repair-Attempt: {attempt['id']}", message)
-        self.assertIn(
-            "Signed-off-by: Octo Cat <5+octo@users.noreply.github.com>", message
+        self.assertEqual(
+            [
+                f"Dependabot-Repair-Attempt: {attempt['id']}",
+                "Signed-off-by: Octo Cat <5+octo@users.noreply.github.com>",
+            ],
+            message.rstrip().split("\n\n")[-1].splitlines(),
         )
-        self.assertIn(repair.CO_AUTHOR, message)
         self.assertEqual("deleted", attempt["codespace"]["state"])
         self.assertEqual("returned", attempt["lease"]["state"])
         self.assertEqual([["creating"]], self.codespace.ledgers)

@@ -1718,11 +1718,6 @@ def apply_todo_mutations_with_lock(
         return applied
 
 
-COPILOT_COAUTHOR_TRAILER = (
-    "Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>"
-)
-
-
 def _git_repo_for_todo(path: Path) -> Path:
     return path.parent
 
@@ -1783,8 +1778,6 @@ def commit_todo_changes(path: Path, message: str) -> bool:
                     "--signoff",
                     "-m",
                     message,
-                    "-m",
-                    COPILOT_COAUTHOR_TRAILER,
                     "--",
                     path.name,
                 ],

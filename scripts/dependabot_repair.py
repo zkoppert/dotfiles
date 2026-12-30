@@ -34,7 +34,6 @@ AUTHOR_MODEL = "gpt-6.2-sol"
 # Fresh, distinct, non-Gemini reviewers; none of them authored the candidate.
 REVIEW_MODELS = ("claude-opus-5.5", "gpt-5.3-codex", "claude-sonnet-5.5")
 BOT = "dependabot[bot]"
-CO_AUTHOR = "Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>"
 MAX_PER_SCAN = 3
 MAX_JOBS = 3
 MAX_CHECKS = 50
@@ -800,7 +799,6 @@ def commit_message(head: str, marker: str, identity: dict[str, str]) -> str:
         "in an isolated container before publication.\n\n"
         f"Dependabot-Repair-Attempt: {marker}\n"
         f"Signed-off-by: {identity['name']} <{identity['email']}>\n"
-        f"{CO_AUTHOR}\n"
     )
 
 

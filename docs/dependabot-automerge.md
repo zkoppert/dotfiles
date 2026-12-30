@@ -295,7 +295,7 @@ A `relaxed`, `standard`, missing, or unknown profile gets the same strict gates.
      A probe failure that names an import, name, syntax, or collection error doesn't count, because it doesn't show that the test exercised the production change.
    - Reviewers and holds see the bounded regression output, with the judgement last.
    - After each phase the supervisor hashes the exported source again. Any change holds with `candidate_changed`.
-10. Only after the checks pass does the supervisor create the commit. It has the authenticated account as author and committer, an attempt marker, a `Signed-off-by` trailer, and the Copilot `Co-authored-by` trailer.
+10. Only after the checks pass does the supervisor create the commit. It has the authenticated account as author and committer, an attempt marker, and a `Signed-off-by` trailer.
     The supervisor checks the commit out on a new local branch and runs the real test-quality checker against the original head.
 11. Three fresh code reviewers judge the committed diff with the test-quality result. Three more judge whether the unchanged PR title and description stay accurate.
     The lane never rewrites the description. An inaccurate description holds.
