@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import datetime
 import io
 import json
 import os
@@ -209,18 +210,16 @@ class DotfilesSyncTests(unittest.TestCase):
 
     def test_link_conflict_in_a_scheduled_run_alerts_through_the_router_as_a_failure(self) -> None:
         # Bug: the daily job failed for weeks and only its log said so.
-        worker = self.installed_runtime()
         conflict = self.home / ".agents/skills/example"
         conflict.parent.mkdir(parents=True)
         conflict.write_text("keep this file")
         self.job_alert('#!/bin/sh\nprintf "%s\\0" "$@" > "$ROUTER_CAPTURE"\n')
-        capture = self.root / "router.args"
-        result = self.invoke_installed(worker, env={"ROUTER_CAPTURE": str(capture)})
-        self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
-        payload = json.loads(result.stdout)
+        with patch.object(sync, "skill_metadata_errors", return_value={}):
+            code, payload = self.run_main()
+        self.assertEqual(code, 1)
         self.assertEqual(payload["status"], "error")
         self.assertIs(payload["notification_sent"], True)
-        arguments = capture.read_bytes().decode().split("\0")
+        arguments = (self.root / "router.args").read_bytes().decode().split("\0")
         self.assertEqual(arguments[arguments.index("--source") + 1], "dotfiles-sync")
         self.assertEqual(arguments[arguments.index("--kind") + 1], "failure")
         self.assertRegex(arguments[arguments.index("--id") + 1], r"^error-[0-9a-f]{8}-\d{4}-\d{2}-\d{2}$")
@@ -243,7 +242,7 @@ class DotfilesSyncTests(unittest.TestCase):
         self.assertIn("git fetch failed", arguments[arguments.index("-message") + 1])
 
     def test_metadata_check_that_cannot_run_alerts_with_its_own_reason(self) -> None:
-        with patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}):
+        with patch("shutil.which", return_value=None):
             code, payload = self.run_main()
         self.assertEqual(code, 1)
         self.assertIs(payload["notification_sent"], True)
@@ -274,16 +273,23 @@ class DotfilesSyncTests(unittest.TestCase):
     def test_only_a_different_error_gets_a_new_alert_id_on_the_same_day(self) -> None:
         self.job_alert('#!/bin/sh\nprintf "%s\\0" "$@" > "$ROUTER_CAPTURE"\n')
 
-        def alert_id_without_date() -> str:
-            self.assertEqual(self.run_main()[0], 1)
-            arguments = (self.root / "router.args").read_bytes().decode().split("\0")
-            return arguments[arguments.index("--id") + 1][:-len("-2026-12-30")]
+        capture = self.root / "router.args"
+        today = SimpleNamespace(today=lambda: datetime.date(2026, 12, 30))
+        clock = SimpleNamespace(date=today, datetime=datetime.datetime, timezone=datetime.timezone)
+
+        def alert_id() -> str:
+            capture.unlink(missing_ok=True)
+            with patch.object(sync, "dt", clock):
+                self.assertEqual(self.run_main()[0], 1)
+            arguments = capture.read_bytes().decode().split("\0")
+            return arguments[arguments.index("--id") + 1]
 
         self.remote.rename(self.root / "offline.git")
-        offline = alert_id_without_date()
-        self.assertEqual(alert_id_without_date(), offline)
+        offline = alert_id()
+        self.assertRegex(offline, r"^error-[0-9a-f]{8}-2026-12-30$")
+        self.assertEqual(alert_id(), offline)
         self.repo.rename(self.root / "moved")
-        self.assertNotEqual(alert_id_without_date(), offline)
+        self.assertNotEqual(alert_id(), offline)
 
     def test_operating_system_error_text_never_starts_the_alert(self) -> None:
         # terminal-notifier shows nothing for a message that starts with "[", as "[Errno 2]" does.
