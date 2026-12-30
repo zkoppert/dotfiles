@@ -66,6 +66,7 @@ class ReadLinesTest(unittest.TestCase):
             ("Wait .5 seconds.", "Wait 5 seconds."),
             ("It covers 1/2 of them.", "It covers 1.2 of them."),
             ("The limit is 1,000.", "The limit is 1, 000."),
+            ("We use v0.5.", "We use v0, 5."),
         ):
             with self.subTest(script=script):
                 differing, _, _ = self.read(script, [heard])

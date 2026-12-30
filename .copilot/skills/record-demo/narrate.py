@@ -27,7 +27,7 @@ TAKES = 4
 def words(text: str) -> list[str]:
     # A sign or separator changes a number's value, so it stays in the word.
     return re.findall(
-        r"(?<![a-z0-9])-?\.?\d+(?:[.,/]\d+)*|[a-z0-9']+",
+        r"(?<![a-z0-9])-?\.?\d+(?:[.,/]\d+)*|[a-z0-9']+(?:(?<=\d)[.,/]\d+)*",
         text.lower().replace("\u2019", "'"),
     )
 
