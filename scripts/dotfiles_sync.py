@@ -46,7 +46,7 @@ def skill_metadata_errors(manifests: dict, repository: Path) -> dict:
     return helper["skill_metadata_errors"](manifests, wrapper_path=repository / "bin/pi-treehouse")
 
 
-def notify_skipped(repository: Path, message: str, notifier: Path, home: Path, reason: str) -> bool:
+def notify_attention(repository: Path, message: str, notifier: Path, home: Path, reason: str) -> bool:
     title = "Dotfiles sync needs attention"
     text = message + " Click to open the checkout."
     url = repository.expanduser().resolve().as_uri()
@@ -345,7 +345,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     except CheckoutNotReady as error:
         sent = False
         if not args.check and not args.install_runtime:
-            sent = notify_skipped(args.repository, str(error), args.notifier, args.home, error.reason)
+            sent = notify_attention(args.repository, str(error), args.notifier, args.home, error.reason)
         result = {"status": "skipped", "reason": error.reason, "message": str(error), "notification_sent": sent}
         code = 0 if sent else 1
     except (OSError, ValueError, SyncError) as error:
