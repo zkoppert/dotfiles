@@ -332,6 +332,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             result = synchronize(args.repository, args.home, args.branch, check=True, pi_agent_dir=args.pi_agent_dir)
         else:
             with run_lock(args.home.expanduser()) as acquired:
+                if not acquired and args.install_runtime:
+                    raise SyncError("another sync is running, so the runner was not installed; try again when that sync finishes")
                 if not acquired:
                     result = {"status": "already_running"}
                 elif args.install_runtime:

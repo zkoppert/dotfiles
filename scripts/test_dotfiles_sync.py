@@ -267,6 +267,31 @@ class DotfilesSyncTests(unittest.TestCase):
             sync.install_runtime(self.repo, self.home, "main", runtime_root=self.repo / "unsafe-runtime")
         self.assertFalse((self.repo / "unsafe-runtime").exists())
 
+    def test_runtime_install_fails_and_keeps_the_old_runner_while_another_sync_runs(self) -> None:
+        # The README upgrade puts the old job back only when the install exits nonzero.
+        current = self.installed_runtime().parent
+        self.add_skill("later")
+        self.publish()
+        self.git(self.repo, "pull", "--ff-only", "origin", "main")
+        new_head = self.git(self.repo, "rev-parse", "HEAD")
+        runtime_before = snapshot(current.parent)
+        installer = self.repo / "scripts/dotfiles_sync.py"
+        with sync.run_lock(self.home) as acquired:
+            self.assertTrue(acquired)
+            refused = self.invoke_installed(installer, "--install-runtime")
+            scheduled = self.invoke_installed(current / "dotfiles_sync.py")
+        self.assertEqual(refused.returncode, 1, refused.stderr + refused.stdout)
+        payload = json.loads(refused.stdout)
+        self.assertEqual(payload["status"], "error")
+        self.assertIn("another sync is running", payload["error"])
+        self.assertEqual(snapshot(current.parent), runtime_before)
+        # A scheduled run that overlaps a manual one is harmless, so it must not start to fail.
+        self.assertEqual(scheduled.returncode, 0, scheduled.stderr + scheduled.stdout)
+        self.assertEqual(json.loads(scheduled.stdout)["status"], "already_running")
+        installed = self.invoke_installed(installer, "--install-runtime")
+        self.assertEqual(installed.returncode, 0, installed.stderr + installed.stdout)
+        self.assertEqual(Path(os.readlink(current)).name, new_head)
+
     def install_pinned_triage(self, commit: str = "a" * 40) -> Path:
         # The release installer needs launchd and a live reviewer, so this writes the layout it leaves behind.
         release = self.home / ".local/share/dependabot-automerge/releases" / commit
