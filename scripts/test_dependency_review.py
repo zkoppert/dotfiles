@@ -44,6 +44,25 @@ PATCH = {
 }
 
 
+def typeshed_release(description, content_type="text/markdown"):
+    response = io.BytesIO(
+        json.dumps(
+            {
+                "info": {
+                    "name": "types-pytz",
+                    "version": "2.32.4",
+                    "project_urls": {"GitHub": "https://github.com/python/typeshed"},
+                    "description": description,
+                    "description_content_type": content_type,
+                }
+            }
+        ).encode()
+    )
+    response.geturl = lambda: "https://pypi.org/pypi/types-pytz/2.32.4/json"
+    with mock.patch.object(security, "urlopen", return_value=response):
+        return security.pypi_release("types-pytz", "2.32.4")
+
+
 def changes():
     common = {
         "ecosystem": "pip",
@@ -504,6 +523,7 @@ class EvidenceTests(unittest.TestCase):
                                 "GitHub": "https://github.com/python/typeshed",
                                 "Homepage": "https://github.com/python/typeshed",
                             },
+                            "description_content_type": "text/markdown",
                             "description": TYPESHED_SOURCE
                             + "It was generated from typeshed commit\n"
                             f"[`{revision}`](https://github.com/python/typeshed/commit/{revision}).\n",
@@ -567,29 +587,13 @@ class EvidenceTests(unittest.TestCase):
                 "evil.example/python/typeshed/commit",
             ),
         ):
-            response = io.BytesIO(
-                json.dumps(
-                    {
-                        "info": {
-                            "name": "types-pytz",
-                            "version": "2.32.4",
-                            "project_urls": {
-                                "GitHub": "https://github.com/python/typeshed"
-                            },
-                            "description": description,
-                        }
-                    }
-                ).encode()
-            )
-            response.geturl = lambda: "https://pypi.org/pypi/types-pytz/2.32.4/json"
             with (
                 self.subTest(description=description),
-                mock.patch.object(security, "urlopen", return_value=response),
                 self.assertRaisesRegex(
                     security.ReviewBlocked, "revision is missing or ambiguous"
                 ),
             ):
-                security.pypi_release("types-pytz", "2.32.4")
+                typeshed_release(description)
 
     def test_typeshed_release_must_name_exactly_one_matching_source_directory(self):
         commit = f"It was generated from typeshed commit\n[`{NEW}`](https://github.com/python/typeshed/commit/{NEW})."
@@ -656,64 +660,90 @@ class EvidenceTests(unittest.TestCase):
             "a second mention elsewhere": TYPESHED_SOURCE
             + "It can be found in the\n"
             + "[`stubs/other`](" + tree + "other) directory.\n",
+            "the declared folder again in prose": TYPESHED_SOURCE
+            + "See stubs/pytz.\n",
+            "the declared folder again in a code span": TYPESHED_SOURCE
+            + "Also includes `stubs/pytz`.\n",
+            "a padded code span whose path ends in a period": TYPESHED_SOURCE
+            + "Also includes ` stubs/pytz. `.\n",
+            "a code span with text before the path": TYPESHED_SOURCE
+            + "Also includes `folder stubs/pytz. other`.\n",
+            "a quotation with text before the path": TYPESHED_SOURCE
+            + 'Also includes "folder stubs/pytz. other".\n',
         }
         for name, source in cases.items():
-            response = io.BytesIO(
-                json.dumps(
-                    {
-                        "info": {
-                            "name": "types-pytz",
-                            "version": "2.32.4",
-                            "project_urls": {
-                                "GitHub": "https://github.com/python/typeshed"
-                            },
-                            "description": source + commit,
-                        }
-                    }
-                ).encode()
-            )
-            response.geturl = lambda: "https://pypi.org/pypi/types-pytz/2.32.4/json"
             with (
                 self.subTest(name),
-                mock.patch.object(security, "urlopen", return_value=response),
                 self.assertRaisesRegex(
                     security.ReviewBlocked, "source directory is missing or ambiguous"
                 ),
             ):
-                security.pypi_release("types-pytz", "2.32.4")
+                typeshed_release(source + commit)
 
-    def test_a_same_folder_mention_with_sentence_punctuation_still_reviews(self):
-        # Positive control for the token scan: only a complete, different name holds.
+    def test_a_stubs_path_that_only_the_pypi_page_shows_holds(self):
+        # PyPI's readme_renderer 46.0 shows each of these as stubs/other, except for
+        # the escaped reference and the one too long to decode.
         commit = f"It was generated from typeshed commit\n[`{NEW}`](https://github.com/python/typeshed/commit/{NEW})."
         for name, mention in {
-            "sentence end": "See stubs/pytz.\n",
-            "comma": "See stubs/pytz, which is the folder.\n",
-            "parentheses": "The folder (stubs/pytz) is the source.\n",
-            "a code span with the exact folder": "Also includes `stubs/pytz`.\n",
-            "a closing mark then a period": "It is in (stubs/pytz).\n",
-            "a quoted exact folder then a comma": 'The folder "stubs/pytz", which is it.\n',
+            "a numeric reference for the slash": "stubs&#47;other",
+            "a named reference for the slash": "stubs&sol;other",
+            "a reference for a letter": "st&#x75;bs/other",
+            "an escaped reference": "stubs&amp;#47;other",
+            "a backslash escape": "stubs\\/other",
+            "a comment that holds a closing bracket": "stubs<!-- a > b -->/other",
+            "a tag whose attribute holds a closing bracket": 'stubs<b title=">"></b>/other',
+            "emphasis inside the word": "stu*bs*/other",
+            "underscores around the word": "_stubs_/other",
+            "a code span on the word": "`stubs`/other",
+            "a padded code span on the word": "` stubs `/other",
+            "a padded code span inside the word": "s` tub `s/other",
+            "a code span padded by line breaks": "`\nstubs\n`/other",
+            "a padded code span across quoted lines": "\n\n> ` stubs\n> `/other",
+            "strikethrough on the word": "~~stubs~~/other",
+            "a link on the word": "[stubs](https://example.com/a_(b) 'c')/other",
+            "a reference link on the word": "[stubs][a]/other\n\n[a]: https://example.com",
+            "an image after the word": "stubs![](https://example.com/a.png)/other",
+            "an email link from inside the word": "stub<s/other@example.com>",
+            "a zero width space": "stubs\u200b/other",
+            "a soft hyphen reference": "stubs&shy;/other",
+            "a variation selector": "stubs\ufe0f/other",
+            "a control character": "stubs\x01/other",
+            "a line separator": "stubs\u2028/other",
+            "references in another case": "STUB&#83;&#47;other",
+            "a reference too long to decode": f"stubs&#{'9' * 5000};/other",
         }.items():
-            response = io.BytesIO(
-                json.dumps(
-                    {
-                        "info": {
-                            "name": "types-pytz",
-                            "version": "2.32.4",
-                            "project_urls": {
-                                "GitHub": "https://github.com/python/typeshed"
-                            },
-                            "description": TYPESHED_SOURCE + mention + commit,
-                        }
-                    }
-                ).encode()
-            )
-            response.geturl = lambda: "https://pypi.org/pypi/types-pytz/2.32.4/json"
             with (
                 self.subTest(name),
-                mock.patch.object(security, "urlopen", return_value=response),
+                self.assertRaisesRegex(
+                    security.ReviewBlocked, "source directory is missing or ambiguous"
+                ),
             ):
-                _, _, folder = security.pypi_release("types-pytz", "2.32.4")
-            self.assertEqual("pytz", folder)
+                typeshed_release(f"{TYPESHED_SOURCE}Also includes {mention}\n\n{commit}")
+
+    def test_a_typeshed_release_text_must_be_markdown(self):
+        text = f"{TYPESHED_SOURCE}It was generated from typeshed commit\n[`{NEW}`](https://github.com/python/typeshed/commit/{NEW})."
+        for content_type in (None, "", "text/x-rst", "text/plain", "text/markdown-x"):
+            with (
+                self.subTest(content_type=content_type),
+                self.assertRaisesRegex(security.ReviewBlocked, "is not Markdown"),
+            ):
+                typeshed_release(text, content_type)
+        for content_type in ("text/markdown", "Text/Markdown; charset=UTF-8; variant=GFM"):
+            with self.subTest(content_type=content_type):
+                self.assertEqual("pytz", typeshed_release(text, content_type)[2])
+
+    def test_release_text_about_stubs_without_a_path_still_reviews(self):
+        commit = f"It was generated from typeshed commit\n[`{NEW}`](https://github.com/python/typeshed/commit/{NEW})."
+        for name, mention in {
+            "no other mention": "",
+            "the word before punctuation": "These are type stubs. See the stubs, too.\n",
+            "another stub project": "Use [`pandas-stubs`](https://github.com/pandas-dev/pandas-stubs) (1.0) as well.\n",
+            "a path after the word": "The *stubs* are in `/usr/lib`.\n",
+            "a link then a path": "See [stubs](https://example.com) (new) and /usr/lib.\n",
+        }.items():
+            with self.subTest(name):
+                _, _, folder = typeshed_release(TYPESHED_SOURCE + mention + commit)
+                self.assertEqual("pytz", folder)
 
     def test_typeshed_releases_naming_different_directories_hold(self):
         for entry in self.api.changes:

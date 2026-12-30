@@ -344,11 +344,33 @@ Candidate self-improvements must have persistent tests and independent review. T
 
 For a scheduler-only update during active work, use the `install-future` CLI action. It publishes a new immutable release without changing the active worker's files, state, policy, extension, or LaunchAgent settings. Existing workers keep their resolved release; later scheduler invocations follow the updated pointer. Policy or extension changes require the normal idle installation path. Set the private `schedule_changed_at` timestamp when changing schedule times to prevent an immediate catch-up for a pre-change slot. The timestamp must include its UTC offset. Unfinished runs can still recover without waiting for the new daily time.
 
+### How do I turn a switched-off worker back on?
+
+The worker runs a copied release. A merge or a checkout sync doesn't change that release or its policy. Install the current release before you turn the worker on. Use `install`, because `install-future` refuses a changed policy.
+
+1. Set `source_checkout` in the private configuration to the synced `main` checkout. The installer refuses any other checkout, and an outdated checkout installs an outdated policy.
+2. Run `python3 scripts/backlog_autopilot.py status`. An unfinished `active_run` or an overdue daily slot starts within about a minute after you turn the worker on. To prevent that, run the `pause` action first.
+3. Run this block from the synced checkout. It stops at the first failed check and leaves the worker off. The first check compares the worker files with merged `main`. If they differ, sync the checkout and run the block again.
+
+```bash
+label="com.zkoppert.backlog-autopilot"
+installed="$HOME/.local/share/backlog-autopilot/current/backlog_autopilot_policy.md"
+
+git fetch origin main &&
+  git diff --exit-code FETCH_HEAD -- scripts/backlog_autopilot* &&
+  python3 scripts/backlog_autopilot.py install &&
+  diff scripts/backlog_autopilot_policy.md "$installed" &&
+  launchctl enable "gui/$(id -u)/$label" &&
+  launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/$label.plist"
+```
+
 ## How do dotfiles and skills stay updated?
 
 The `com.zkoppert.dotfiles-sync` LaunchAgent checks this laptop's `~/repos/dotfiles` checkout daily at 09:00 and when loaded. It extends the existing job rather than adding another updater.
 
 The scheduled runner uses an approved copy outside the checkout, with isolated Python startup. It never imports Python packages from the working tree. Dirty checkouts, another active branch, or unfinished Git operations cause a skipped update and a clickable Mac notification. Local edits remain untouched; nothing is stashed or restored.
+
+A run that ends in an error sends the same kind of alert with the error text. Examples are a failed fetch, invalid skill metadata, and a link conflict. Alerts go through `~/.local/bin/job-alert` when that router is installed. Without the router, they go straight to `terminal-notifier`. Each different error gets its own alert id each day, so an inbox that drops repeated ids still shows a second, different failure.
 
 The updater requires a clean `main` checkout before updating. It fetches `origin main` and merges its explicit remote-tracking ref instead of shared `FETCH_HEAD`. Fast-forward flags prevent rebasing, automatic stashing, and overwriting ignored files. Authentication must work without interactive prompts. Git commands have a two-minute timeout, and timed-out process groups are terminated. A failed fetch is retried after 15 seconds and again after 45 seconds, for runs that start just after a restart.
 
@@ -372,7 +394,7 @@ runner="$HOME/Library/Application Support/dotfiles-sync/runtime/current/dotfiles
 python3 -I -S -B "$runner" --repository "$HOME/repos/dotfiles" --branch main --check
 ```
 
-Check mode makes no remote-freshness claim. Exit status `2` means links are missing; status `1` reports a refusal or failure. A scheduled skip returns success only if the notification command accepts the request. Failed notification requests return status `1`. JSON distinguishes `skipped` from a completed update. Repeated alerts replace the same notification group, and clicking opens the checkout. A normal run creates missing links. Its nonblocking lock coordinates manual and scheduled runs; it doesn't lock out unrelated Git commands. A run that finds another sync holding the lock reports `already_running` and returns success. A runner install in the same situation returns status `1` instead. Use Treehouse worktrees for feature work. Avoid other Git mutations in this managed checkout while an update runs.
+Check mode makes no remote-freshness claim. Exit status `2` means links are missing; status `1` reports a refusal or failure. A scheduled skip returns success only if the notification command accepts the request. Failed notification requests return status `1`. An error always returns status `1`, even when its alert was sent. The `notification_sent` field reports whether the notification command accepted the alert. JSON distinguishes `skipped` from a completed update. Repeated alerts replace the same notification group, and clicking opens the checkout. An alert about a missing checkout has no link. A normal run creates missing links. Its nonblocking lock coordinates manual and scheduled runs; it doesn't lock out unrelated Git commands. A run that finds another sync holding the lock reports `already_running` and returns success. A runner install in the same situation returns status `1` instead. Use Treehouse worktrees for feature work. Avoid other Git mutations in this managed checkout while an update runs.
 
 ### Upgrade the existing laptop agent
 

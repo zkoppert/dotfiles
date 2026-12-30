@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -60,16 +61,22 @@ def never_started(status: int, errors: bytes) -> bool:
     return status in ENV_LAUNCH_FAILURES and ENV_ERROR.match(errors) is not None
 
 
-def notify_skipped(repository: Path, message: str, notifier: Path, home: Path, reason: str) -> bool:
+def notify_attention(repository: Path, message: str, notifier: Path, home: Path, reason: str) -> bool:
     title = "Dotfiles sync needs attention"
-    text = message + " Click to open the checkout."
-    url = repository.expanduser().resolve().as_uri()
-    native = [str(notifier), "-title", title, "-message", text, "-group", NOTIFICATION_GROUP,
-              "-open", url, "-sound", "default"]
     # The router sits under the --home the job was given, so a test home never reaches the real one.
     router = home.expanduser() / ".local/bin/job-alert"
+    url = ""
+    # A checkout that is gone, or cannot be looked up, may be the failure itself, so the alert goes out without a link.
+    with contextlib.suppress(OSError):
+        checkout = repository.expanduser().resolve()
+        if checkout.is_dir():
+            url = checkout.as_uri()
+    text = f"{message} Click to open the checkout." if url else message
+    native = [str(notifier), "-title", title, "-message", text, "-group", NOTIFICATION_GROUP,
+              *(["-open", url] if url else []), "-sound", "default"]
     attempts = []
-    if router.is_file():
+    # Path.is_file raises for an unreadable folder before Python 3.14; os.path.isfile never does.
+    if os.path.isfile(router):
         # The date keeps a skip on a later day from being dropped as a repeat: the inbox records a request id once.
         alert_id = f"{reason}-{dt.date.today().isoformat()}"
         attempts.append(([str(router), "--source", "dotfiles-sync", "--id", alert_id, "--kind", "failure",
@@ -152,7 +159,7 @@ def run_command(command: list[str], repository: Path, *, timeout: float = 120) -
             output, _ = process.communicate(timeout=timeout)
             communication_complete = True
         except subprocess.TimeoutExpired as error:
-            raise SyncError("command timed out; inspect the checkout before retrying") from error
+            raise SyncError(f"{Path(command[0]).name} {command[1]} timed out; inspect the checkout before retrying") from error
         finally:
             if not communication_complete:
                 with contextlib.suppress(ProcessLookupError):
@@ -339,6 +346,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--runtime-root", type=Path)
     parser.add_argument("--check", action="store_true", help="inspect local state without updating Git or creating links")
     args = parser.parse_args(argv)
+    updates_checkout = not args.check and not args.install_runtime
     code = 0
     try:
         if args.check and args.install_runtime:
@@ -359,12 +367,19 @@ def main(argv: Optional[list[str]] = None) -> int:
             code = 2
     except CheckoutNotReady as error:
         sent = False
-        if not args.check and not args.install_runtime:
-            sent = notify_skipped(args.repository, str(error), args.notifier, args.home, error.reason)
+        if updates_checkout:
+            sent = notify_attention(args.repository, str(error), args.notifier, args.home, error.reason)
         result = {"status": "skipped", "reason": error.reason, "message": str(error), "notification_sent": sent}
         code = 0 if sent else 1
     except (OSError, ValueError, SyncError) as error:
-        result = {"status": "error", "error": str(error)}
+        sent = False
+        if updates_checkout:
+            # The digest keeps a second, different failure on one day from being dropped as a repeat.
+            reason = "error-" + hashlib.sha256(os.fsencode(str(error))).hexdigest()[:8]
+            # terminal-notifier drops text that starts with "[", as "[Errno 2]" does, so other words come first.
+            text = f"The sync failed: {error}."
+            sent = notify_attention(args.repository, text, args.notifier, args.home, reason)
+        result = {"status": "error", "error": str(error), "notification_sent": sent}
         code = 1
     result["timestamp"] = dt.datetime.now(dt.timezone.utc).isoformat()
     print(json.dumps(result, sort_keys=True))
