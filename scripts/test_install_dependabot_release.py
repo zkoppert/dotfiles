@@ -16,6 +16,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import dependabot_strict
 import install_dependabot_release as installer
 from install_dependabot_release import (
     FILES,
@@ -131,6 +132,10 @@ class RuntimeStartTest(unittest.TestCase):
     def test_this_commits_release_starts_with_its_pinned_packages(self):
         prepare_runtime(self.runtime)
         prove_start(self.runtime)
+
+    def test_this_commits_release_holds_every_tool_the_repair_lane_opens(self):
+        opened = dependabot_strict.bundle(self.runtime)
+        self.assertEqual(dependabot_strict.TOOLS, tuple(name for name, _ in opened))
 
     def test_missing_module_is_refused_even_when_the_callers_path_supplies_it(self):
         (self.runtime / "scripts/repo_guards.py").unlink()
