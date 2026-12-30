@@ -292,6 +292,13 @@ def pypi_release(name: str, version: str) -> tuple[str, str | None, str | None]:
                 "PyPI typeshed revision is missing or ambiguous", "source_unavailable"
             )
         revision = revisions[0]
+        # names_stubs_path knows only what Markdown can hide. In reStructuredText, a
+        # substitution can put any word on the page.
+        content_type = (info.get("description_content_type") or "").partition(";")[0]
+        if content_type.strip().lower() != "text/markdown":
+            raise ReviewBlocked(
+                "PyPI typeshed release text is not Markdown", "source_unavailable"
+            )
         # The release names the one folder that publishes it; the collector
         # cross-checks that folder against the verified source trees.
         declaration = re.compile(

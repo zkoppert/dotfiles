@@ -44,7 +44,7 @@ PATCH = {
 }
 
 
-def typeshed_release(description):
+def typeshed_release(description, content_type="text/markdown"):
     response = io.BytesIO(
         json.dumps(
             {
@@ -53,6 +53,7 @@ def typeshed_release(description):
                     "version": "2.32.4",
                     "project_urls": {"GitHub": "https://github.com/python/typeshed"},
                     "description": description,
+                    "description_content_type": content_type,
                 }
             }
         ).encode()
@@ -522,6 +523,7 @@ class EvidenceTests(unittest.TestCase):
                                 "GitHub": "https://github.com/python/typeshed",
                                 "Homepage": "https://github.com/python/typeshed",
                             },
+                            "description_content_type": "text/markdown",
                             "description": TYPESHED_SOURCE
                             + "It was generated from typeshed commit\n"
                             f"[`{revision}`](https://github.com/python/typeshed/commit/{revision}).\n",
@@ -717,6 +719,18 @@ class EvidenceTests(unittest.TestCase):
                 ),
             ):
                 typeshed_release(f"{TYPESHED_SOURCE}Also includes {mention}\n\n{commit}")
+
+    def test_a_typeshed_release_text_must_be_markdown(self):
+        text = f"{TYPESHED_SOURCE}It was generated from typeshed commit\n[`{NEW}`](https://github.com/python/typeshed/commit/{NEW})."
+        for content_type in (None, "", "text/x-rst", "text/plain", "text/markdown-x"):
+            with (
+                self.subTest(content_type=content_type),
+                self.assertRaisesRegex(security.ReviewBlocked, "is not Markdown"),
+            ):
+                typeshed_release(text, content_type)
+        for content_type in ("text/markdown", "Text/Markdown; charset=UTF-8; variant=GFM"):
+            with self.subTest(content_type=content_type):
+                self.assertEqual("pytz", typeshed_release(text, content_type)[2])
 
     def test_release_text_about_stubs_without_a_path_still_reviews(self):
         commit = f"It was generated from typeshed commit\n[`{NEW}`](https://github.com/python/typeshed/commit/{NEW})."
