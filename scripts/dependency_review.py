@@ -7,6 +7,7 @@ import copy
 import ctypes
 import errno
 import hashlib
+import html
 import json
 import logging
 import os
@@ -209,6 +210,42 @@ def source_repo(url: str) -> str:
     return name
 
 
+# What a PyPI page can leave out of the text it shows: the marks Markdown reads as
+# escapes, emphasis, code or an image, and any character that may be invisible. A
+# list of those would age with Unicode, so all but whitespace and ASCII counts.
+UNSEEN = re.compile(r"[\\*_~`!]|[^\t\n\f\r -~]")
+
+
+def names_stubs_path(text: str) -> bool:
+    """Report whether text names a stubs/ path, as written or as PyPI can show it.
+
+    A Markdown parser would be a new dependency, and a near copy of one would miss
+    cases. So this only errs toward True: a tag, comment, link target or image may
+    start at any opening bracket and end at any later closing bracket.
+    """
+    path = "stubs/"
+    try:
+        once = html.unescape(text)
+        # The second pass finds a reference that was itself escaped.
+        views = (text, once, html.unescape(once))
+    except ValueError:
+        # Python refuses to convert a numeric reference of over 4,300 digits.
+        return True
+    for view in views:
+        # Lengths of the parts of path that end here, and that a bracket interrupted.
+        matched = interrupted = {0}
+        for char in UNSEEN.sub("", view.casefold()):
+            if char in "<[(":
+                interrupted = interrupted | matched
+            elif char in ">])":
+                matched = matched | interrupted
+            else:
+                matched = {0} | {n + 1 for n in matched if path[n] == char}
+                if len(path) in matched:
+                    return True
+    return False
+
+
 def pypi_release(name: str, version: str) -> tuple[str, str | None, str | None]:
     url = f"https://pypi.org/pypi/{quote(name, safe='')}/{quote(version, safe='')}/json"
     with urlopen(url, timeout=30) as response:
@@ -270,7 +307,7 @@ def pypi_release(name: str, version: str) -> tuple[str, str | None, str | None]:
             or len(re.findall(r"github\.com/python/typeshed/tree/", description, re.IGNORECASE)) != 1
             # A repeat of the declared folder holds too: its name can't be told
             # apart from the start of a longer one, such as stubs/pytz+x.
-            or re.search(r"stubs/", declaration.sub(" ", description), re.IGNORECASE)
+            or names_stubs_path(declaration.sub(" ", description))
         ):
             raise ReviewBlocked(
                 "PyPI typeshed source directory is missing or ambiguous",

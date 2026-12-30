@@ -678,12 +678,50 @@ class EvidenceTests(unittest.TestCase):
             ):
                 typeshed_release(source + commit)
 
+    def test_a_stubs_path_that_only_the_pypi_page_shows_holds(self):
+        # PyPI's readme_renderer 46.0 shows each of these as stubs/other, except for
+        # the escaped reference and the one too long to decode.
+        commit = f"It was generated from typeshed commit\n[`{NEW}`](https://github.com/python/typeshed/commit/{NEW})."
+        for name, mention in {
+            "a numeric reference for the slash": "stubs&#47;other",
+            "a named reference for the slash": "stubs&sol;other",
+            "a reference for a letter": "st&#x75;bs/other",
+            "an escaped reference": "stubs&amp;#47;other",
+            "a backslash escape": "stubs\\/other",
+            "a comment that holds a closing bracket": "stubs<!-- a > b -->/other",
+            "a tag whose attribute holds a closing bracket": 'stubs<b title=">"></b>/other',
+            "emphasis inside the word": "stu*bs*/other",
+            "underscores around the word": "_stubs_/other",
+            "a code span on the word": "`stubs`/other",
+            "strikethrough on the word": "~~stubs~~/other",
+            "a link on the word": "[stubs](https://example.com/a_(b) 'c')/other",
+            "a reference link on the word": "[stubs][a]/other\n\n[a]: https://example.com",
+            "an image after the word": "stubs![](https://example.com/a.png)/other",
+            "an email link from inside the word": "stub<s/other@example.com>",
+            "a zero width space": "stubs\u200b/other",
+            "a soft hyphen reference": "stubs&shy;/other",
+            "a variation selector": "stubs\ufe0f/other",
+            "a control character": "stubs\x01/other",
+            "a line separator": "stubs\u2028/other",
+            "references in another case": "STUB&#83;&#47;other",
+            "a reference too long to decode": f"stubs&#{'9' * 5000};/other",
+        }.items():
+            with (
+                self.subTest(name),
+                self.assertRaisesRegex(
+                    security.ReviewBlocked, "source directory is missing or ambiguous"
+                ),
+            ):
+                typeshed_release(f"{TYPESHED_SOURCE}Also includes {mention}\n\n{commit}")
+
     def test_release_text_about_stubs_without_a_path_still_reviews(self):
         commit = f"It was generated from typeshed commit\n[`{NEW}`](https://github.com/python/typeshed/commit/{NEW})."
         for name, mention in {
             "no other mention": "",
             "the word before punctuation": "These are type stubs. See the stubs, too.\n",
             "another stub project": "Use [`pandas-stubs`](https://github.com/pandas-dev/pandas-stubs) (1.0) as well.\n",
+            "a slash apart from the word": "The *stubs* are in `/usr/lib`, or the stubs &#47; types folder.\n",
+            "a link then a path": "See [stubs](https://example.com) (new) and /usr/lib.\n",
         }.items():
             with self.subTest(name):
                 _, _, folder = typeshed_release(TYPESHED_SOURCE + mention + commit)
