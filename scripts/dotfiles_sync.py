@@ -22,6 +22,7 @@ from typing import Iterator, Optional
 RUNTIME_DIRECTORY = Path(__file__).resolve().parent
 NOTIFICATION_GROUP = "dotfiles-sync-attention"
 ROUTER_TIMEOUT_SECONDS = 90
+ENV_LAUNCH_FAILURES = (126, 127)
 # A run that starts just after a restart can fail to fetch, so wait before giving up.
 FETCH_RETRY_DELAYS_SECONDS = (15, 45)
 
@@ -46,6 +47,22 @@ def skill_metadata_errors(manifests: dict, repository: Path) -> dict:
     return helper["skill_metadata_errors"](manifests, wrapper_path=repository / "bin/pi-treehouse")
 
 
+def never_started(router: Path, status: int) -> bool:
+    """Whether a finished router call stopped before the router ran and sent anything.
+
+    env exits 126 or 127 when it can't run the router's interpreter. The router can exit the same way after it
+    showed or queued the alert: it passes on the notifier's status, and gives 127 when the notifier times out.
+    Only a call that sends nothing, its help, tells the two apart.
+    """
+    if status not in ENV_LAUNCH_FAILURES:
+        return False
+    try:
+        probe = subprocess.run([str(router), "--help"], stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return probe.returncode in ENV_LAUNCH_FAILURES
+
+
 def notify_skipped(repository: Path, message: str, notifier: Path, home: Path, reason: str) -> bool:
     title = "Dotfiles sync needs attention"
     text = message + " Click to open the checkout."
@@ -64,11 +81,12 @@ def notify_skipped(repository: Path, message: str, notifier: Path, home: Path, r
     for command, timeout in attempts:
         try:
             result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, check=False)
-            return result.returncode == 0
         except OSError:
             continue
         except subprocess.SubprocessError:
             return False
+        if command is native or not never_started(router, result.returncode):
+            return result.returncode == 0
     return False
 
 

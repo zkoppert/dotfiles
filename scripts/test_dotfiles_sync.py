@@ -141,7 +141,7 @@ class DotfilesSyncTests(unittest.TestCase):
 
     def job_alert(self, script: str, mode: int = 0o755) -> None:
         router = self.home / ".local/bin/job-alert"
-        router.parent.mkdir(parents=True)
+        router.parent.mkdir(parents=True, exist_ok=True)
         router.write_text(script)
         router.chmod(mode)
 
@@ -173,6 +173,41 @@ class DotfilesSyncTests(unittest.TestCase):
         arguments = (self.root / "notification.args").read_bytes().decode().split("\0")
         self.assertEqual(arguments.count("-title"), 1)
         self.assertEqual(arguments[arguments.index("-open") + 1], self.repo.as_uri())
+
+    def test_router_that_env_cannot_run_falls_back_to_one_native_alert(self) -> None:
+        worker = self.dirty_worker()
+        for status, interpreter in ((127, "no-such-python3"), (126, "/etc/hosts")):
+            with self.subTest(env_exit=status):
+                self.job_alert(f"#!/usr/bin/env {interpreter}\n")
+                (self.root / "notification.args").unlink(missing_ok=True)
+                result = self.invoke_installed(worker)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertIs(json.loads(result.stdout)["notification_sent"], True)
+                arguments = (self.root / "notification.args").read_bytes().decode().split("\0")
+                self.assertEqual(arguments.count("-title"), 1)
+                self.assertEqual(arguments[arguments.index("-open") + 1], self.repo.as_uri())
+
+    def test_router_that_ran_and_exits_like_env_is_not_followed_by_a_native_alert(self) -> None:
+        # The router passes on its notifier's status and gives 127 when the notifier times out, so it can
+        # exit like env after it showed or queued the alert.
+        worker = self.dirty_worker()
+        for status in (126, 127):
+            with self.subTest(router_exit=status):
+                self.job_alert(f'#!/bin/sh\n[ "$1" = --help ] && exit 0\nexit {status}\n')
+                result = self.invoke_installed(worker)
+                self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+                self.assertIs(json.loads(result.stdout)["notification_sent"], False)
+                self.assertFalse((self.root / "notification.args").exists())
+
+    def test_inconclusive_start_check_reports_the_alert_unsent_without_a_native_alert(self) -> None:
+        self.job_alert("#!/bin/sh\n")
+        router = str(self.home / ".local/bin/job-alert")
+        for failure in (subprocess.TimeoutExpired(router, 10), FileNotFoundError(router)):
+            with self.subTest(failure=type(failure).__name__), patch.object(
+                    sync.subprocess, "run", side_effect=[subprocess.CompletedProcess(router, 127), failure]) as run:
+                sent = sync.notify_skipped(self.repo, "message", self.root / "notifier", self.home, "dirty_checkout")
+                self.assertIs(sent, False)
+                self.assertEqual([call.args[0][0] for call in run.call_args_list], [router, router])
 
     def test_router_failure_reports_the_alert_unsent_without_a_native_alert(self) -> None:
         worker = self.dirty_worker()
