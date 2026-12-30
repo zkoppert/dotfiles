@@ -246,6 +246,41 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(target.read_text(), "User-owned skill\n")
         self.assertFalse((home / ".local/share/pi-subagent-monitor").exists())
 
+    def install_launch_agent(self):
+        self.home = self.root / "home"
+        installed = monitor.install(self.home, self.state, bootstrap=False)
+        return plistlib.loads(Path(installed["plist"]).read_bytes())
+
+    def run_as_launchd(self, agent):
+        """launchd passes only HOME and the plist environment, and appends output to the plist paths."""
+        with open(agent["StandardOutPath"], "ab") as stdout, open(agent["StandardErrorPath"], "ab") as stderr:
+            return subprocess.run(agent["ProgramArguments"], stdout=stdout, stderr=stderr, check=False, timeout=60,
+                                  env={**agent["EnvironmentVariables"], "HOME": str(self.home)}).returncode
+
+    def log_sizes(self):
+        logs = self.home / "Library/Logs/pi-subagent-monitor"
+        return {path.name: path.stat().st_size for path in logs.iterdir()}
+
+    def test_routine_launch_agent_checks_do_not_grow_the_logs(self):
+        """Intent: routine checks by the LaunchAgent no longer grow its log, and status stays current."""
+        self.register()
+        agent = self.install_launch_agent()
+        self.assertEqual(self.run_as_launchd(agent), 0)
+        sizes = self.log_sizes()
+        (self.state / "status.json").unlink()
+        self.assertEqual(self.run_as_launchd(agent), 0)
+        self.assertEqual(self.log_sizes(), sizes)
+        self.assertEqual(monitor.load(self.state / "status.json")[0]["state"], "stopped")
+
+    def test_launch_agent_errors_reach_stderr_log(self):
+        """Intent: errors still reach stderr.log."""
+        agent = self.install_launch_agent()
+        self.state.mkdir()
+        (self.state / "registry.json").write_text("{")
+        self.assertEqual(self.run_as_launchd(agent), 1)
+        stderr = self.home / "Library/Logs/pi-subagent-monitor/stderr.log"
+        self.assertIn("pi-subagent-monitor: ", stderr.read_text())
+
     def test_installer_preserves_unmanaged_extension(self):
         home = self.root / "home"
         target = home / ".pi/agent/extensions/subagent-monitor.ts"

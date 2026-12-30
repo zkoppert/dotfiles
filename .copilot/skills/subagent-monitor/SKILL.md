@@ -116,7 +116,7 @@ pi-subagent-monitor status
 launchctl print "gui/$(id -u)/com.zkoppert.pi-subagent-monitor"
 ```
 
-State lives in `~/.local/state/pi-subagent-monitor`. Logs live in `~/Library/Logs/pi-subagent-monitor`.
+State lives in `~/.local/state/pi-subagent-monitor`. The LaunchAgent discards the output of its routine checks. Errors go to `~/Library/Logs/pi-subagent-monitor/stderr.log`.
 
 The watcher never sends desktop notifications. Session inbox files persist while Pi is closed and across watcher restarts.
 

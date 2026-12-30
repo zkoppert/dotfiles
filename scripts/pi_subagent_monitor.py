@@ -279,7 +279,8 @@ def install(home, state_root, *, bootstrap=True):
                                               "--state-root", str(state_root), "poll"],
         "RunAtLoad": True, "StartInterval": 60,
         "EnvironmentVariables": {"PATH": f"{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"},
-        "StandardOutPath": str(logs / "stdout.log"), "StandardErrorPath": str(logs / "stderr.log"),
+        # Every check prints the whole registry, which status.json already holds. launchd never rotates it.
+        "StandardOutPath": "/dev/null", "StandardErrorPath": str(logs / "stderr.log"),
     }))
     if bootstrap:
         domain = f"gui/{os.getuid()}"
