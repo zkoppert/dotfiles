@@ -125,7 +125,7 @@ class MonitorTests(unittest.TestCase):
     def test_registration_accepts_renamed_pi_only_with_matching_launch_time(self):
         identity = {"pid": 12, "started": time.strftime("%a %b %d %H:%M:%S %Y"), "command": "pi"}
         launches = json.loads(self.manifest.read_text())
-        launches[0].update(pid=12, resumed_at=datetime.datetime.now(datetime.UTC).isoformat())
+        launches[0].update(pid=12, resumed_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
         self.manifest.write_text(json.dumps(launches))
         with patch.object(monitor, "process_identity", return_value=identity):
             self.register()
