@@ -59,6 +59,20 @@ class ReadLinesTest(unittest.TestCase):
 
         self.assertEqual(differing, 1)
 
+    def test_a_number_with_a_moved_separator_is_a_different_line(self) -> None:
+        # From review: a misread number must not pass, because nobody listens.
+        for script, heard in (
+            ("Wait 0.5 seconds.", "Wait 0, 5 seconds."),
+            ("Wait .5 seconds.", "Wait 5 seconds."),
+            ("It covers 1/2 of them.", "It covers 1.2 of them."),
+            ("The limit is 1,000.", "The limit is 1, 000."),
+            ("We use v0.5.", "We use v0, 5."),
+        ):
+            with self.subTest(script=script):
+                differing, _, _ = self.read(script, [heard])
+
+                self.assertEqual(differing, 1)
+
     def test_the_first_take_with_the_right_words_is_kept(self) -> None:
         # A real misreading of "PR number 418" from the same voice model.
         differing, files, _ = self.read(
@@ -67,6 +81,25 @@ class ReadLinesTest(unittest.TestCase):
 
         self.assertEqual(differing, 0)
         self.assertEqual(files, {"line1.wav": "take 2"})
+
+    def test_a_shorter_rerun_removes_only_the_earlier_scene_audio(self) -> None:
+        # From review: line2.wav of an old script must not reach a new demo.
+        def speak(text, path, _take):
+            path.write_text(text)
+            return 5.74
+
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            (out / "line-intro.wav").write_text("not made by the script")
+            with contextlib.redirect_stdout(io.StringIO()):
+                narrate.read_lines(["One.", "Two."], out, speak, Path.read_text)
+                narrate.read_lines(["Only."], out, speak, Path.read_text)
+            files = {path.name: path.read_text() for path in out.iterdir()}
+
+        self.assertEqual(
+            files,
+            {"line1.wav": "Only.", "line-intro.wav": "not made by the script"},
+        )
 
 
 def run_narrate(home: str, out: Path, **env: str):

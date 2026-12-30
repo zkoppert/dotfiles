@@ -221,9 +221,11 @@ line talks about a thing, show that thing on screen, not only a diagram of it.
 ```
 
 It writes `line1.wav`, `line2.wav` and so on, and transcribes each one to check
-the words. It exits 1 when a line differs. Read what it heard. If a word is wrong
-or missing, reword the line and rerun. The checker writes many numbers as digits,
-so write them that way in the script, such as `800` and not "eight hundred".
+the words. A rerun first removes the `lineN.wav` files of the earlier run, and
+leaves other files. It exits 1 when a line differs. Read what it heard. If a word
+is wrong or missing, reword the line and rerun. The checker writes many numbers
+as digits, so write them that way in the script, such as `800` and not "eight
+hundred".
 
 The run needs about 7 GB of memory. It takes about two minutes for four lines,
 and longer on a busy computer.
