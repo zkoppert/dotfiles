@@ -23,6 +23,9 @@ from typing import Iterator, Optional
 RUNTIME_DIRECTORY = Path(__file__).resolve().parent
 NOTIFICATION_GROUP = "dotfiles-sync-attention"
 ROUTER_TIMEOUT_SECONDS = 90
+ENV_LAUNCH_FAILURES = (126, 127)
+# macOS starts the line with "env: " and GNU with "/usr/bin/env: ".
+ENV_ERROR = re.compile(rb"(\S*/)?env: ")
 # A run that starts just after a restart can fail to fetch, so wait before giving up.
 FETCH_RETRY_DELAYS_SECONDS = (15, 45)
 
@@ -45,6 +48,17 @@ def skill_metadata_errors(manifests: dict, repository: Path) -> dict:
     # The scheduled copy loads only its approved sibling, never a checkout package.
     helper = runpy.run_path(str(RUNTIME_DIRECTORY / "skill_metadata.py"))
     return helper["skill_metadata_errors"](manifests, wrapper_path=repository / "bin/pi-treehouse")
+
+
+def never_started(status: int, errors: bytes) -> bool:
+    """Whether env stopped a finished router call before the router ran and sent anything.
+
+    env exits 126 or 127 when it can't run the router's interpreter, and its own error is then the first output.
+    The exit alone is no proof. The router passes on the notifier's status, and gives 127 when the notifier times
+    out, so it can exit the same way after it showed or queued the alert. A notifier that env can't run looks like
+    a router that never ran, but the direct alert uses the same notifier, so it can't show a second alert.
+    """
+    return status in ENV_LAUNCH_FAILURES and ENV_ERROR.match(errors) is not None
 
 
 def notify_attention(repository: Path, message: str, notifier: Path, home: Path, reason: str) -> bool:
@@ -71,11 +85,12 @@ def notify_attention(repository: Path, message: str, notifier: Path, home: Path,
     for command, timeout in attempts:
         try:
             result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, check=False)
-            return result.returncode == 0
         except OSError:
             continue
         except subprocess.SubprocessError:
             return False
+        if command is native or not never_started(result.returncode, result.stderr):
+            return result.returncode == 0
     return False
 
 

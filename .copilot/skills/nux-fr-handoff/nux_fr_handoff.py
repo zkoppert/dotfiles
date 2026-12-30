@@ -141,6 +141,15 @@ class HandoffError(RuntimeError):
     """Raised when the handoff workflow cannot complete safely."""
 
 
+class CommandFailed(HandoffError):
+    """Raised when a command ran to completion and reported failure."""
+
+    def __init__(self, message: str, returncode: int, stderr: str):
+        super().__init__(message)
+        self.returncode = returncode
+        self.stderr = stderr
+
+
 class AmbiguousIssueError(HandoffError):
     """Raised when more than one current handoff issue matches."""
 
@@ -248,9 +257,11 @@ def run_command(
             details = "\n".join(part for part in (stdout, stderr) if part)
         if len(details) > 4000:
             details = details[:4000] + "\n<truncated>"
-        raise HandoffError(
+        raise CommandFailed(
             f"command failed ({result.returncode}): {format_command_for_log(args)}"
-            + (f"\n{details}" if details else "")
+            + (f"\n{details}" if details else ""),
+            result.returncode,
+            result.stderr,
         )
     return result
 
@@ -987,6 +998,22 @@ def verify_gist(
 
 
 JOB_ALERT = Path.home() / ".local/bin/job-alert"
+ENV_LAUNCH_FAILURES = (126, 127)
+# macOS starts the line with "env: " and GNU with "/usr/bin/env: ".
+ENV_ERROR = re.compile(r"(\S*/)?env: ")
+
+
+def never_started(failure: CommandFailed) -> bool:
+    """Whether env stopped a failed router call before the router ran and sent anything.
+
+    env exits 126 or 127 when it can't run the router's interpreter, and its own error
+    is then the first output. The exit alone is no proof. The router passes on the
+    notifier's status, and gives 127 when the notifier times out, so it can exit the
+    same way after it showed or queued the alert. A notifier that env can't run looks
+    like a router that never ran, but the direct alert uses the same notifier, so it
+    can't show a second alert.
+    """
+    return failure.returncode in ENV_LAUNCH_FAILURES and ENV_ERROR.match(failure.stderr) is not None
 
 
 def route_alert(alert_id: str, title: str, message: str, url: str, native: list[str], *, timeout: int) -> None:
@@ -1008,6 +1035,13 @@ def route_alert(alert_id: str, title: str, message: str, url: str, native: list[
             return
         except OSError:
             pass
+        except CommandFailed as failure:
+            if not never_started(failure):
+                raise
+            LOGGER.warning(
+                "job-alert did not start (exit %s); sending the Mac alert directly",
+                failure.returncode,
+            )
     run_command(native, timeout=timeout)
 
 

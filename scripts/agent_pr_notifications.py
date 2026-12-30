@@ -2,6 +2,7 @@
 """Defer PR alerts only while a live agent explicitly owns the work."""
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -24,6 +25,9 @@ from pathlib import Path
 ROOT = Path.home() / ".local/state/agent-pr-notifications"
 NATIVE = "/opt/homebrew/bin/terminal-notifier"
 JOB_ALERT = Path.home() / ".local/bin/job-alert"
+ENV_LAUNCH_FAILURES = (126, 127)
+# macOS starts the line with "env: " and GNU with "/usr/bin/env: ".
+ENV_ERROR = re.compile(r"(\S*/)?env: ")
 DEFER = 75
 MAX_AGE = 180
 LOOKUP_BUDGET = 5
@@ -235,6 +239,17 @@ def native(args, *, timeout=5):
     return subprocess.run([str(native_path()), *args], check=False, timeout=timeout).returncode
 
 
+def never_started(status, errors):
+    """Whether env stopped a finished router call before the router ran and sent anything.
+
+    env exits 126 or 127 when it can't run the router's interpreter, and its own error is then the first output.
+    The exit alone is no proof. The router passes on the notifier's status, so it can exit the same way after it
+    showed or queued the alert. A notifier that env can't run looks like a router that never ran, but the direct
+    alert uses the same notifier, so it can't show a second alert.
+    """
+    return status in ENV_LAUNCH_FAILURES and ENV_ERROR.match(errors) is not None
+
+
 def route_alert(args, kind, alert_id, title, message, *, timeout):
     """Run a health alert's native call through job-alert, which runs it in mac and both modes.
 
@@ -247,23 +262,33 @@ def route_alert(args, kind, alert_id, title, message, *, timeout):
     """
     router = JOB_ALERT
     if router.is_file():
-        try:
-            process = subprocess.Popen(
-                [str(router), "--source", "agent-activity-health", "--id", alert_id, "--kind", kind,
-                 "--title", title, "--message", message, "--", str(native_path()), *args],
-                start_new_session=True,
-            )
-        except OSError:
-            return native(args, timeout=timeout)
-        try:
-            return process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
+        with contextlib.ExitStack() as files:
             try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait()
-            raise
+                # A pipe would block a router that writes more than it holds, and a program the router leaves
+                # running would keep it open. A file does neither.
+                output = files.enter_context(tempfile.NamedTemporaryFile())
+                process = subprocess.Popen(
+                    [str(router), "--source", "agent-activity-health", "--id", alert_id, "--kind", kind,
+                     "--title", title, "--message", message, "--", str(native_path()), *args],
+                    stderr=output, start_new_session=True,
+                )
+            except OSError:
+                return native(args, timeout=timeout)
+            try:
+                status = process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
+                raise
+            finally:
+                errors = Path(output.name).read_bytes().decode(errors="replace")
+                sys.stderr.write(errors)
+        if not never_started(status, errors):
+            return status
+        LOGGER.warning("job-alert did not start (exit %s); running the native call directly", status)
     return native(args, timeout=timeout)
 
 

@@ -1,9 +1,12 @@
+import contextlib
 import fcntl
+import io
 import itertools
 import json
 import os
 import plistlib
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -648,6 +651,88 @@ class OwnershipTests(unittest.TestCase):
         self.assertEqual(start.call_args.args[0][0], str(router))
         notify.assert_called_once_with(["-title", "PR notification filter", "-message", gate.WARNING,
                                         "-group", gate.HEALTH_GROUP], timeout=1)
+        self.assertTrue(json.loads((self.root / "health.json").read_text())["warned"])
+
+    def use_router(self, script):
+        """Install a real router script and a notifier that logs each call; returns a reader of those calls."""
+        log = self.root / "native.log"
+        router = self.root / "job-alert"
+        notifier = self.root / "terminal-notifier"
+        for path, text in ((router, script), (notifier, f"#!/bin/sh\necho \"$*\" >> '{log}'\n")):
+            path.write_text(text)
+            path.chmod(0o755)
+        for name, value in (("JOB_ALERT", router), ("NATIVE", str(notifier)), ("ROOT", self.root)):
+            patcher = mock.patch.object(gate, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        def calls():
+            lines = log.read_text().splitlines() if log.exists() else []
+            log.unlink(missing_ok=True)
+            return lines
+        return calls
+
+    def allow_slow_starts(self):
+        """Give an alert ten seconds: a busy computer can need more than its one second to start a real program."""
+        route = gate.route_alert
+        patcher = mock.patch.object(gate, "route_alert", lambda *args, timeout: route(*args, timeout=10))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_router_that_env_cannot_run_warns_and_clears_natively_once(self):
+        self.allow_slow_starts()
+        for status, interpreter in ((127, "no-such-python3"), (126, "/etc/hosts")):
+            with self.subTest(env_exit=status):
+                calls = self.use_router(f"#!/usr/bin/env {interpreter}\n")
+                with self.assertLogs(gate.LOGGER, "WARNING") as logs:
+                    for error in ("lookup failed", "lookup failed", "", ""):
+                        gate.health(self.root, error)
+                self.assertEqual(calls(), [
+                    f"-title PR notification filter -message {gate.WARNING} -group {gate.HEALTH_GROUP}",
+                    f"-remove {gate.HEALTH_GROUP}"])
+                self.assertIn(f"job-alert did not start (exit {status})", logs.output[0])
+                state = json.loads((self.root / "health.json").read_text())
+                self.assertFalse(state["warned"])
+                self.assertFalse(state["cleanup_pending"])
+
+    def test_router_that_ran_is_not_followed_by_a_native_warning(self):
+        self.allow_slow_starts()
+        # The router passes on its notifier's status, so it can exit like env after it queued the alert.
+        # Only env's own error, before any other output, proves that it never ran.
+        for status, errors in ((127, ""), (126, "terminal-notifier: line 2: cannot execute\n"),
+                               (127, "notifier failed\nenv: ruby: No such file or directory\n"),
+                               (3, "env: python3: No such file or directory\n")):
+            with self.subTest(router_exit=status, errors=errors):
+                calls = self.use_router(f"#!/bin/sh\ncat >&2 <<'END'\n{errors}END\nexit {status}\n")
+                gate.health(self.root, "lookup failed")
+                self.assertEqual(calls(), [])
+                self.assertFalse(json.loads((self.root / "health.json").read_text())["warned"])
+
+    def test_router_that_writes_more_than_a_pipe_holds_still_delivers(self):
+        self.allow_slow_starts()
+        calls = self.use_router("#!/bin/sh\nhead -c 1048576 /dev/zero | tr '\\0' x >&2\nexit 0\n")
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            gate.health(self.root, "lookup failed")
+        self.assertTrue(json.loads((self.root / "health.json").read_text())["warned"])
+        self.assertEqual(calls(), [])
+        self.assertEqual(len(errors.getvalue()), 1048576)
+
+    def test_alert_goes_out_natively_when_no_file_can_hold_the_router_errors(self):
+        self.allow_slow_starts()
+        calls = self.use_router("#!/bin/sh\nexit 3\n")
+        with mock.patch.object(gate.tempfile, "tempdir", str(self.root / "missing")):
+            gate.health(self.root, "lookup failed")
+        self.assertEqual(calls(), [f"-title PR notification filter -message {gate.WARNING} -group {gate.HEALTH_GROUP}"])
+
+    def test_program_the_router_leaves_running_does_not_hold_up_the_alert(self):
+        self.allow_slow_starts()
+        self.use_router("#!/bin/sh\nsleep 30 &\necho $! > \"$0.pid\"\necho 'router note' >&2\nexit 0\n")
+        started = time.monotonic()
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            gate.health(self.root, "lookup failed")
+        self.addCleanup(os.kill, int((self.root / "job-alert.pid").read_text()), signal.SIGKILL)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(errors.getvalue(), "router note\n")
         self.assertTrue(json.loads((self.root / "health.json").read_text())["warned"])
 
     def test_slow_router_still_leaves_the_original_alert_inside_the_producer_deadline(self):

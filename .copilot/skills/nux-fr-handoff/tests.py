@@ -1304,3 +1304,49 @@ def test_missing_router_runs_native_call_directly(_mocked_which, mocked_run, tmp
         handoff.notify("Draft ready", "Review it.", "https://gist.github.com/octocat/abc", group="g")
 
     assert mocked_run.call_args.args[0][0] == "/opt/homebrew/bin/terminal-notifier"
+
+
+def _notify_through(router_text: str, root: Path) -> list[str]:
+    """Run notify with a real router script and a notifier that logs each call."""
+    log = root / "notifier.log"
+    notifier = root / "terminal-notifier"
+    router = root / "job-alert"
+    for path, text in ((notifier, f"#!/bin/sh\necho \"$*\" >> '{log}'\n"), (router, router_text)):
+        path.write_text(text, encoding="utf-8")
+        path.chmod(0o755)
+    with patch.object(handoff, "JOB_ALERT", router), patch(
+        "nux_fr_handoff.shutil.which", return_value=str(notifier)
+    ):
+        handoff.notify("Draft ready", "Review it.", "https://gist.github.com/octocat/abc", group="g")
+    return log.read_text(encoding="utf-8").splitlines()
+
+
+@pytest.mark.parametrize(("status", "interpreter"), [(127, "no-such-python3"), (126, "/etc/hosts")])
+def test_router_that_env_cannot_run_falls_back_to_one_native_alert(
+    status: int, interpreter: str, tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    calls = _notify_through(f"#!/usr/bin/env {interpreter}\n", tmp_path)
+
+    assert calls == [
+        "-title Draft ready -message Review it. -open https://gist.github.com/octocat/abc -group g -sound default"
+    ]
+    assert f"job-alert did not start (exit {status})" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("status", "errors"),
+    [
+        (127, ""),
+        (126, "terminal-notifier: line 2: cannot execute\n"),
+        (127, "notifier failed\nenv: ruby: No such file or directory\n"),
+        (3, "env: python3: No such file or directory\n"),
+    ],
+)
+def test_router_that_ran_is_not_followed_by_a_native_alert(status: int, errors: str, tmp_path: Path):
+    # The router passes on its notifier's status and gives 127 when the notifier times
+    # out, so it can exit like env after it showed or queued the alert. Only env's own
+    # error, before any other output, proves that it never ran.
+    with pytest.raises(handoff.HandoffError, match=rf"command failed \({status}\)"):
+        _notify_through(f"#!/bin/sh\ncat >&2 <<'END'\n{errors}END\nexit {status}\n", tmp_path)
+
+    assert not (tmp_path / "notifier.log").exists()

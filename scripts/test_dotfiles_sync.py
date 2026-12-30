@@ -142,7 +142,7 @@ class DotfilesSyncTests(unittest.TestCase):
 
     def job_alert(self, script: str, mode: int = 0o755) -> None:
         router = self.home / ".local/bin/job-alert"
-        router.parent.mkdir(parents=True)
+        router.parent.mkdir(parents=True, exist_ok=True)
         router.write_text(script)
         router.chmod(mode)
 
@@ -174,6 +174,34 @@ class DotfilesSyncTests(unittest.TestCase):
         arguments = (self.root / "notification.args").read_bytes().decode().split("\0")
         self.assertEqual(arguments.count("-title"), 1)
         self.assertEqual(arguments[arguments.index("-open") + 1], self.repo.as_uri())
+
+    def test_router_that_env_cannot_run_falls_back_to_one_native_alert(self) -> None:
+        worker = self.dirty_worker()
+        for status, interpreter in ((127, "no-such-python3"), (126, "/etc/hosts")):
+            with self.subTest(env_exit=status):
+                self.job_alert(f"#!/usr/bin/env {interpreter}\n")
+                (self.root / "notification.args").unlink(missing_ok=True)
+                result = self.invoke_installed(worker)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertIs(json.loads(result.stdout)["notification_sent"], True)
+                arguments = (self.root / "notification.args").read_bytes().decode().split("\0")
+                self.assertEqual(arguments.count("-title"), 1)
+                self.assertEqual(arguments[arguments.index("-open") + 1], self.repo.as_uri())
+
+    def test_router_that_ran_is_not_followed_by_a_native_alert(self) -> None:
+        # The router passes on its notifier's status and gives 127 when the notifier times out, so it can
+        # exit like env after it showed or queued the alert. Only env's own error, before any other output,
+        # proves that it never ran.
+        worker = self.dirty_worker()
+        for status, errors in ((127, ""), (126, "terminal-notifier: line 2: cannot execute\n"),
+                               (127, "notifier failed\nenv: ruby: No such file or directory\n"),
+                               (3, "env: python3: No such file or directory\n")):
+            with self.subTest(router_exit=status, errors=errors):
+                self.job_alert(f"#!/bin/sh\ncat >&2 <<'END'\n{errors}END\nexit {status}\n")
+                result = self.invoke_installed(worker)
+                self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+                self.assertIs(json.loads(result.stdout)["notification_sent"], False)
+                self.assertFalse((self.root / "notification.args").exists())
 
     def test_router_failure_reports_the_alert_unsent_without_a_native_alert(self) -> None:
         worker = self.dirty_worker()
@@ -240,6 +268,20 @@ class DotfilesSyncTests(unittest.TestCase):
         arguments = (self.root / "notification.args").read_bytes().decode().split("\0")
         self.assertEqual(arguments.count("-title"), 1)
         self.assertIn("git fetch failed", arguments[arguments.index("-message") + 1])
+
+    def test_failed_fetch_shows_one_native_alert_when_env_cannot_run_the_router(self) -> None:
+        self.remote.rename(self.root / "offline.git")
+        for status, interpreter in ((127, "no-such-python3"), (126, "/etc/hosts")):
+            with self.subTest(env_exit=status):
+                self.job_alert(f"#!/usr/bin/env {interpreter}\n")
+                (self.root / "notification.args").unlink(missing_ok=True)
+                code, payload = self.run_main()
+                self.assertEqual(code, 1)
+                self.assertEqual(payload["status"], "error")
+                self.assertIs(payload["notification_sent"], True)
+                arguments = (self.root / "notification.args").read_bytes().decode().split("\0")
+                self.assertEqual(arguments.count("-title"), 1)
+                self.assertIn("git fetch failed", arguments[arguments.index("-message") + 1])
 
     def test_metadata_check_that_cannot_run_alerts_with_its_own_reason(self) -> None:
         with patch("shutil.which", return_value=None):
