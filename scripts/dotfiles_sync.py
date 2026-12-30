@@ -138,7 +138,7 @@ def run_command(command: list[str], repository: Path, *, timeout: float = 120) -
             output, _ = process.communicate(timeout=timeout)
             communication_complete = True
         except subprocess.TimeoutExpired as error:
-            raise SyncError("command timed out; inspect the checkout before retrying") from error
+            raise SyncError(f"{Path(command[0]).name} {command[1]} timed out; inspect the checkout before retrying") from error
         finally:
             if not communication_complete:
                 with contextlib.suppress(ProcessLookupError):

@@ -768,7 +768,7 @@ class DotfilesSyncTests(unittest.TestCase):
         started, completed = self.root / "started", self.root / "completed"
         code = f"import time; from pathlib import Path; Path({str(started)!r}).touch(); time.sleep(5); Path({str(completed)!r}).touch()"
         parent = f"import subprocess,sys,time; subprocess.Popen([sys.executable,'-c',{code!r}]); time.sleep(10)"
-        with self.assertRaises(sync.SyncError):
+        with self.assertRaisesRegex(sync.SyncError, r"^\S+ -c timed out"):
             sync.run_command([sys.executable, "-c", parent], self.repo, timeout=3)
         self.assertTrue(started.exists())
         time.sleep(5.1)
