@@ -1333,12 +1333,13 @@ def test_router_that_env_cannot_run_falls_back_to_one_native_alert(
     assert f"job-alert did not start (exit {status})" in caplog.text
 
 
-@pytest.mark.parametrize("status", [126, 127])
-def test_router_that_ran_and_exits_like_env_is_not_followed_by_a_native_alert(status: int, tmp_path: Path):
+@pytest.mark.parametrize(("status", "check"), [(126, 0), (127, 0), (3, 127)])
+def test_router_that_ran_is_not_followed_by_a_native_alert(status: int, check: int, tmp_path: Path):
     # The router passes on its notifier's status and gives 127 when the notifier times
-    # out, so it can exit like env after it showed or queued the alert.
+    # out, so it can exit like env after it showed or queued the alert. Exit 3 proves
+    # that it ran, even if python3 has gone by the time of the start check.
     with pytest.raises(handoff.HandoffError, match=rf"command failed \({status}\)"):
-        _notify_through(f'#!/bin/sh\n[ "$1" = --help ] && exit 0\nexit {status}\n', tmp_path)
+        _notify_through(f'#!/bin/sh\n[ "$1" = --help ] && exit {check}\nexit {status}\n', tmp_path)
 
     assert not (tmp_path / "notifier.log").exists()
 

@@ -187,13 +187,14 @@ class DotfilesSyncTests(unittest.TestCase):
                 self.assertEqual(arguments.count("-title"), 1)
                 self.assertEqual(arguments[arguments.index("-open") + 1], self.repo.as_uri())
 
-    def test_router_that_ran_and_exits_like_env_is_not_followed_by_a_native_alert(self) -> None:
+    def test_router_that_ran_is_not_followed_by_a_native_alert(self) -> None:
         # The router passes on its notifier's status and gives 127 when the notifier times out, so it can
-        # exit like env after it showed or queued the alert.
+        # exit like env after it showed or queued the alert. Exit 3 proves that it ran, even if python3 has
+        # gone by the time of the start check.
         worker = self.dirty_worker()
-        for status in (126, 127):
-            with self.subTest(router_exit=status):
-                self.job_alert(f'#!/bin/sh\n[ "$1" = --help ] && exit 0\nexit {status}\n')
+        for status, check in ((126, 0), (127, 0), (3, 127)):
+            with self.subTest(router_exit=status, start_check_exit=check):
+                self.job_alert(f'#!/bin/sh\n[ "$1" = --help ] && exit {check}\nexit {status}\n')
                 result = self.invoke_installed(worker)
                 self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
                 self.assertIs(json.loads(result.stdout)["notification_sent"], False)

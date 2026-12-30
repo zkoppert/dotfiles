@@ -684,11 +684,12 @@ class OwnershipTests(unittest.TestCase):
                 self.assertFalse(state["warned"])
                 self.assertFalse(state["cleanup_pending"])
 
-    def test_router_that_ran_and_exits_like_env_is_not_followed_by_a_native_warning(self):
+    def test_router_that_ran_is_not_followed_by_a_native_warning(self):
         # The router passes on its notifier's status, so it can exit like env after it queued the alert.
-        for status in (126, 127):
-            with self.subTest(router_exit=status):
-                calls = self.use_router(f'#!/bin/sh\n[ "$1" = --help ] && exit 0\nexit {status}\n')
+        # Exit 3 proves that it ran, even if python3 has gone by the time of the start check.
+        for status, check in ((126, 0), (127, 0), (3, 127)):
+            with self.subTest(router_exit=status, start_check_exit=check):
+                calls = self.use_router(f'#!/bin/sh\n[ "$1" = --help ] && exit {check}\nexit {status}\n')
                 gate.health(self.root, "lookup failed")
                 self.assertEqual(calls(), [])
                 self.assertFalse(json.loads((self.root / "health.json").read_text())["warned"])
