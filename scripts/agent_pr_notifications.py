@@ -2,6 +2,7 @@
 """Defer PR alerts only while a live agent explicitly owns the work."""
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -261,29 +262,30 @@ def route_alert(args, kind, alert_id, title, message, *, timeout):
     """
     router = JOB_ALERT
     if router.is_file():
-        try:
-            process = subprocess.Popen(
-                [str(router), "--source", "agent-activity-health", "--id", alert_id, "--kind", kind,
-                 "--title", title, "--message", message, "--", str(native_path()), *args],
-                stderr=subprocess.PIPE, start_new_session=True,
-            )
-        except OSError:
-            return native(args, timeout=timeout)
-        try:
-            status = process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
+        with contextlib.ExitStack() as files:
             try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait()
-            raise
-        finally:
-            # A program the router started can hold this pipe open, so read what is there without waiting for its end.
-            with process.stderr:
-                os.set_blocking(process.stderr.fileno(), False)
-                errors = (process.stderr.read() or b"").decode(errors="replace")
-            sys.stderr.write(errors)
+                # A pipe would block a router that writes more than it holds, and a program the router leaves
+                # running would keep it open. A file does neither.
+                output = files.enter_context(tempfile.NamedTemporaryFile())
+                process = subprocess.Popen(
+                    [str(router), "--source", "agent-activity-health", "--id", alert_id, "--kind", kind,
+                     "--title", title, "--message", message, "--", str(native_path()), *args],
+                    stderr=output, start_new_session=True,
+                )
+            except OSError:
+                return native(args, timeout=timeout)
+            try:
+                status = process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
+                raise
+            finally:
+                errors = Path(output.name).read_bytes().decode(errors="replace")
+                sys.stderr.write(errors)
         if not never_started(status, errors):
             return status
         LOGGER.warning("job-alert did not start (exit %s); running the native call directly", status)

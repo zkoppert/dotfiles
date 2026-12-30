@@ -708,6 +708,22 @@ class OwnershipTests(unittest.TestCase):
                 self.assertEqual(calls(), [])
                 self.assertFalse(json.loads((self.root / "health.json").read_text())["warned"])
 
+    def test_router_that_writes_more_than_a_pipe_holds_still_delivers(self):
+        self.allow_slow_starts()
+        calls = self.use_router("#!/bin/sh\nhead -c 1048576 /dev/zero | tr '\\0' x >&2\nexit 0\n")
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            gate.health(self.root, "lookup failed")
+        self.assertTrue(json.loads((self.root / "health.json").read_text())["warned"])
+        self.assertEqual(calls(), [])
+        self.assertEqual(len(errors.getvalue()), 1048576)
+
+    def test_alert_goes_out_natively_when_no_file_can_hold_the_router_errors(self):
+        self.allow_slow_starts()
+        calls = self.use_router("#!/bin/sh\nexit 3\n")
+        with mock.patch.object(gate.tempfile, "tempdir", str(self.root / "missing")):
+            gate.health(self.root, "lookup failed")
+        self.assertEqual(calls(), [f"-title PR notification filter -message {gate.WARNING} -group {gate.HEALTH_GROUP}"])
+
     def test_program_the_router_leaves_running_does_not_hold_up_the_alert(self):
         self.allow_slow_starts()
         self.use_router("#!/bin/sh\nsleep 30 &\necho $! > \"$0.pid\"\necho 'router note' >&2\nexit 0\n")
