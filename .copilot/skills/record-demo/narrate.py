@@ -24,7 +24,10 @@ TAKES = 4
 
 
 def words(text: str) -> list[str]:
-    return re.findall(r"[a-z0-9']+", text.lower().replace("\u2019", "'"))
+    # A minus sign before a number changes its value, so it is part of the word.
+    return re.findall(
+        r"(?<![a-z0-9])-\d+|[a-z0-9']+", text.lower().replace("\u2019", "'")
+    )
 
 
 def read_lines(lines, out: Path, speak, hear) -> int:
@@ -110,6 +113,11 @@ def main(argv=None) -> int:
         print(f"No lines to read in {args.script}.", file=sys.stderr)
         return 2
     try:
+        args.out.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        print(f"Cannot make the output folder: {error}", file=sys.stderr)
+        return 2
+    try:
         speak, hear = load_voice(sample)
     except ImportError as error:
         print(
@@ -118,7 +126,6 @@ def main(argv=None) -> int:
             file=sys.stderr,
         )
         return 2
-    args.out.mkdir(parents=True, exist_ok=True)
     return 1 if read_lines(lines, args.out, speak, hear) else 0
 
 

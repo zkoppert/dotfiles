@@ -51,6 +51,14 @@ class ReadLinesTest(unittest.TestCase):
         self.assertIn(f"DIFFERS, heard: {heard}", printed)
         self.assertEqual(list(files), ["line1.wav"])
 
+    def test_a_lost_minus_sign_counts_as_a_different_line(self) -> None:
+        # From review: -16 and 16 are different loudness targets.
+        differing, _, _ = self.read(
+            "The target is -16 LUFS.", ["The target is 16 LUFS."]
+        )
+
+        self.assertEqual(differing, 1)
+
     def test_the_first_take_with_the_right_words_is_kept(self) -> None:
         # A real misreading of "PR number 418" from the same voice model.
         differing, files, _ = self.read(
@@ -61,25 +69,70 @@ class ReadLinesTest(unittest.TestCase):
         self.assertEqual(files, {"line1.wav": "take 2"})
 
 
-class MissingSampleTest(unittest.TestCase):
-    """Intent: only Zack's own voice, never a new recording or another voice."""
+def run_narrate(home: str, out: Path, **env: str):
+    script = Path(home, "script.txt")
+    script.write_text("So this is the PR size guard.\n")
+    inherited = {k: v for k, v in os.environ.items() if k != "HF_HUB_OFFLINE"}
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), str(script), str(out)],
+        env={**inherited, "HOME": home, **env},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def add_empty_sample(home: str) -> None:
+    sample = Path(home, str(narrate.SAMPLE)[2:])
+    sample.parent.mkdir(parents=True)
+    sample.touch()
+
+
+class CommandTest(unittest.TestCase):
+    """Intent: only Zack's voice, made with no network; exit 2 means cannot run."""
 
     def test_stops_when_this_computer_has_no_sample(self) -> None:
         with tempfile.TemporaryDirectory() as home:
-            script = Path(home, "script.txt")
-            script.write_text("So this is the PR size guard.\n")
             out = Path(home, "out")
-            result = subprocess.run(
-                [sys.executable, str(SCRIPT), str(script), str(out)],
-                env={**os.environ, "HOME": home},
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            result = run_narrate(home, out)
 
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertIn("No voice sample", result.stderr)
             self.assertFalse(out.exists())
+
+    def test_an_output_path_that_is_a_file_cannot_run(self) -> None:
+        with tempfile.TemporaryDirectory() as home:
+            add_empty_sample(home)
+            out = Path(home, "out")
+            out.touch()
+            result = run_narrate(home, out)
+
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("Cannot make the output folder", result.stderr)
+
+    def test_the_network_is_off_before_any_model_code_loads(self) -> None:
+        # Stand-ins for the voice tool print the setting at import time, which
+        # is when the real libraries read it.
+        report = "import os\nprint('offline', os.environ.get('HF_HUB_OFFLINE'))\n"
+        load = report + "def load(_name):\n    raise SystemExit(0)\n"
+        with tempfile.TemporaryDirectory() as home:
+            add_empty_sample(home)
+            tool = Path(home, "tool")
+            for name, body in {
+                "numpy.py": report,
+                "mlx/__init__.py": "",
+                "mlx/core.py": report,
+                "mlx_audio/__init__.py": "",
+                "mlx_audio/stt/__init__.py": "",
+                "mlx_audio/stt/utils.py": load,
+                "mlx_audio/tts/__init__.py": "",
+                "mlx_audio/tts/utils.py": load,
+            }.items():
+                (tool / name).parent.mkdir(parents=True, exist_ok=True)
+                (tool / name).write_text(body)
+            result = run_narrate(home, Path(home, "out"), PYTHONPATH=str(tool))
+
+            self.assertEqual(result.stdout.split("\n")[:-1], ["offline 1"] * 4)
 
 
 if __name__ == "__main__":
