@@ -62,6 +62,8 @@ jobs:
         run: PYTHONPATH=.copilot/skills/record-demo python3 -m unittest discover -s .copilot/skills/record-demo -p 'test_*.py'
       - name: Run install and package guard tests
         run: python3 test_install.py && python3 test_pr_size_guard.py && python3 test_cfs_package_guard.py && python3 test_triage_dependabot_wrapper.py
+      - name: Run subagent monitor tests
+        run: python3 -m unittest -v scripts.test_pi_subagent_monitor
       - name: Run PR notification ownership tests
         run: python3 -m unittest scripts.test_agent_pr_notifications
       - name: Run babysit-prs wrapper tests

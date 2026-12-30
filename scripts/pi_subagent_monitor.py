@@ -6,6 +6,7 @@ import datetime
 import fcntl
 import hashlib
 import json
+import logging.handlers
 import os
 import plistlib
 import re
@@ -20,6 +21,7 @@ from pathlib import Path
 
 LABEL = "com.zkoppert.pi-subagent-monitor"
 STALLED_SECONDS = 1800
+CHANGE_LOG_BYTES = 5 * 1024 * 1024
 REPORT_STATES = {"running", "blocked", "needs_review", "pr_opened", "complete"}
 
 
@@ -192,6 +194,21 @@ def observe(task, now, registered_at):
     return {"state": "stopped", "summary": "No tracked agent is running. Process exit is not proof of success. Inspect result.md.", "pr_url": ""}
 
 
+def log_changes(path, events):
+    """Keep one line for each status change, in this file and one older file."""
+    handler = logging.handlers.RotatingFileHandler(path, maxBytes=CHANGE_LOG_BYTES, backupCount=1, encoding="utf-8")
+    try:
+        for event in events:
+            observed = datetime.datetime.fromtimestamp(event["observed_at"]).astimezone().isoformat(timespec="seconds")
+            for item in event["updates"]:
+                # JSON escapes the newlines that a summary can contain.
+                line = json.dumps({"observed_at": observed, **{key: item[key] for key in (
+                    "batch", "id", "name", "state", "summary", "pr_url")}})
+                handler.emit(logging.makeLogRecord({"msg": line}))
+    finally:
+        handler.close()
+
+
 def poll(root, *, now=None):
     now = time.time() if now is None else now
     with locked(root):
@@ -218,13 +235,18 @@ def poll(root, *, now=None):
         # Persist pending updates before attempting inbox delivery.
         atomic_json(root / "registry.json", store)
         atomic_json(root / "status.json", all_items)
+        delivered = []
         for event_id, event in list(outbox.items()):
             if not event["inbox_delivered"]:
                 inbox = root / "inbox" / digest(event["parent_session"]) / f"{event_id}.json"
                 atomic_json(inbox, event)
                 event["inbox_delivered"] = True
+                delivered.append(event)
             del outbox[event_id]
         atomic_json(root / "registry.json", store)
+        # A log failure must not block inbox delivery.
+        if delivered:
+            log_changes(root / "changes.log", delivered)
         return all_items
 
 
@@ -279,7 +301,8 @@ def install(home, state_root, *, bootstrap=True):
                                               "--state-root", str(state_root), "poll"],
         "RunAtLoad": True, "StartInterval": 60,
         "EnvironmentVariables": {"PATH": f"{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"},
-        "StandardOutPath": str(logs / "stdout.log"), "StandardErrorPath": str(logs / "stderr.log"),
+        # Every check prints the whole registry, which status.json already holds. launchd never rotates it.
+        "StandardOutPath": "/dev/null", "StandardErrorPath": str(logs / "stderr.log"),
     }))
     if bootstrap:
         domain = f"gui/{os.getuid()}"

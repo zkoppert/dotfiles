@@ -125,7 +125,7 @@ class MonitorTests(unittest.TestCase):
     def test_registration_accepts_renamed_pi_only_with_matching_launch_time(self):
         identity = {"pid": 12, "started": time.strftime("%a %b %d %H:%M:%S %Y"), "command": "pi"}
         launches = json.loads(self.manifest.read_text())
-        launches[0].update(pid=12, resumed_at=datetime.datetime.now(datetime.UTC).isoformat())
+        launches[0].update(pid=12, resumed_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
         self.manifest.write_text(json.dumps(launches))
         with patch.object(monitor, "process_identity", return_value=identity):
             self.register()
@@ -245,6 +245,79 @@ class MonitorTests(unittest.TestCase):
             monitor.install(home, self.state, bootstrap=False)
         self.assertEqual(target.read_text(), "User-owned skill\n")
         self.assertFalse((home / ".local/share/pi-subagent-monitor").exists())
+
+    def install_launch_agent(self):
+        self.home = self.root / "home"
+        installed = monitor.install(self.home, self.state, bootstrap=False)
+        return plistlib.loads(Path(installed["plist"]).read_bytes())
+
+    def run_as_launchd(self, agent):
+        """launchd passes only HOME and the plist environment, and appends output to the plist paths."""
+        with open(agent["StandardOutPath"], "ab") as stdout, open(agent["StandardErrorPath"], "ab") as stderr:
+            return subprocess.run(agent["ProgramArguments"], stdout=stdout, stderr=stderr, check=False, timeout=60,
+                                  env={**agent["EnvironmentVariables"], "HOME": str(self.home)}).returncode
+
+    def log_sizes(self):
+        logs = self.home / "Library/Logs/pi-subagent-monitor"
+        return {path.name: path.stat().st_size for path in logs.iterdir()}
+
+    def test_routine_launch_agent_checks_do_not_grow_the_logs(self):
+        """Intent: routine checks by the LaunchAgent no longer grow its log, and status stays current."""
+        self.register()
+        agent = self.install_launch_agent()
+        self.assertEqual(self.run_as_launchd(agent), 0)
+        sizes = self.log_sizes()
+        (self.state / "status.json").unlink()
+        self.assertEqual(self.run_as_launchd(agent), 0)
+        self.assertEqual(self.log_sizes(), sizes)
+        self.assertEqual(monitor.load(self.state / "status.json")[0]["state"], "stopped")
+
+    def test_launch_agent_errors_reach_stderr_log(self):
+        """Intent: errors still reach stderr.log."""
+        agent = self.install_launch_agent()
+        self.state.mkdir()
+        (self.state / "registry.json").write_text("{")
+        self.assertEqual(self.run_as_launchd(agent), 1)
+        stderr = self.home / "Library/Logs/pi-subagent-monitor/stderr.log"
+        self.assertIn("pi-subagent-monitor: ", stderr.read_text())
+
+    def test_each_status_change_adds_one_line_to_the_change_log(self):
+        """Intent: the LaunchAgent writes one line for each status change."""
+        self.register()
+        agent = self.install_launch_agent()
+        self.assertEqual(self.run_as_launchd(agent), 0)
+        self.assertEqual(self.run_as_launchd(agent), 0)
+        monitor.report(self.artifacts, "blocked", "Validation capacity\nunavailable")
+        self.assertEqual(self.run_as_launchd(agent), 0)
+        lines = [json.loads(line) for line in (self.state / "changes.log").read_text().splitlines()]
+        self.assertEqual([(line["id"], line["state"]) for line in lines], [("123", "stopped"), ("123", "blocked")])
+        self.assertEqual(lines[1]["summary"], "Validation capacity\nunavailable")
+
+    def test_change_log_keeps_two_files_of_five_megabytes(self):
+        """Intent: the change log stays in two files of 5 MB each."""
+        limit = 5 * 1024 * 1024
+        self.register()
+        self.poll()
+        log, older = self.state / "changes.log", self.state / "changes.log.1"
+        line = log.read_text()
+        lines_in_limit = limit // len(line)
+        # Longer than the first line, so it cannot fit in what a full file has left.
+        blocker = "The required validation environment is unavailable. " * 5
+        room_for_three = line * (lines_in_limit - 3)
+        log.write_text(room_for_three)
+        monitor.report(self.artifacts, "blocked", blocker + "First.")
+        self.poll()
+        self.assertFalse(older.exists())
+        self.assertTrue(log.read_text().startswith(room_for_three))
+        for summary in (blocker + "Second.", blocker + "Third."):
+            full = line * lines_in_limit
+            log.write_text(full)
+            monitor.report(self.artifacts, "blocked", summary)
+            self.poll()
+            self.assertEqual(older.read_text(), full)
+            self.assertEqual(json.loads(log.read_text())["summary"], summary)
+        self.assertEqual(sorted(path.name for path in self.state.glob("changes.log*")),
+                         ["changes.log", "changes.log.1"])
 
     def test_installer_preserves_unmanaged_extension(self):
         home = self.root / "home"

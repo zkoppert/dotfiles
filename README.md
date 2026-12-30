@@ -31,7 +31,7 @@ The installer keeps one skill file under `~/.copilot/skills/subagent-monitor`. T
 
 The watcher distinguishes blocked agents, inactive processes, stale activity, PR creation, and reported completion. It never treats process exit or PR creation as successful validation. Completion reports include an evidence path; the parent must verify that evidence.
 
-Run `pi-subagent-monitor status` to inspect the last snapshot. State lives in `~/.local/state/pi-subagent-monitor`, and logs live in `~/Library/Logs/pi-subagent-monitor`. The installer honors `PI_CODING_AGENT_DIR` for extension placement.
+Run `pi-subagent-monitor status` to inspect the last snapshot. State lives in `~/.local/state/pi-subagent-monitor`. The LaunchAgent discards the output of its routine checks. Errors go to `~/Library/Logs/pi-subagent-monitor/stderr.log`. Each status change adds one line to `changes.log` in the state folder, which keeps two files of 5 MB each. The installer honors `PI_CODING_AGENT_DIR` for extension placement.
 
 The LaunchAgent runs while the user is logged in. Sleeping computers resume checks after waking. Pending session updates survive Pi closure and watcher restarts. Monitoring never grants publication or restart authority.
 
