@@ -344,6 +344,26 @@ Candidate self-improvements must have persistent tests and independent review. T
 
 For a scheduler-only update during active work, use the `install-future` CLI action. It publishes a new immutable release without changing the active worker's files, state, policy, extension, or LaunchAgent settings. Existing workers keep their resolved release; later scheduler invocations follow the updated pointer. Policy or extension changes require the normal idle installation path. Set the private `schedule_changed_at` timestamp when changing schedule times to prevent an immediate catch-up for a pre-change slot. The timestamp must include its UTC offset. Unfinished runs can still recover without waiting for the new daily time.
 
+### How do I turn a switched-off worker back on?
+
+The worker runs a copied release. A merge or a checkout sync doesn't change that release or its policy. Install the current release before you turn the worker on. Use `install`, because `install-future` refuses a changed policy.
+
+1. Set `source_checkout` in the private configuration to the synced `main` checkout. The installer refuses any other checkout, and an outdated checkout installs an outdated policy.
+2. Run `python3 scripts/backlog_autopilot.py status`. An unfinished `active_run` or an overdue daily slot starts within about a minute after you turn the worker on. To prevent that, run the `pause` action first.
+3. Run this block from the synced checkout. It stops at the first failed check and leaves the worker off. The first check compares the worker files with merged `main`. If they differ, sync the checkout and run the block again.
+
+```bash
+label="com.zkoppert.backlog-autopilot"
+installed="$HOME/.local/share/backlog-autopilot/current/backlog_autopilot_policy.md"
+
+git fetch origin main &&
+  git diff --exit-code FETCH_HEAD -- scripts/backlog_autopilot* &&
+  python3 scripts/backlog_autopilot.py install &&
+  diff scripts/backlog_autopilot_policy.md "$installed" &&
+  launchctl enable "gui/$(id -u)/$label" &&
+  launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/$label.plist"
+```
+
 ## How do dotfiles and skills stay updated?
 
 The `com.zkoppert.dotfiles-sync` LaunchAgent checks this laptop's `~/repos/dotfiles` checkout daily at 09:00 and when loaded. It extends the existing job rather than adding another updater.

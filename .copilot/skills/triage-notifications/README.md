@@ -154,7 +154,41 @@ A launchd plist runs the tool every two hours on weekdays at 8, 10,
 `~/Library/Logs/notification-triage.log`.
 
 To pause: `launchctl unload ~/Library/LaunchAgents/com.zkoppert.notification-triage.plist`
-To resume: `launchctl load ~/Library/LaunchAgents/com.zkoppert.notification-triage.plist`
+To resume: update the job first with the steps below.
+
+### Turn the job back on
+
+The installed plist can run a fixed copy of `triage.py` outside this checkout. A merge or a
+checkout sync doesn't change that copy. Point the job at the synced checkout before you turn it on.
+
+The job needs a Python that has `ruamel.yaml`, which Homebrew's `python3` doesn't include. It also
+needs a `PATH` that includes `gh`, because launchd's default `PATH` doesn't.
+
+The first run handles every notification that arrived while the job was off. Preview it first:
+
+```bash
+"$HOME/.local/share/agent-pr-notifications/triage-venv/bin/python" \
+  "$HOME/repos/dotfiles/.copilot/skills/triage-notifications/triage.py" --dry-run --verbose
+```
+
+Then run this block. It stops at the first failed check and leaves the job off. The first check
+compares the script with merged `main`. If they differ, sync the checkout and run the block again.
+
+```bash
+checkout="$HOME/repos/dotfiles"
+script="$checkout/.copilot/skills/triage-notifications/triage.py"
+python="$HOME/.local/share/agent-pr-notifications/triage-venv/bin/python"
+plist="$HOME/Library/LaunchAgents/com.zkoppert.notification-triage.plist"
+
+git -C "$checkout" fetch origin main &&
+  git -C "$checkout" diff --exit-code FETCH_HEAD -- "$script" &&
+  "$python" "$script" --help >/dev/null &&
+  plutil -replace ProgramArguments -json "[\"$python\", \"$script\"]" "$plist" &&
+  plutil -replace EnvironmentVariables.PATH \
+    -string "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" "$plist" &&
+  launchctl enable "gui/$(id -u)/com.zkoppert.notification-triage" &&
+  launchctl bootstrap "gui/$(id -u)" "$plist"
+```
 
 ## Pruning stale notifications
 
