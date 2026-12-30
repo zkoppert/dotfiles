@@ -1333,25 +1333,20 @@ def test_router_that_env_cannot_run_falls_back_to_one_native_alert(
     assert f"job-alert did not start (exit {status})" in caplog.text
 
 
-@pytest.mark.parametrize(("status", "check"), [(126, 0), (127, 0), (3, 127)])
-def test_router_that_ran_is_not_followed_by_a_native_alert(status: int, check: int, tmp_path: Path):
+@pytest.mark.parametrize(
+    ("status", "errors"),
+    [
+        (127, ""),
+        (126, "terminal-notifier: line 2: cannot execute\n"),
+        (127, "notifier failed\nenv: ruby: No such file or directory\n"),
+        (3, "env: python3: No such file or directory\n"),
+    ],
+)
+def test_router_that_ran_is_not_followed_by_a_native_alert(status: int, errors: str, tmp_path: Path):
     # The router passes on its notifier's status and gives 127 when the notifier times
-    # out, so it can exit like env after it showed or queued the alert. Exit 3 proves
-    # that it ran, even if python3 has gone by the time of the start check.
+    # out, so it can exit like env after it showed or queued the alert. Only env's own
+    # error, before any other output, proves that it never ran.
     with pytest.raises(handoff.HandoffError, match=rf"command failed \({status}\)"):
-        _notify_through(f'#!/bin/sh\n[ "$1" = --help ] && exit {check}\nexit {status}\n', tmp_path)
+        _notify_through(f"#!/bin/sh\ncat >&2 <<'END'\n{errors}END\nexit {status}\n", tmp_path)
 
     assert not (tmp_path / "notifier.log").exists()
-
-
-@pytest.mark.parametrize("failure", [subprocess.TimeoutExpired("job-alert", 15), FileNotFoundError("job-alert")])
-def test_inconclusive_start_check_fails_without_a_native_alert(failure: Exception, tmp_path: Path):
-    router, _capture = _fake_router(tmp_path)
-    results = [subprocess.CompletedProcess(str(router), 127, "", ""), failure]
-    with patch.object(handoff, "JOB_ALERT", router), patch(
-        "nux_fr_handoff.shutil.which", return_value="/opt/homebrew/bin/terminal-notifier"
-    ), patch.object(handoff.subprocess, "run", side_effect=results) as run:
-        with pytest.raises(handoff.HandoffError, match=r"command failed \(127\)"):
-            handoff.notify("Draft ready", "Review it.", "https://gist.github.com/octocat/abc", group="g")
-
-    assert [call.args[0][0] for call in run.call_args_list] == [str(router), str(router)]
