@@ -59,6 +59,19 @@ class ReadLinesTest(unittest.TestCase):
 
         self.assertEqual(differing, 1)
 
+    def test_a_number_with_a_moved_separator_is_a_different_line(self) -> None:
+        # From review: a misread number must not pass, because nobody listens.
+        for script, heard in (
+            ("Wait 0.5 seconds.", "Wait 0, 5 seconds."),
+            ("Wait .5 seconds.", "Wait 5 seconds."),
+            ("It covers 1/2 of them.", "It covers 1.2 of them."),
+            ("The limit is 1,000.", "The limit is 1, 000."),
+        ):
+            with self.subTest(script=script):
+                differing, _, _ = self.read(script, [heard])
+
+                self.assertEqual(differing, 1)
+
     def test_the_first_take_with_the_right_words_is_kept(self) -> None:
         # A real misreading of "PR number 418" from the same voice model.
         differing, files, _ = self.read(

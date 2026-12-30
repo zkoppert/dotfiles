@@ -24,9 +24,10 @@ TAKES = 4
 
 
 def words(text: str) -> list[str]:
-    # A minus sign before a number changes its value, so it is part of the word.
+    # A sign or separator changes a number's value, so it stays in the word.
     return re.findall(
-        r"(?<![a-z0-9])-\d+|[a-z0-9']+", text.lower().replace("\u2019", "'")
+        r"(?<![a-z0-9])-?\.?\d+(?:[.,/]\d+)*|[a-z0-9']+",
+        text.lower().replace("\u2019", "'"),
     )
 
 
