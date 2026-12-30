@@ -1,9 +1,12 @@
+import contextlib
 import fcntl
+import io
 import itertools
 import json
 import os
 import plistlib
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -670,7 +673,7 @@ class OwnershipTests(unittest.TestCase):
         return calls
 
     def allow_slow_starts(self):
-        """Give an alert ten seconds: a busy computer can need more than its one second to start two real programs."""
+        """Give an alert ten seconds: a busy computer can need more than its one second to start a real program."""
         route = gate.route_alert
         patcher = mock.patch.object(gate, "route_alert", lambda *args, timeout: route(*args, timeout=10))
         patcher.start()
@@ -695,23 +698,26 @@ class OwnershipTests(unittest.TestCase):
     def test_router_that_ran_is_not_followed_by_a_native_warning(self):
         self.allow_slow_starts()
         # The router passes on its notifier's status, so it can exit like env after it queued the alert.
-        # Exit 3 proves that it ran, even if python3 has gone by the time of the start check.
-        for status, check in ((126, 0), (127, 0), (3, 127)):
-            with self.subTest(router_exit=status, start_check_exit=check):
-                calls = self.use_router(f'#!/bin/sh\n[ "$1" = --help ] && exit {check}\nexit {status}\n')
+        # Only env's own error, before any other output, proves that it never ran.
+        for status, errors in ((127, ""), (126, "terminal-notifier: line 2: cannot execute\n"),
+                               (127, "notifier failed\nenv: ruby: No such file or directory\n"),
+                               (3, "env: python3: No such file or directory\n")):
+            with self.subTest(router_exit=status, errors=errors):
+                calls = self.use_router(f"#!/bin/sh\ncat >&2 <<'END'\n{errors}END\nexit {status}\n")
                 gate.health(self.root, "lookup failed")
                 self.assertEqual(calls(), [])
                 self.assertFalse(json.loads((self.root / "health.json").read_text())["warned"])
 
-    def test_hung_start_check_sends_only_the_original_alert_inside_the_producer_deadline(self):
-        # README: the notifier adapter sends the warning and the original alert within the producer's ten-second deadline.
-        (self.root / "claims/bad.json").write_text("null")
-        calls = self.use_router('#!/bin/sh\n[ "$1" = --help ] && exec sleep 30\nexit 127\n')
+    def test_program_the_router_leaves_running_does_not_hold_up_the_alert(self):
+        self.allow_slow_starts()
+        self.use_router("#!/bin/sh\nsleep 30 &\necho $! > \"$0.pid\"\necho 'router note' >&2\nexit 0\n")
         started = time.monotonic()
-        self.assertEqual(gate.main(["notifier", "-title", "Original PR alert", "-message", PR]), 0)
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            gate.health(self.root, "lookup failed")
+        self.addCleanup(os.kill, int((self.root / "job-alert.pid").read_text()), signal.SIGKILL)
         self.assertLess(time.monotonic() - started, 10)
-        self.assertEqual(calls(), [f"-title Original PR alert -message {PR}"])
-        self.assertFalse(json.loads((self.root / "health.json").read_text())["warned"])
+        self.assertEqual(errors.getvalue(), "router note\n")
+        self.assertTrue(json.loads((self.root / "health.json").read_text())["warned"])
 
     def test_slow_router_still_leaves_the_original_alert_inside_the_producer_deadline(self):
         # README: the notifier adapter sends the warning and the original alert within the producer's ten-second deadline.
