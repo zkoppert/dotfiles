@@ -269,6 +269,20 @@ class DotfilesSyncTests(unittest.TestCase):
         self.assertEqual(arguments.count("-title"), 1)
         self.assertIn("git fetch failed", arguments[arguments.index("-message") + 1])
 
+    def test_failed_fetch_shows_one_native_alert_when_env_cannot_run_the_router(self) -> None:
+        self.remote.rename(self.root / "offline.git")
+        for status, interpreter in ((127, "no-such-python3"), (126, "/etc/hosts")):
+            with self.subTest(env_exit=status):
+                self.job_alert(f"#!/usr/bin/env {interpreter}\n")
+                (self.root / "notification.args").unlink(missing_ok=True)
+                code, payload = self.run_main()
+                self.assertEqual(code, 1)
+                self.assertEqual(payload["status"], "error")
+                self.assertIs(payload["notification_sent"], True)
+                arguments = (self.root / "notification.args").read_bytes().decode().split("\0")
+                self.assertEqual(arguments.count("-title"), 1)
+                self.assertIn("git fetch failed", arguments[arguments.index("-message") + 1])
+
     def test_metadata_check_that_cannot_run_alerts_with_its_own_reason(self) -> None:
         with patch("shutil.which", return_value=None):
             code, payload = self.run_main()
