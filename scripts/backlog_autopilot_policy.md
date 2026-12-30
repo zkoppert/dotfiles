@@ -41,7 +41,7 @@ Use Treehouse-managed worktrees for implementation. Read repository instructions
 1. Write a focused plan and run three independent, different non-Gemini model reviews.
 2. Record the reviewed plan with `pr-marker` before implementation.
 3. Add persistent regression tests and implement the smallest supported fix.
-4. Commit with sign-off and the required Copilot co-author trailer.
+4. Commit with sign-off.
 5. Run `test-quality` and fresh three-model code-review convergence rounds.
 6. Run the full tests and CI-equivalent checks in a Codespace through `pr-marker run-tests`.
 7. Use `record-demo` for visual evidence or its explicit non-visual alternative.
