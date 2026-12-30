@@ -281,6 +281,44 @@ class MonitorTests(unittest.TestCase):
         stderr = self.home / "Library/Logs/pi-subagent-monitor/stderr.log"
         self.assertIn("pi-subagent-monitor: ", stderr.read_text())
 
+    def test_each_status_change_adds_one_line_to_the_change_log(self):
+        """Intent: the LaunchAgent writes one line for each status change."""
+        self.register()
+        agent = self.install_launch_agent()
+        self.assertEqual(self.run_as_launchd(agent), 0)
+        self.assertEqual(self.run_as_launchd(agent), 0)
+        monitor.report(self.artifacts, "blocked", "Validation capacity\nunavailable")
+        self.assertEqual(self.run_as_launchd(agent), 0)
+        lines = [json.loads(line) for line in (self.state / "changes.log").read_text().splitlines()]
+        self.assertEqual([(line["id"], line["state"]) for line in lines], [("123", "stopped"), ("123", "blocked")])
+        self.assertEqual(lines[1]["summary"], "Validation capacity\nunavailable")
+
+    def test_change_log_keeps_two_files_of_five_megabytes(self):
+        """Intent: the change log stays in two files of 5 MB each."""
+        limit = 5 * 1024 * 1024
+        self.register()
+        self.poll()
+        log, older = self.state / "changes.log", self.state / "changes.log.1"
+        line = log.read_text()
+        lines_in_limit = limit // len(line)
+        # Longer than the first line, so it cannot fit in what a full file has left.
+        blocker = "The required validation environment is unavailable. " * 5
+        room_for_three = line * (lines_in_limit - 3)
+        log.write_text(room_for_three)
+        monitor.report(self.artifacts, "blocked", blocker + "First.")
+        self.poll()
+        self.assertFalse(older.exists())
+        self.assertTrue(log.read_text().startswith(room_for_three))
+        for summary in (blocker + "Second.", blocker + "Third."):
+            full = line * lines_in_limit
+            log.write_text(full)
+            monitor.report(self.artifacts, "blocked", summary)
+            self.poll()
+            self.assertEqual(older.read_text(), full)
+            self.assertEqual(json.loads(log.read_text())["summary"], summary)
+        self.assertEqual(sorted(path.name for path in self.state.glob("changes.log*")),
+                         ["changes.log", "changes.log.1"])
+
     def test_installer_preserves_unmanaged_extension(self):
         home = self.root / "home"
         target = home / ".pi/agent/extensions/subagent-monitor.ts"
