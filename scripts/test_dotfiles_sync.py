@@ -258,7 +258,8 @@ class DotfilesSyncTests(unittest.TestCase):
         self.assertIs(payload["notification_sent"], False)
         self.assertFalse((self.root / "notification.args").exists())
 
-    def test_error_stays_in_the_result_when_the_alert_cannot_be_built(self) -> None:
+    @unittest.skipIf(os.geteuid() == 0, "root can read every folder")
+    def test_unreadable_router_folder_falls_back_to_the_native_alert(self) -> None:
         self.job_alert("#!/bin/sh\nexit 0\n")
         unreadable = self.home / ".local"
         unreadable.chmod(0)
@@ -266,9 +267,34 @@ class DotfilesSyncTests(unittest.TestCase):
         self.remote.rename(self.root / "offline.git")
         code, payload = self.run_main()
         self.assertEqual(code, 1)
-        self.assertEqual(payload["status"], "error")
         self.assertIn("git fetch failed", payload["error"])
-        self.assertIs(payload["notification_sent"], False)
+        self.assertIs(payload["notification_sent"], True)
+        arguments = (self.root / "notification.args").read_bytes().decode().split("\0")
+        self.assertIn("git fetch failed", arguments[arguments.index("-message") + 1])
+
+    def assert_alert_without_a_link(self, payload: dict) -> None:
+        self.assertEqual(payload["status"], "error")
+        self.assertIs(payload["notification_sent"], True)
+        arguments = (self.root / "notification.args").read_bytes().decode().split("\0")
+        self.assertIn(payload["error"], arguments[arguments.index("-message") + 1])
+        self.assertNotIn("Click to open", arguments[arguments.index("-message") + 1])
+        self.assertNotIn("-open", arguments)
+
+    def test_missing_checkout_alerts_without_a_link_to_it(self) -> None:
+        self.repo.rename(self.root / "moved")
+        code, payload = self.run_main()
+        self.assertEqual(code, 1)
+        self.assert_alert_without_a_link(payload)
+
+    def test_relative_checkout_in_a_removed_working_directory_still_alerts(self) -> None:
+        removed = self.root / "removed"
+        removed.mkdir()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(removed)
+        removed.rmdir()
+        code, payload = self.run_main("--repository", "dotfiles")
+        self.assertEqual(code, 1)
+        self.assert_alert_without_a_link(payload)
 
     def test_only_a_different_error_gets_a_new_alert_id_on_the_same_day(self) -> None:
         self.job_alert('#!/bin/sh\nprintf "%s\\0" "$@" > "$ROUTER_CAPTURE"\n')

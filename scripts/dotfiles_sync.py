@@ -49,19 +49,20 @@ def skill_metadata_errors(manifests: dict, repository: Path) -> dict:
 
 def notify_attention(repository: Path, message: str, notifier: Path, home: Path, reason: str) -> bool:
     title = "Dotfiles sync needs attention"
-    text = message + " Click to open the checkout."
     # The router sits under the --home the job was given, so a test home never reaches the real one.
     router = home.expanduser() / ".local/bin/job-alert"
-    try:
-        url = repository.expanduser().resolve().as_uri()
-        routed = router.is_file()
-    except OSError:
-        # The caller logs its result after this call, so an alert that cannot be built must not stop it.
-        return False
+    url = ""
+    # A checkout that is gone, or cannot be looked up, may be the failure itself, so the alert goes out without a link.
+    with contextlib.suppress(OSError):
+        checkout = repository.expanduser().resolve()
+        if checkout.is_dir():
+            url = checkout.as_uri()
+    text = f"{message} Click to open the checkout." if url else message
     native = [str(notifier), "-title", title, "-message", text, "-group", NOTIFICATION_GROUP,
-              "-open", url, "-sound", "default"]
+              *(["-open", url] if url else []), "-sound", "default"]
     attempts = []
-    if routed:
+    # Path.is_file raises for an unreadable folder before Python 3.14; os.path.isfile never does.
+    if os.path.isfile(router):
         # The date keeps a skip on a later day from being dropped as a repeat: the inbox records a request id once.
         alert_id = f"{reason}-{dt.date.today().isoformat()}"
         attempts.append(([str(router), "--source", "dotfiles-sync", "--id", alert_id, "--kind", "failure",
