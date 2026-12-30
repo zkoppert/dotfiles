@@ -7,6 +7,7 @@ import copy
 import ctypes
 import errno
 import hashlib
+import html
 import json
 import logging
 import os
@@ -209,6 +210,43 @@ def source_repo(url: str) -> str:
     return name
 
 
+# What a PyPI page can leave out of the text it shows: the marks Markdown reads as
+# escapes, emphasis, code or an image, the padding inside a code span, and any
+# character that may be invisible. A list of those would age with Unicode, and a line
+# break can split the padding, so all whitespace and all but ASCII counts.
+UNSEEN = re.compile(r"[\\*_~`!]|[^!-~]")
+
+
+def names_stubs_path(text: str) -> bool:
+    """Report whether text names a stubs/ path, as written or as PyPI can show it.
+
+    A Markdown parser would be a new dependency, and a near copy of one would miss
+    cases. So this only errs toward True: a tag, comment, link target or image may
+    start at any opening bracket and end at any later closing bracket.
+    """
+    path = "stubs/"
+    try:
+        once = html.unescape(text)
+        # The second pass finds a reference that was itself escaped.
+        views = (text, once, html.unescape(once))
+    except ValueError:
+        # Python refuses to convert a numeric reference of over 4,300 digits.
+        return True
+    for view in views:
+        # Lengths of the parts of path that end here, and that a bracket interrupted.
+        matched = interrupted = {0}
+        for char in UNSEEN.sub("", view.casefold()):
+            if char in "<[(":
+                interrupted = interrupted | matched
+            elif char in ">])":
+                matched = matched | interrupted
+            else:
+                matched = {0} | {n + 1 for n in matched if path[n] == char}
+                if len(path) in matched:
+                    return True
+    return False
+
+
 def pypi_release(name: str, version: str) -> tuple[str, str | None, str | None]:
     url = f"https://pypi.org/pypi/{quote(name, safe='')}/{quote(version, safe='')}/json"
     with urlopen(url, timeout=30) as response:
@@ -254,6 +292,13 @@ def pypi_release(name: str, version: str) -> tuple[str, str | None, str | None]:
                 "PyPI typeshed revision is missing or ambiguous", "source_unavailable"
             )
         revision = revisions[0]
+        # names_stubs_path knows only what Markdown can hide. In reStructuredText, a
+        # substitution can put any word on the page.
+        content_type = (info.get("description_content_type") or "").partition(";")[0]
+        if content_type.strip().lower() != "text/markdown":
+            raise ReviewBlocked(
+                "PyPI typeshed release text is not Markdown", "source_unavailable"
+            )
         # The release names the one folder that publishes it; the collector
         # cross-checks that folder against the verified source trees.
         declaration = re.compile(
@@ -268,35 +313,15 @@ def pypi_release(name: str, version: str) -> tuple[str, str | None, str | None]:
             or sources_found[0][0] != sources_found[0][1]
             or len(re.findall(r"can\s+be\s+found\s+in", description, re.IGNORECASE)) != 1
             or len(re.findall(r"github\.com/python/typeshed/tree/", description, re.IGNORECASE)) != 1
+            # A repeat of the declared folder holds too: its name can't be told
+            # apart from the start of a longer one, such as stubs/pytz+x.
+            or names_stubs_path(declaration.sub(" ", description))
         ):
             raise ReviewBlocked(
                 "PyPI typeshed source directory is missing or ambiguous",
                 "source_unavailable",
             )
         folder = sources_found[0][0]
-        # Any other stubs/<name> in the release text must be the declared folder
-        # (tree paths are case-sensitive), and what follows must be unambiguous:
-        # the closing mark of the delimiter it opened with, if any, then optional
-        # sentence punctuation, then a space or the end. Anything else, such as
-        # stubs/pytz+x, stubs/pytz." or a name split across lines, can't be told
-        # from part of another folder's name, so it holds.
-        mentions = declaration.sub(" ", description)
-        closers = {"`": "`", '"': '"', "'": "'", "[": "]", "(": ")", "<": ">"}
-        if any(
-            not (
-                mentions.startswith(folder, m.end())
-                and re.match(
-                    re.escape(closers.get(mentions[m.start() - 1 : m.start()], ""))
-                    + r"[.,;:!?]?(\s|$)",
-                    mentions[m.end() + len(folder) :],
-                )
-            )
-            for m in re.finditer(r"stubs/", mentions, re.IGNORECASE)
-        ):
-            raise ReviewBlocked(
-                "PyPI typeshed source directory is missing or ambiguous",
-                "source_unavailable",
-            )
     return "https://github.com/" + repository, revision, folder
 
 
