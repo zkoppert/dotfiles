@@ -259,6 +259,18 @@ class DotfilesSyncTests(unittest.TestCase):
         self.assertIs(payload["notification_sent"], False)
         self.assertFalse((self.root / "notification.args").exists())
 
+    def test_error_stays_in_the_result_when_the_alert_cannot_be_built(self) -> None:
+        self.job_alert("#!/bin/sh\nexit 0\n")
+        unreadable = self.home / ".local"
+        unreadable.chmod(0)
+        self.addCleanup(unreadable.chmod, 0o700)
+        self.remote.rename(self.root / "offline.git")
+        code, payload = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["status"], "error")
+        self.assertIn("git fetch failed", payload["error"])
+        self.assertIs(payload["notification_sent"], False)
+
     def test_only_a_different_error_gets_a_new_alert_id_on_the_same_day(self) -> None:
         self.job_alert('#!/bin/sh\nprintf "%s\\0" "$@" > "$ROUTER_CAPTURE"\n')
 
