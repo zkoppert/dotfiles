@@ -587,6 +587,29 @@ class AlertTests(unittest.TestCase):
             alerts.publish(self.report("unavailable", 500), path)
             self.assertEqual(2, send.call_count)
 
+    def test_undelivered_alert_survives_the_merge_of_its_update(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(
+                alerts, "publish_gist", return_value="https://gist"
+            ) as publish_gist,
+            mock.patch.object(
+                alerts, "send_alert", side_effect=[OSError("offline"), None]
+            ) as send,
+        ):
+            path = Path(directory) / "report.json"
+            alerts.publish(self.report("unavailable"), path)
+            # The update merged, so later scans make no decision for it.
+            later = {**self.report("unavailable"), "decisions": []}
+            for _ in range(2):
+                alerts.publish(copy.deepcopy(later), path)
+        self.assertEqual(2, send.call_count)
+        delivered = alerts.report_markdown(publish_gist.call_args.args[0])
+        self.assertIn(
+            "(https://github.com/github-community-projects/cleanowners/pull/499)",
+            delivered,
+        )
+
     def test_help_report_names_the_unreviewed_update(self):
         body = alerts.report_markdown(self.report("unavailable"))
         section = body.partition("## Check Copilot reviews")[2].partition("\n## ")[0]

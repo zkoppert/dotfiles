@@ -159,9 +159,14 @@ def copilot_decisions(report: dict[str, Any], state: str) -> list[dict[str, Any]
     scope = confirmed_scope(report)
     if scope is None:
         return []
+    items = report.get("decisions", [])
+    if state == "unavailable":
+        items = [*report.get("previous_unreviewed", []), *items]
+    # This scan's decision replaces an earlier one for the same update.
+    latest = {(item["repo"], item["number"]): item for item in items}
     return [
         item
-        for item in report.get("decisions", [])
+        for item in latest.values()
         if item.get("copilot_review", {}).get("state") == state
         and in_scope(item["repo"], scope)
     ]
@@ -763,6 +768,7 @@ def recover(report: dict[str, Any], report_path: Path) -> None:
 
 def _publish(report: dict[str, Any], path: Path) -> None:
     report.pop("previous_errors", None)
+    report.pop("previous_unreviewed", None)
     report["notification_attempted"] = False
     previously_held: set[str] | None = set()
     try:
@@ -786,6 +792,16 @@ def _publish(report: dict[str, Any], path: Path) -> None:
                     )
                 )
             )
+            # An update can merge before its alert is delivered, and no later
+            # scan decides it again.
+            report["previous_unreviewed"] = [
+                item
+                for item in [
+                    *previous.get("previous_unreviewed", []),
+                    *previous.get("decisions", []),
+                ]
+                if item.get("copilot_review", {}).get("state") == "unavailable"
+            ]
         observed = {
             (item["repo"], item["number"]): item for item in report.get("decisions", [])
         }
