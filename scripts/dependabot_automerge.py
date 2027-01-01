@@ -17,6 +17,7 @@ from typing import Any
 
 import dependabot_docker
 import dependabot_repair
+import dependency_advisories
 import yaml
 from dependabot_alerts import publish
 from dependabot_api import AutomationError, GitHub, classify_ci
@@ -273,6 +274,22 @@ def reviewed_ci_matches(
     )
 
 
+def advisory_cleared(
+    client: GitHub, security: dict[str, Any], result: dict[str, Any]
+) -> bool:
+    """Read advisories again before a write; the reviewed evidence may be stale."""
+    try:
+        dependency_advisories.recheck(
+            client, security.get("evidence", {}).get("dependencies", [])
+        )
+    except API_ERRORS as exc:
+        result.update(action="hold", reason=f"advisory recheck: {exc}")
+        if isinstance(exc, ReviewBlocked) and exc.code is not None:
+            result.update(reason_code=exc.code, review_stage=exc.stage)
+        return False
+    return True
+
+
 def handle(
     client: GitHub,
     config: dict[str, Any],
@@ -422,6 +439,8 @@ def handle(
         if repaired is not None and (native := lane.native(client, repo, sha)):
             result.update(action="hold", reason=f"{REPAIR_NATIVE}: {native}")
             return result
+        if not advisory_cleared(client, security, result):
+            return result
         client.request(
             "POST",
             f"{path}/reviews",
@@ -460,6 +479,8 @@ def handle(
         return result
     if repaired is not None and (native := lane.native(client, repo, sha)):
         result.update(action="hold", reason=f"{REPAIR_NATIVE}: {native}")
+        return result
+    if not advisory_cleared(client, security, result):
         return result
     response = client.request(
         "PUT", f"{path}/merge", {"sha": sha, "merge_method": "squash"}

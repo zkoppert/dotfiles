@@ -1116,6 +1116,68 @@ class SafetyTests(unittest.TestCase):
             self.handle()
         self.assertEqual(["POST"], [method for method, _, _ in self.client.writes])
 
+    def publish_advisory_after(self, writes):
+        """The publisher lists the target once this many writes have happened."""
+        self.review.return_value = {
+            "decision": "allow",
+            "summary": "Reviewed",
+            "evidence": {
+                "dependencies": [
+                    {
+                        "ecosystem": "actions",
+                        "name": "example/action",
+                        "repository": "example/action",
+                        "new_version": "v1.2.3",
+                    }
+                ]
+            },
+        }
+        request = self.client.request
+
+        def with_advisories(method, path, payload=None, expression="."):
+            if "/security-advisories?" in path:
+                if len(self.client.writes) < writes:
+                    return []
+                return [
+                    {
+                        "ghsa_id": "GHSA-test-test-test",
+                        "vulnerabilities": [
+                            {
+                                "package": {
+                                    "ecosystem": "actions",
+                                    "name": "example/action",
+                                },
+                                "vulnerable_version_range": "< 1.2.4",
+                                "patched_versions": "1.2.4",
+                            }
+                        ],
+                    }
+                ]
+            if path.startswith("/advisories?"):
+                return []
+            return request(method, path, payload, expression)
+
+        self.client.request = with_advisories
+
+    def test_advisory_published_during_review_stops_the_approval(self):
+        self.publish_advisory_after(0)
+        result = self.handle()
+        self.assertEqual(
+            ("hold", "advisory_found"), (result["action"], result["reason_code"])
+        )
+        self.assertEqual([], self.client.writes)
+
+    def test_advisory_published_after_approval_stops_the_merge(self):
+        self.publish_advisory_after(1)
+        result = self.handle()
+        self.assertEqual(
+            ("hold", "advisory_found"), (result["action"], result["reason_code"])
+        )
+        self.assertEqual(
+            [("POST", f"/repos/{REPO}/pulls/7/reviews")],
+            [write[:2] for write in self.client.writes],
+        )
+
     def test_merge_rejection_is_not_reported_as_completed(self):
         self.client.merge_response = {"merged": False, "message": "Branch protection"}
         with self.assertRaisesRegex(bot.AutomationError, "merge not completed"):

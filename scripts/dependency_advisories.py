@@ -230,3 +230,23 @@ def _check_row(
             "advisory_unavailable",
         )
 
+
+def recheck(client: Any, dependencies: list[dict[str, Any]]) -> None:
+    """Read current advisories again for reviewed evidence, just before a write."""
+    for item in dependencies:
+        names = set(item.get("advisory_names") or [item["name"]])
+        active = global_advisories(
+            client, item["ecosystem"], names, item["new_version"]
+        )
+        if active:
+            raise ReviewBlocked(
+                f"vulnerability advisory affects {item['name']}@{item['new_version']}: {active}",
+                "advisory_found",
+            )
+        check_publisher(
+            client,
+            item["ecosystem"],
+            names,
+            item["new_version"],
+            item["repository"],
+        )
