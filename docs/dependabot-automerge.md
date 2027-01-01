@@ -392,7 +392,7 @@ A row applies when it names the dependency:
 
 The job holds when the publisher's range, or the range in GitHub's reviewed entry for the same advisory, covers the target. One exception covers a wrongly written range. When the publisher's range includes its own fixed version, the job uses GitHub's range instead. GitHub's entry must be reviewed, not withdrawn, have the same ID, ecosystem and package, and name the same fixed version.
 
-It reads limits joined by commas or `and` as all, and `or` alternatives or a comma list of complete versions as any. It can't read anything else, so it holds. `REVIEWED_READINGS` in `scripts/dependency_advisories.py` holds the one range a person read for it. Each reading is tied to the publisher's exact text, so an edit ends it.
+It reads limits joined by commas or `and` as all, and `or` alternatives or a comma list of complete versions as any. An upper bound with `<=` needs a complete version, because `<= 1.2` can mean every 1.2.x. It can't read anything else, so it holds. `REVIEWED_READINGS` in `scripts/dependency_advisories.py` holds the one range a person read for it. Each reading is tied to the publisher's exact text, so an edit ends it.
 
 A failed read, a full page of 100 advisories or a malformed advisory also holds. The job runs both lookups in every review, before a cached verdict can approve. It runs them again just before it approves and just before it merges. An advisory that appears in between leaves the job's earlier approval on the PR, but the job doesn't merge.
 

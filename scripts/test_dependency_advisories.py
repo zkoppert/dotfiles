@@ -135,6 +135,22 @@ class WrongRangeTests(unittest.TestCase):
         ] = ">= 0.12.0, < 3.0.0"
         self.assertHeld(client, "advisory_found")
 
+    def test_a_range_that_stops_at_its_post_release_fix_is_not_wrong(self):
+        client = Answers()
+        # Other harden-runner advisories cover this target and would mask the result.
+        advisory = client.published(HARDEN, self.GHSA)
+        client.data[listing(HARDEN)] = [advisory]
+        row = advisory["vulnerabilities"][0]
+        row.update(
+            vulnerable_version_range="< 2.12.0.post1", patched_versions="2.12.0.post1"
+        )
+        reviewed = client.global_entry(self.GHSA)["vulnerabilities"][0]
+        reviewed.update(
+            vulnerable_version_range="< 2.12.0", first_patched_version="2.12.0.post1"
+        )
+        with self.assertRaises(ReviewBlocked):
+            check(client, HARDEN, "v2.12.0")
+
     def test_a_failed_or_incomplete_read_holds(self):
         for failing in (listing(HARDEN), f"/advisories?ghsa_id={self.GHSA}"):
             with self.subTest(failing):
@@ -215,6 +231,7 @@ class RangeTests(unittest.TestCase):
             "all versions",
             "< 2.0.0-rc.1",
             "2.15",
+            "<= 1.2",
             "1.0.0 and 1.1.0",
             "< 2.0.0, 1.0.0",
             "< 1.0.0 or",

@@ -39,6 +39,9 @@ def _within(text: str, version: str) -> bool | None:
             LIMIT.fullmatch(term)
             for term in re.split(r"\s*,\s*|\s+and\s+", alternative)
         ]
+        # "<= 1.2" means every 1.2.x to npm, so a short upper bound is unreadable.
+        if any(m and m[1] == "<=" and not EXACT.fullmatch(m[2]) for m in limits):
+            return None
         exact = [EXACT.fullmatch(term) for term in re.split(r"\s*,\s*", alternative)]
         target = _key(version)
         if all(limits):
@@ -210,7 +213,9 @@ def _check_row(
     # reviewed range for the same package and the same fix stand in for it.
     replaced = (
         bool(re.fullmatch(VERSION, patched))
-        and covers(text, patched) is True
+        # Literal: the post-release fallback in covers() would call the fix affected.
+        and isinstance(text, str)
+        and _within(text, patched) is True
         and any(
             str(other.get("first_patched_version") or "").removeprefix("v")
             == patched.removeprefix("v")
