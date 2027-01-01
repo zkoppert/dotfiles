@@ -24,6 +24,7 @@ from urllib.parse import quote, urlparse
 from urllib.request import urlopen
 
 import dependency_actions
+import dependency_advisories
 import dependency_sources
 from dependency_context import (
     ConfigurationTooLarge,
@@ -609,29 +610,8 @@ def collect(
             names.update(
                 new["name"] + "/" + path for path in new.get("action_paths", []) if path
             )
-        advisories = []
-        for name in sorted(names):
-            query = quote(f"{name}@{new['version'].removeprefix('v')}", safe="")
-            for kind in ("reviewed", "malware", "unreviewed"):
-                try:
-                    batch = evidence_client.request(
-                        "GET",
-                        f"/advisories?type={kind}&ecosystem={new['ecosystem']}&affects={query}&per_page=100",
-                    )
-                except ReviewBlocked:
-                    raise
-                except Exception as exc:
-                    raise ReviewBlocked(
-                        f"target advisory lookup failed: {exc}", "advisory_unavailable"
-                    ) from exc
-                if not isinstance(batch, list) or len(batch) >= 100:
-                    raise ReviewBlocked(
-                        "advisory results are incomplete or too large",
-                        "advisory_unavailable",
-                    )
-                advisories.extend(batch)
-        active = sorted(
-            {item["ghsa_id"] for item in advisories if not item.get("withdrawn_at")}
+        active = dependency_advisories.global_advisories(
+            evidence_client, new["ecosystem"], names, new["version"]
         )
         if active or new.get("vulnerabilities"):
             raise ReviewBlocked(
@@ -648,6 +628,9 @@ def collect(
                 raise ReviewBlocked(f"PyPI upstream source changed: {new['name']}")
             typeshed = before is not None and after is not None
         upstream = source_repo(source)
+        dependency_advisories.check_publisher(
+            evidence_client, new["ecosystem"], names, new["version"], upstream
+        )
         before = before or resolve_tag(evidence_client, upstream, old["version"])
         after = after or resolve_tag(evidence_client, upstream, new["version"])
         if any(
