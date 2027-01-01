@@ -31,6 +31,14 @@ Human comments and reviews, including the operator's manual feedback, stop autom
 Only recognized machine-generated activity is exempt.
 Don't resolve human feedback or bypass branch protection.
 
+## Ask Copilot for reviews
+
+The optional `copilot_review` setting makes the job ask Copilot once for each Dependabot commit.
+A request isn't an approval. Don't treat a Copilot review as a required approval.
+Don't request a review by hand for an update that already has one pending.
+The [guide](../../../docs/dependabot-automerge.md#request-copilot-reviews) describes the wait, comment holds, and refusals.
+Don't add or change the setting without approval, because each review costs money.
+
 ## Report the result
 
 Read the printed JSON and diagnostic output.
