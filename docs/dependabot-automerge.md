@@ -131,6 +131,7 @@ The reviewer uses temporary configuration directories and an explicit environmen
 Missing source links, new or removed packages, unresolved tags, divergent histories, incomplete patches, and oversized changes require manual review.
 Every consumer file must have matching dependency evidence. Mixed or partially mapped updates require manual review.
 Exact dependency replacements in `pyproject.toml` can use the adjacent `uv.lock` graph entries.
+A `package.json` edit can use the adjacent `package-lock.json` under the [npm match rule](#npm-manifest-edits).
 Commit-pinned Actions use immutable workflow text and real step locations, including Action subdirectories.
 The collector reconstructs the new workflow from permitted reference edits; other workflow changes still require manual review.
 Version comments are verified tag hints. References without comments need a unique stable version from bounded canonical-repository tag lookup.
@@ -437,6 +438,23 @@ A Treehouse lease that can't be returned stays as `leftover` too. Later scans re
 6. With repair enabled, a dry run reports eligible PRs as `repair.eligible`. It doesn't call models, create Codespaces, write to GitHub, or spend attempts.
 7. After approval, set `repair.enabled: true` for one repository.
 8. Set `repair.enabled: false` to roll back. Repaired heads then hold for manual review.
+
+## npm manifest edits
+The graph names only the lock file for most npm updates, so the job checks the `package.json` edit against it.
+It reads both files at the consumer's merge base and evaluated head, and it accepts the edit only when all of these are true:
+
+- The graph changes one npm package, from one old version to one new version.
+- Every changed line in `package.json` replaces only that version. The range operator (none, `^` or `~`) doesn't change.
+- The edit is in `dependencies`, `devDependencies`, `optionalDependencies` or `peerDependencies`, and the lock's root entry carries the same ranges.
+- The lock uses `lockfileVersion` 3. The `node_modules/<name>` entry moves from the old version to the new one.
+- The entry's tarball address keeps the same registry, and it names that package and version.
+- The entry has a `sha512` integrity value at both commits, and the value changes.
+- Every other field in both files is the same, in the same order.
+
+Anything else holds the update. Examples are a second changed package, a duplicate key, an alias, a git source, a rename or an unreadable file.
+So does a new version that changes its own `engines`, `bin` or dependencies in the lock.
+The rule doesn't compare the integrity value with the registry. `npm ci` checks the downloaded tarball against it.
+An accepted edit still needs the advisory checks, the tool-free review and the 100 KB limit.
 
 ## Advisories from the source repository
 The job holds an update when the source repository publishes an advisory that covers the target version, even when GitHub's database has no entry. It does this for Actions, Python and npm updates. Docker digest refreshes have no source lookup.

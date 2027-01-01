@@ -365,6 +365,140 @@ def companion_manifests(pairs, consumer):
     return covered
 
 
+NPM_SECTIONS = (
+    "dependencies",
+    "devDependencies",
+    "optionalDependencies",
+    "peerDependencies",
+)
+NPM_INTEGRITY = re.compile(r"sha512-[A-Za-z0-9+/]{86}==")
+
+
+def strict_json(text: str) -> Any:
+    def reject_duplicates(pairs):
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return value
+
+    return json.loads(text, object_pairs_hook=reject_duplicates)
+
+
+def npm_registry(entry: dict[str, Any], name: str, version: str) -> str | None:
+    """Return the registry address a lock entry names, if its tarball matches."""
+    base = name.rpartition("/")[2]
+    match = re.fullmatch(
+        rf"(https://[^\s?#@]+/){re.escape(name)}/-/{re.escape(base)}-"
+        rf"{re.escape(version)}\.tgz",
+        str(entry.get("resolved")),
+    )
+    return match[1] if match else None
+
+
+def expected_npm_files(
+    manifest: dict[str, Any],
+    lock: dict[str, Any],
+    head_lock: dict[str, Any],
+    name: str,
+    old: str,
+    new: str,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Rewrite the base files as a clean bump would, or None if they can't be one.
+
+    The head files must then equal the result exactly.
+    """
+    manifest, lock = copy.deepcopy(manifest), copy.deepcopy(lock)
+    if lock.get("lockfileVersion") != 3:
+        return None
+    location = "node_modules/" + name
+    entry = lock["packages"][location]
+    target = head_lock["packages"][location]
+    # npm records a "name" only on an entry that stands in for another package.
+    if "name" in entry or entry["version"] != old or target["version"] != new:
+        return None
+    registry = npm_registry(entry, name, old)
+    integrity = entry["integrity"], target["integrity"]
+    if (
+        registry is None
+        or npm_registry(target, name, new) != registry
+        or integrity[0] == integrity[1]
+        or not all(NPM_INTEGRITY.fullmatch(value) for value in integrity)
+    ):
+        return None
+    for field in ("version", "resolved", "integrity"):
+        entry[field] = target[field]
+    changed = False
+    for section in NPM_SECTIONS:
+        value = manifest.get(section, {}).get(name)
+        operator = value.removesuffix(old) if isinstance(value, str) else None
+        if operator not in {"", "^", "~"} or value != operator + old:
+            continue
+        root = lock["packages"][""][section]
+        if root[name] != value:
+            return None
+        manifest[section][name] = root[name] = operator + new
+        changed = True
+    return (manifest, lock) if changed else None
+
+
+def npm_lines_replace(patch: str, name: str, old: str, new: str) -> bool:
+    """Report whether every changed line only swaps the exact version of name."""
+    removed, added = (
+        [line[1:] for line in patch.split("\n") if line.startswith(marker)]
+        for marker in ("-", "+")
+    )
+    if not removed or len(removed) != len(added):
+        return False
+    for lines in zip(removed, added):
+        before, after = (
+            re.fullmatch(
+                rf'(\s*"{re.escape(name)}": "[\^~]?){re.escape(version)}(",?)', line
+            )
+            for line, version in zip(lines, (old, new))
+        )
+        if not before or not after or before.groups() != after.groups():
+            return False
+    return True
+
+
+def npm_manifests(client, repo, base, head, pairs, consumer) -> set[str]:
+    """Return the package.json edits that their lock file and the graph explain fully."""
+    covered = set()
+    updates = {(new["name"], old["version"], new["version"]) for old, new in pairs}
+    if len(updates) != 1 or any(new["ecosystem"] != "npm" for _, new in pairs):
+        return covered
+    ((name, old, new),) = updates
+    manifests = {entry["manifest"] for _, entry in pairs}
+    for patch in consumer:
+        path = Path(patch["path"])
+        lockfile = str(path.with_name("package-lock.json"))
+        if (
+            path.name != "package.json"
+            or patch["previous_path"]
+            or lockfile not in manifests
+            or manifests - {lockfile, str(path)}
+            or not npm_lines_replace(patch["patch"], name, old, new)
+        ):
+            continue
+        texts = [
+            dependency_sources.read_text(client, repo, commit, file)
+            for file in (str(path), lockfile)
+            for commit in (base, head)
+        ]
+        if None in texts:
+            continue
+        try:
+            manifest, head_manifest, lock, head_lock = map(strict_json, texts)
+            expected = expected_npm_files(manifest, lock, head_lock, name, old, new)
+        # A file of the wrong shape can't prove anything, so it stays uncovered.
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            continue
+        # Comparing serialized text also tells 1 from true and catches a reorder.
+        if expected and json.dumps(expected) == json.dumps([head_manifest, head_lock]):
+            covered.add(patch["path"])
+    return covered
+
+
 def resolve_tag(client: Any, repo: str, version: str) -> str:
     # Matching refs avoids treating permission or network failures as a missing tag.
     candidates = {version, version.removeprefix("v"), "v" + version.removeprefix("v")}
@@ -586,11 +720,17 @@ def collect(
             checked_patches(comparison["files"], pr["changed_files"]),
         )
         pairs, action_manifests = dependency_pairs(changes), set()
-    manifests = (
-        {new["manifest"] for _, new in pairs}
-        | action_manifests
-        | companion_manifests(pairs, consumer)
-    )
+    manifests = {new["manifest"] for _, new in pairs}
+    # A graph row must not let a package.json edit skip the check against its lock.
+    manifests -= {
+        str(Path(new["manifest"]).with_name("package.json"))
+        for _, new in pairs
+        if new["ecosystem"] == "npm"
+        and Path(new["manifest"]).name == "package-lock.json"
+    }
+    manifests |= action_manifests | companion_manifests(pairs, consumer)
+    if not actions:
+        manifests |= npm_manifests(client, repo, consumer_base, head, pairs, consumer)
     uncovered = {
         path
         for patch in consumer
