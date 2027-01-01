@@ -1,0 +1,370 @@
+{
+ "/repos/github/codeql-action/security-advisories?state=published&per_page=100": [
+  {
+   "ghsa_id": "GHSA-r4rr-x8p7-qv2x",
+   "published_at": "2026-12-14T18:09:37Z",
+   "withdrawn_at": null,
+   "vulnerabilities": [
+    {
+     "package": {
+      "ecosystem": "actions",
+      "name": "github/codeql-action"
+     },
+     "vulnerable_version_range": ">= 4.0.0 and < 4.39.7",
+     "patched_versions": "4.39.7"
+    },
+    {
+     "package": {
+      "ecosystem": "actions",
+      "name": "github/codeql-action"
+     },
+     "vulnerable_version_range": "< 3.39.7",
+     "patched_versions": "3.39.7"
+    }
+   ]
+  },
+  {
+   "ghsa_id": "GHSA-vqf5-2xx6-9wfm",
+   "published_at": "2025-01-24T15:55:51Z",
+   "withdrawn_at": null,
+   "vulnerabilities": [
+    {
+     "package": {
+      "ecosystem": "actions",
+      "name": "github/codeql-action"
+     },
+     "vulnerable_version_range": ">= 3.26.11 and <= 3.28.2, or >= 2.26.11 and < 3",
+     "patched_versions": "3.28.3"
+    },
+    {
+     "package": {
+      "ecosystem": "",
+      "name": "CodeQL CLI"
+     },
+     "vulnerable_version_range": ">= 2.9.2",
+     "patched_versions": "2.20.3"
+    }
+   ]
+  },
+  {
+   "ghsa_id": "GHSA-g36v-2xff-pv5m",
+   "published_at": "2021-05-25T16:48:59Z",
+   "withdrawn_at": null,
+   "vulnerabilities": [
+    {
+     "package": {
+      "ecosystem": "codeql runner",
+      "name": "CodeQL runner"
+     },
+     "vulnerable_version_range": "< codeql-bundle-20210304",
+     "patched_versions": "codeql-bundle-20210304"
+    }
+   ]
+  }
+ ],
+ "/repos/step-security/harden-runner/security-advisories?state=published&per_page=100": [
+  {
+   "ghsa_id": "GHSA-46g3-37rh-v698",
+   "published_at": "2026-03-16T07:24:11Z",
+   "withdrawn_at": null,
+   "vulnerabilities": [
+    {
+     "package": {
+      "ecosystem": "actions",
+      "name": "step-security/harden-runner"
+     },
+     "vulnerable_version_range": "2.15.1",
+     "patched_versions": "2.16.0"
+    }
+   ]
+  },
+  {
+   "ghsa_id": "GHSA-cpmj-h4f6-r6pq",
+   "published_at": "2026-02-07T01:30:13Z",
+   "withdrawn_at": null,
+   "vulnerabilities": [
+    {
+     "package": {
+      "ecosystem": "actions",
+      "name": "step-security/harden-runner"
+     },
+     "vulnerable_version_range": "< v2.14.2",
+     "patched_versions": "v2.14.2"
+    }
+   ]
+  },
+  {
+   "ghsa_id": "GHSA-g699-3x6g-wm3g",
+   "published_at": "2026-03-16T07:24:28Z",
+   "withdrawn_at": null,
+   "vulnerabilities": [
+    {
+     "package": {
+      "ecosystem": "actions",
+      "name": "step-security/harden-runner"
+     },
+     "vulnerable_version_range": "2.15.1",
+     "patched_versions": "2.16.0"
+    }
+   ]
+  },
+  {
+   "ghsa_id": "GHSA-mxr3-8whj-j74r",
+   "published_at": "2025-04-21T19:07:20Z",
+   "withdrawn_at": null,
+   "vulnerabilities": [
+    {
+     "package": {
+      "ecosystem": "actions",
+      "name": "https://github.com/step-security/harden-runner"
+     },
+     "vulnerable_version_range": "> 0.12.0",
+     "patched_versions": "v2.12.0"
+    }
+   ]
+  },
+  {
+   "ghsa_id": "GHSA-g85v-wf27-67xc",
+   "published_at": "2024-11-18T20:57:15Z",
+   "withdrawn_at": null,
+   "vulnerabilities": [
+    {
+     "package": {
+      "ecosystem": "actions",
+      "name": "step-security/harden-runner"
+     },
+     "vulnerable_version_range": "< v2.10.2",
+     "patched_versions": "v2.10.2"
+    }
+   ]
+  }
+ ],
+ "/repos/psf/black/security-advisories?state=published&per_page=100": [
+  {
+   "ghsa_id": "GHSA-cg8m-r9f2-5wm2",
+   "published_at": "2026-10-10T04:13:03Z",
+   "withdrawn_at": null,
+   "vulnerabilities": [
+    {
+     "package": {
+      "ecosystem": "pip",
+      "name": "black"
+     },
+     "vulnerable_version_range": "26.9.0, 26.10.0",
+     "patched_versions": "26.10.1"
+    }
+   ]
+  },
+  {
+   "ghsa_id": "GHSA-3936-cmfr-pm3m",
+   "published_at": "2026-03-12T03:42:16Z",
+   "withdrawn_at": null,
+   "vulnerabilities": [
+    {
+     "package": {
+      "ecosystem": "pip",
+      "name": "psf/black"
+     },
+     "vulnerable_version_range": "<26.3.1",
+     "patched_versions": "26.3.1"
+    }
+   ]
+  },
+  {
+   "ghsa_id": "GHSA-v53h-f6m7-xcgm",
+   "published_at": "2026-03-06T17:42:11Z",
+   "withdrawn_at": null,
+   "vulnerabilities": [
+    {
+     "package": {
+      "ecosystem": "actions",
+      "name": "psf/black"
+     },
+     "vulnerable_version_range": "< 26.3.0",
+     "patched_versions": "26.3.0"
+    }
+   ]
+  }
+ ],
+ "/repos/prettier/prettier/security-advisories?state=published&per_page=100": [
+  {
+   "ghsa_id": "GHSA-4cm8-f57v-mqm6",
+   "published_at": "2026-10-11T01:01:55Z",
+   "withdrawn_at": null,
+   "vulnerabilities": [
+    {
+     "package": {
+      "ecosystem": "npm",
+      "name": "prettier"
+     },
+     "vulnerable_version_range": ">=3.9.0, <=3.9.9; 3.9.9 tested",
+     "patched_versions": "3.9.10"
+    }
+   ]
+  }
+ ],
+ "/advisories?ghsa_id=GHSA-r4rr-x8p7-qv2x": [],
+ "/advisories?ghsa_id=GHSA-vqf5-2xx6-9wfm": [
+  {
+   "ghsa_id": "GHSA-vqf5-2xx6-9wfm",
+   "type": "reviewed",
+   "withdrawn_at": null,
+   "vulnerabilities": [
+    {
+     "package": {
+      "ecosystem": "actions",
+      "name": "github/codeql-action"
+     },
+     "vulnerable_version_range": ">= 3.26.11, <= 3.28.2",
+     "first_patched_version": "3.28.3"
+    },
+    {
+     "package": {
+      "ecosystem": "actions",
+      "name": "github/codeql-action"
+     },
+     "vulnerable_version_range": ">= 2.26.11, < 3.0.0",
+     "first_patched_version": null
+    }
+   ]
+  }
+ ],
+ "/advisories?ghsa_id=GHSA-g36v-2xff-pv5m": [],
+ "/advisories?ghsa_id=GHSA-46g3-37rh-v698": [
+  {
+   "ghsa_id": "GHSA-46g3-37rh-v698",
+   "type": "reviewed",
+   "withdrawn_at": null,
+   "vulnerabilities": [
+    {
+     "package": {
+      "ecosystem": "actions",
+      "name": "step-security/harden-runner"
+     },
+     "vulnerable_version_range": "<= 2.15.1",
+     "first_patched_version": "2.16.0"
+    }
+   ]
+  }
+ ],
+ "/advisories?ghsa_id=GHSA-cpmj-h4f6-r6pq": [
+  {
+   "ghsa_id": "GHSA-cpmj-h4f6-r6pq",
+   "type": "reviewed",
+   "withdrawn_at": null,
+   "vulnerabilities": [
+    {
+     "package": {
+      "ecosystem": "actions",
+      "name": "step-security/harden-runner"
+     },
+     "vulnerable_version_range": "< 2.14.2",
+     "first_patched_version": "2.14.2"
+    }
+   ]
+  }
+ ],
+ "/advisories?ghsa_id=GHSA-g699-3x6g-wm3g": [
+  {
+   "ghsa_id": "GHSA-g699-3x6g-wm3g",
+   "type": "reviewed",
+   "withdrawn_at": null,
+   "vulnerabilities": [
+    {
+     "package": {
+      "ecosystem": "actions",
+      "name": "step-security/harden-runner"
+     },
+     "vulnerable_version_range": "<= 2.15.1",
+     "first_patched_version": "2.16.0"
+    }
+   ]
+  }
+ ],
+ "/advisories?ghsa_id=GHSA-mxr3-8whj-j74r": [
+  {
+   "ghsa_id": "GHSA-mxr3-8whj-j74r",
+   "type": "reviewed",
+   "withdrawn_at": null,
+   "vulnerabilities": [
+    {
+     "package": {
+      "ecosystem": "actions",
+      "name": "step-security/harden-runner"
+     },
+     "vulnerable_version_range": ">= 0.12.0, < 2.12.0",
+     "first_patched_version": "2.12.0"
+    }
+   ]
+  }
+ ],
+ "/advisories?ghsa_id=GHSA-g85v-wf27-67xc": [
+  {
+   "ghsa_id": "GHSA-g85v-wf27-67xc",
+   "type": "reviewed",
+   "withdrawn_at": null,
+   "vulnerabilities": [
+    {
+     "package": {
+      "ecosystem": "actions",
+      "name": "step-security/harden-runner"
+     },
+     "vulnerable_version_range": "< 2.10.2",
+     "first_patched_version": "2.10.2"
+    }
+   ]
+  }
+ ],
+ "/advisories?ghsa_id=GHSA-cg8m-r9f2-5wm2": [
+  {
+   "ghsa_id": "GHSA-cg8m-r9f2-5wm2",
+   "type": "reviewed",
+   "withdrawn_at": null,
+   "vulnerabilities": [
+    {
+     "package": {
+      "ecosystem": "pip",
+      "name": "black"
+     },
+     "vulnerable_version_range": "< 26.10.1",
+     "first_patched_version": "26.10.1"
+    }
+   ]
+  }
+ ],
+ "/advisories?ghsa_id=GHSA-3936-cmfr-pm3m": [
+  {
+   "ghsa_id": "GHSA-3936-cmfr-pm3m",
+   "type": "reviewed",
+   "withdrawn_at": null,
+   "vulnerabilities": [
+    {
+     "package": {
+      "ecosystem": "pip",
+      "name": "black"
+     },
+     "vulnerable_version_range": ">= 24.1.1, < 26.3.1",
+     "first_patched_version": "26.3.1"
+    }
+   ]
+  }
+ ],
+ "/advisories?ghsa_id=GHSA-v53h-f6m7-xcgm": [
+  {
+   "ghsa_id": "GHSA-v53h-f6m7-xcgm",
+   "type": "reviewed",
+   "withdrawn_at": null,
+   "vulnerabilities": [
+    {
+     "package": {
+      "ecosystem": "actions",
+      "name": "psf/black"
+     },
+     "vulnerable_version_range": "< 26.3.0",
+     "first_patched_version": "26.3.0"
+    }
+   ]
+  }
+ ],
+ "/advisories?ghsa_id=GHSA-4cm8-f57v-mqm6": []
+}

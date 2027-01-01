@@ -83,6 +83,7 @@ class EvidenceAPI:
         self.advisories = []
         self.advisories_by_type = {}
         self.advisory_paths = []
+        self.publisher_advisories = []
         self.files = [{**copy.deepcopy(PATCH), "filename": "uv.lock"}]
         self.comparison = {
             "status": "ahead",
@@ -151,8 +152,12 @@ class EvidenceAPI:
                 "files": copy.deepcopy(self.files),
                 "merge_base": self.consumer_base,
             }
+        if path.startswith("/advisories?ghsa_id="):
+            return []
         if path.startswith("/advisories?"):
             return self.pages(path)
+        if PUBLISHER_LIST.fullmatch(path):
+            return copy.deepcopy(self.publisher_advisories)
         if "/dependency-graph/compare/" in path:
             return copy.deepcopy(self.changes)
         if "/matching-refs/" in path:
@@ -173,6 +178,26 @@ class EvidenceAPI:
         if "/compare/" in path:
             return copy.deepcopy(self.comparison)
         raise AssertionError(path)
+
+
+PUBLISHER_LIST = re.compile(
+    r"/repos/([^/]+/[^/]+)/security-advisories\?state=published&per_page=100"
+)
+
+
+def publisher_advisory(ecosystem, name, affected, patched):
+    """One published advisory in the shape GitHub's repository route returns."""
+    return {
+        "ghsa_id": "GHSA-test-test-test",
+        "withdrawn_at": None,
+        "vulnerabilities": [
+            {
+                "package": {"ecosystem": ecosystem, "name": name},
+                "vulnerable_version_range": affected,
+                "patched_versions": patched,
+            }
+        ],
+    }
 
 
 def reviewer_result(*args, **kwargs):
@@ -902,6 +927,14 @@ class EvidenceTests(unittest.TestCase):
             },
         )
 
+    def test_publisher_advisory_holds_without_a_database_entry(self):
+        self.api.publisher_advisories = [
+            publisher_advisory("pip", "requests", "< 2.33.0", "2.33.0")
+        ]
+        with self.assertRaises(security.ReviewBlocked) as raised:
+            security.collect(self.api, "example/repo", PR)
+        self.assertEqual("advisory_found", raised.exception.code)
+
     def test_full_advisory_page_is_held_instead_of_assuming_no_later_matches(self):
         self.api.advisories = [
             {"ghsa_id": "GHSA-withdrawn", "withdrawn_at": "2026-01-01"}
@@ -1140,6 +1173,7 @@ class ActionCollectionTests(unittest.TestCase):
             self.gits[repo] = GitAPI(directory.name)
         self.requests = []
         self.advisories = {}
+        self.publisher_advisories = {}
         self.graph = []
         self.drop_upstream_rows = set()
 
@@ -1244,8 +1278,13 @@ class ActionCollectionTests(unittest.TestCase):
             == f"/repos/{CONSUMER}/dependency-graph/compare/{self.consumer_base}...{self.consumer_head}"
         ):
             return copy.deepcopy(self.graph)
+        publisher = PUBLISHER_LIST.fullmatch(path)
+        if publisher:
+            return copy.deepcopy(self.publisher_advisories.get(publisher[1], []))
         if parsed.path == "/advisories":
             query = parse_qs(parsed.query)
+            if "ghsa_id" in query:
+                return []
             return copy.deepcopy(
                 self.advisories.get((query["type"][0], query["affects"][0]), [])
             )
@@ -1313,6 +1352,14 @@ class ActionCollectionTests(unittest.TestCase):
         if message:
             self.assertIn(message, str(raised.exception))
         self.assertEqual([], reviewer)
+
+    def test_the_action_publishers_own_advisory_holds_before_the_reviewer(self):
+        self.build({WORKFLOW: ROOT_STEP})
+        self.graph = self.graph_pair(WORKFLOW)
+        self.publisher_advisories[UPSTREAM] = [
+            publisher_advisory("actions", UPSTREAM, ">= 1.0.0, < 1.0.2", "1.0.2")
+        ]
+        self.assertHeldBeforeReviewer("advisory_found", "GHSA-test-test-test")
 
     def test_stable_tag_action_updates_keep_the_existing_collection_path(self):
         self.build({WORKFLOW: ROOT_STEP.replace("@{sha}", "@{version}")})
