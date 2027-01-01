@@ -52,6 +52,7 @@ The first page supplies the file inventory. Reaching GitHub's 300-file limit req
 Consumer patches also come from an immutable base/head comparison, not the live PR-files endpoint.
 Immutable Git trees supply file modes. Mode changes, symlinks, submodules, and incomplete tree data require manual review.
 It checks reviewed, unreviewed, and malware advisories for each target version, independently of CI.
+[GitHub's advisory database](https://github.com/advisories) can lag behind the publisher, so it also reads the [published advisories](https://docs.github.com/en/rest/security-advisories/repository-advisories) of the dependency's source repository. See [Advisories from the source repository](#advisories-from-the-source-repository).
 A tool-free Copilot reviewer examines the consuming PR patches and upstream code patches before approval.
 It also receives selected consumer configuration, workflow files, and CI results for the evaluated revision.
 The collector verifies each configuration file against its immutable Git blob identity.
@@ -381,6 +382,22 @@ A Treehouse lease that can't be returned stays as `leftover` too. Later scans re
 7. After approval, set `repair.enabled: true` for one repository.
 8. Set `repair.enabled: false` to roll back. Repaired heads then hold for manual review.
 
+## Advisories from the source repository
+The job holds an update when the source repository publishes an advisory that covers the target version, even when GitHub's database has no entry. It does this for Actions, Python and npm updates. Docker digest refreshes have no source lookup.
+
+A row applies when it names the dependency:
+
+- **Actions:** the Action's repository, or a path inside it. The URL form `https://github.com/owner/name` counts as `owner/name`. The short repository name counts when the ecosystem is `actions`, `other` or empty.
+- **Python and npm:** the package name or source repository name, with the matching, `other` or empty ecosystem.
+
+The job holds when the publisher's range, or the range in GitHub's reviewed entry for the same advisory, covers the target. One exception covers a wrongly written range. When the publisher's range includes its own fixed version, the job uses GitHub's range instead. GitHub's entry must be reviewed, not withdrawn, have the same ID, ecosystem and package, and name the same fixed version.
+
+It reads limits joined by commas or `and` as all, and `or` alternatives or a comma list of complete versions as any. It can't read anything else, so it holds. `REVIEWED_READINGS` in `scripts/dependency_advisories.py` holds the one range a person read for it. Each reading is tied to the publisher's exact text, so an edit ends it.
+
+A failed read, a full page of 100 advisories or a malformed advisory also holds. The job runs both lookups in every review, before a cached verdict can approve. It runs them again just before it approves and just before it merges. An advisory that appears in between leaves the job's earlier approval on the PR, but the job doesn't merge.
+
+An Action's advisory that another repository publishes isn't found.
+
 ## Recover failed lookups
 A failed API command or timeout gets up to three attempts for `GET` requests only.
 The adapter waits one second before the second attempt and two seconds before the third.
@@ -512,7 +529,7 @@ It then prints job merges, but not pull request states, contents or the second r
 Some limits apply:
 - The script can't tell which updates rules on `main` would clear before you install them.
 - "Repeats upstream changes" means a person merged every change elsewhere at least one hour earlier. The script doesn't read reviews.
-- The advisory check reads GitHub's global advisory database, not each source repository's advisories.
+- The script's own advisory check reads GitHub's global advisory database, not each source repository's advisories, unlike the job.
 - A release counts only when a later installation record, or today's route, shows that the switch held.
 - If a branch changed its contents after the job's last decision, the contents print as missing.
 - It reads each update from its merge base to its head. Nested pins inside a reusable workflow aren't expanded.
@@ -569,6 +586,7 @@ A changed decision doesn't change the exit status, because a rule change is expe
 - a merge without complete, green CI on the recorded head, read from the raw check runs and statuses in the file
 
 To test a rule change, replay the same recording with and without it. Check that every other hold keeps its reason.
+A change that adds a read, such as a new advisory lookup, needs a new recording.
 
 ## Preview and activate
 Run `bin/triage-dependabot --prepare-runtime`, then `bin/triage-dependabot --dry-run` from the reviewed checkout.
