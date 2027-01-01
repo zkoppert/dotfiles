@@ -118,8 +118,13 @@ def validate_hunks(patch: str) -> None:
 
 
 def checked_patches(
-    files: list[dict[str, Any]], expected: int | None = None
-) -> list[dict[str, str]]:
+    files: list[dict[str, Any]], expected: int | None = None, renames: bool = False
+) -> list[dict[str, Any]]:
+    """Return every file's complete patch.
+
+    With renames, a renamed file without a patch passes, marked for checked_modes
+    to prove that its content didn't change.
+    """
     if len(files) >= 300:
         raise ReviewBlocked(
             "file comparison reaches the API inventory limit", "large_review_required"
@@ -131,6 +136,22 @@ def checked_patches(
     patches = []
     for item in files:
         patch = item.get("patch")
+        if (
+            renames
+            and not patch
+            and item.get("status") == "renamed"
+            and item.get("previous_filename")
+            and item["additions"] == item["deletions"] == 0
+        ):
+            patches.append(
+                {
+                    "path": item["filename"],
+                    "previous_path": item["previous_filename"],
+                    "patch": "",
+                    "unchanged_rename": True,
+                }
+            )
+            continue
         if not isinstance(patch, str) or not patch:
             raise ReviewBlocked(
                 f"patch unavailable: {item['filename']}", "source_unavailable"
@@ -365,6 +386,140 @@ def companion_manifests(pairs, consumer):
     return covered
 
 
+NPM_SECTIONS = (
+    "dependencies",
+    "devDependencies",
+    "optionalDependencies",
+    "peerDependencies",
+)
+NPM_INTEGRITY = re.compile(r"sha512-[A-Za-z0-9+/]{86}==")
+
+
+def strict_json(text: str) -> Any:
+    def reject_duplicates(pairs):
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return value
+
+    return json.loads(text, object_pairs_hook=reject_duplicates)
+
+
+def npm_registry(entry: dict[str, Any], name: str, version: str) -> str | None:
+    """Return the registry address a lock entry names, if its tarball matches."""
+    base = name.rpartition("/")[2]
+    match = re.fullmatch(
+        rf"(https://[^\s?#@]+/){re.escape(name)}/-/{re.escape(base)}-"
+        rf"{re.escape(version)}\.tgz",
+        str(entry.get("resolved")),
+    )
+    return match[1] if match else None
+
+
+def expected_npm_files(
+    manifest: dict[str, Any],
+    lock: dict[str, Any],
+    head_lock: dict[str, Any],
+    name: str,
+    old: str,
+    new: str,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Rewrite the base files as a clean bump would, or None if they can't be one.
+
+    The head files must then equal the result exactly.
+    """
+    manifest, lock = copy.deepcopy(manifest), copy.deepcopy(lock)
+    if lock.get("lockfileVersion") != 3:
+        return None
+    location = "node_modules/" + name
+    entry = lock["packages"][location]
+    target = head_lock["packages"][location]
+    # npm records a "name" only on an entry that stands in for another package.
+    if "name" in entry or entry["version"] != old or target["version"] != new:
+        return None
+    registry = npm_registry(entry, name, old)
+    integrity = entry["integrity"], target["integrity"]
+    if (
+        registry is None
+        or npm_registry(target, name, new) != registry
+        or integrity[0] == integrity[1]
+        or not all(NPM_INTEGRITY.fullmatch(value) for value in integrity)
+    ):
+        return None
+    for field in ("version", "resolved", "integrity"):
+        entry[field] = target[field]
+    changed = False
+    for section in NPM_SECTIONS:
+        value = manifest.get(section, {}).get(name)
+        operator = value.removesuffix(old) if isinstance(value, str) else None
+        if operator not in {"", "^", "~"} or value != operator + old:
+            continue
+        root = lock["packages"][""][section]
+        if root[name] != value:
+            return None
+        manifest[section][name] = root[name] = operator + new
+        changed = True
+    return (manifest, lock) if changed else None
+
+
+def npm_lines_replace(patch: str, name: str, old: str, new: str) -> bool:
+    """Report whether every changed line only swaps the exact version of name."""
+    removed, added = (
+        [line[1:] for line in patch.split("\n") if line.startswith(marker)]
+        for marker in ("-", "+")
+    )
+    if not removed or len(removed) != len(added):
+        return False
+    for lines in zip(removed, added):
+        before, after = (
+            re.fullmatch(
+                rf'(\s*"{re.escape(name)}": "[\^~]?){re.escape(version)}(",?)', line
+            )
+            for line, version in zip(lines, (old, new))
+        )
+        if not before or not after or before.groups() != after.groups():
+            return False
+    return True
+
+
+def npm_manifests(client, repo, base, head, pairs, consumer) -> set[str]:
+    """Return the package.json edits that their lock file and the graph explain fully."""
+    covered = set()
+    updates = {(new["name"], old["version"], new["version"]) for old, new in pairs}
+    if len(updates) != 1 or any(new["ecosystem"] != "npm" for _, new in pairs):
+        return covered
+    ((name, old, new),) = updates
+    manifests = {entry["manifest"] for _, entry in pairs}
+    for patch in consumer:
+        path = Path(patch["path"])
+        lockfile = str(path.with_name("package-lock.json"))
+        if (
+            path.name != "package.json"
+            or patch["previous_path"]
+            or lockfile not in manifests
+            or manifests - {lockfile, str(path)}
+            or not npm_lines_replace(patch["patch"], name, old, new)
+        ):
+            continue
+        texts = [
+            dependency_sources.read_text(client, repo, commit, file)
+            for file in (str(path), lockfile)
+            for commit in (base, head)
+        ]
+        if None in texts:
+            continue
+        try:
+            manifest, head_manifest, lock, head_lock = map(strict_json, texts)
+            expected = expected_npm_files(manifest, lock, head_lock, name, old, new)
+        # A file of the wrong shape can't prove anything, so it stays uncovered.
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            continue
+        # Comparing serialized text also tells 1 from true and catches a reorder.
+        if expected and json.dumps(expected) == json.dumps([head_manifest, head_lock]):
+            covered.add(patch["path"])
+    return covered
+
+
 def resolve_tag(client: Any, repo: str, version: str) -> str:
     # Matching refs avoids treating permission or network failures as a missing tag.
     candidates = {version, version.removeprefix("v"), "v" + version.removeprefix("v")}
@@ -436,11 +591,11 @@ def upstream_comparison(
 
 
 def checked_modes(
-    client: Any, repo: str, before: str, after: str, patches: list[dict[str, str]]
+    client: Any, repo: str, before: str, after: str, patches: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     trees = {}
 
-    def mode_at(commit, path):
+    def file_at(commit, path):
         tree = commit
         parts = path.split("/")
         for index, part in enumerate(parts):
@@ -458,7 +613,7 @@ def checked_modes(
             if index == len(parts) - 1:
                 if entry["type"] != "blob" or entry["mode"] not in {"100644", "100755"}:
                     raise ReviewBlocked("non-regular files require manual review")
-                return entry["mode"]
+                return entry
             if entry["type"] != "tree":
                 raise ReviewBlocked("non-directory path component")
             tree = entry["sha"]
@@ -466,13 +621,23 @@ def checked_modes(
 
     result = []
     for patch in patches:
-        old = mode_at(before, patch["previous_path"] or patch["path"])
-        new = mode_at(after, patch["path"])
+        old = file_at(before, patch["previous_path"] or patch["path"])
+        new = file_at(after, patch["path"])
         if old is None and new is None:
             raise ReviewBlocked("file is missing from both immutable trees")
-        if old is not None and new is not None and old != new:
+        if old is not None and new is not None and old["mode"] != new["mode"]:
             raise ReviewBlocked("file-mode changes require manual review")
-        result.append({**patch, "old_mode": old, "new_mode": new})
+        # GitHub also omits the patch of a renamed binary file that changed.
+        if patch.get("unchanged_rename") and (
+            old is None or new is None or old["sha"] != new["sha"]
+        ):
+            raise ReviewBlocked(
+                f"renamed file without a patch is not unchanged: {patch['path']}",
+                "source_unavailable",
+            )
+        result.append(
+            {**patch, "old_mode": old and old["mode"], "new_mode": new and new["mode"]}
+        )
     return result
 
 
@@ -586,11 +751,14 @@ def collect(
             checked_patches(comparison["files"], pr["changed_files"]),
         )
         pairs, action_manifests = dependency_pairs(changes), set()
-    manifests = (
-        {new["manifest"] for _, new in pairs}
-        | action_manifests
-        | companion_manifests(pairs, consumer)
-    )
+    manifests = {new["manifest"] for _, new in pairs}
+    # A graph row must not let a package.json edit skip the check against its lock.
+    # A workspace keeps that lock above the member's package.json.
+    if any(Path(path).name == "package-lock.json" for path in manifests):
+        manifests = {path for path in manifests if Path(path).name != "package.json"}
+    manifests |= action_manifests | companion_manifests(pairs, consumer)
+    if not actions:
+        manifests |= npm_manifests(client, repo, consumer_base, head, pairs, consumer)
     uncovered = {
         path
         for patch in consumer
@@ -668,7 +836,7 @@ def collect(
                     upstream,
                     before,
                     after,
-                    checked_patches(comparison["files"]),
+                    checked_patches(comparison["files"], renames=True),
                 )
             )
         dependencies.append(
