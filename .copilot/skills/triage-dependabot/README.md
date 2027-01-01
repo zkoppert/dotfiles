@@ -14,6 +14,13 @@ Missing, invalid, or empty scope stops processing.
 The historical `triage_dependabot.py` module supplies shared parsing helpers and legacy regression tests.
 Its command entrypoint refuses execution, so normal callers cannot bypass the repository-mode policy through the installed legacy command.
 
+## Ask Copilot for reviews
+
+With the optional `copilot_review` setting, the job asks Copilot once for each Dependabot commit in the listed organizations.
+It waits up to two hours for the review before it merges.
+Without the setting, it asks nobody.
+See [Request Copilot reviews](../../../docs/dependabot-automerge.md#request-copilot-reviews).
+
 ## Understand reviewer isolation
 
 The reviewer uses fresh `COPILOT_HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, and `XDG_DATA_HOME` directories.
@@ -42,6 +49,7 @@ gh cfs -- uv run --no-project --python /opt/homebrew/bin/python3 \
   python -m pytest scripts/test_dependabot_automerge.py \
   scripts/test_dependency_review.py scripts/test_dependabot_alerts.py \
   scripts/test_dependabot_api.py scripts/test_dependabot_scope.py \
+  scripts/test_dependabot_copilot.py \
   test_triage_dependabot_wrapper.py .copilot/skills/triage-dependabot/tests.py
 ```
 

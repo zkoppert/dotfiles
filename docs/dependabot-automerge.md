@@ -14,6 +14,7 @@ exclude_repositories: []  # Exclusions override both inclusion lists.
 ```
 
 Missing, invalid, or empty scope stops processing.
+The optional `copilot_review` section asks Copilot to review updates. See [Request Copilot reviews](#request-copilot-reviews).
 
 ## Understand the decisions
 - Stable patch, minor, and major upgrades use the same checks, without a coverage-setting threshold.
@@ -35,6 +36,61 @@ Passing checks cannot prove compatibility that the tests don't cover.
 The runner doesn't close PRs, change release labels, or modify GitHub notifications or the todo repository.
 It edits code only through the optional repair lane below, which is off by default.
 Merge queues and unsupported merge policies remain exceptions; the runner doesn't bypass them.
+
+## Request Copilot reviews
+Add this section to the private configuration to turn the requests on:
+
+```yaml
+copilot_review:
+  organizations: [example-org]  # Ask only for updates in these organizations.
+  effort: balanced              # adaptive, lite, balanced, or max
+```
+
+Without the section, the job asks nobody and reads nothing about Copilot.
+Unknown keys or values stop the run. An installed release from before this setting also stops on it.
+GitHub's `balanced` value is its normal depth. GitHub has no value with the name `standard`.
+GitHub's [published average](https://docs.github.com/en/copilot/concepts/agents/code-review) is about $1.50 for a `balanced` review and $0.25 for a `lite` review.
+GitHub Actions minutes cost extra.
+A request isn't an approval. Copilot's review never counts as a required approval.
+
+### Who gets a request?
+The job asks for each open, non-draft Dependabot PR in a listed organization, inside the scan scope.
+Held updates get a request too.
+No request goes out while a rebase is due or somebody asked Dependabot for one.
+A rebase comment with no new commit after two hours no longer holds the request back.
+Each commit gets one request, whatever the number of scans. A request that a person made counts too.
+A new commit gets one new request.
+Just before the request, the job reads the head again.
+
+| GitHub shows | The job does |
+| --- | --- |
+| A Copilot review of the current commit | Sends nothing |
+| A Copilot request after the last commit, with no later Copilot review | Sends nothing |
+| Copilot's error message as the review of the current commit | Asks a second and last time |
+| Answer 201 or 409 to a request | Records that it asked |
+| Answer 403, 422, 429, or 503 | Applies the usual gates in the same scan and alerts once |
+| A timeout or any other answer | Writes nothing more for a passing update in this scan; the next scan reads first |
+
+The job reads the request from the PR timeline, because `requested_reviewers` omits a pending Copilot request.
+
+### What must happen before a merge?
+The job waits for Copilot's review of the current commit before it runs the source review, approves, or merges.
+The wait ends two hours after the first request for that commit.
+When nobody asked since the last push, it counts from the newest unanswered request before the push.
+A Copilot review comment on that commit holds the update for you.
+Resolving the comment doesn't restart the job. Merge the update yourself, or wait for a new commit.
+The job checks again before it approves and before it merges.
+
+### How does the request change CI?
+Each Copilot review adds a check run to the commit.
+In listed organizations, every CI read leaves out check runs of the workflow `dynamic/agents/copilot-pull-request-reviewer`.
+A repository's own job with the same name still counts.
+GitHub's own merge state still includes Copilot's check. A failed Copilot check can leave a merge for you.
+
+### What does the report show?
+Each decision records `copilot_review` with `reviewed`, `pending`, `asked`, `unavailable`, or `uncertain`.
+A dry run records `would_ask` and sends nothing.
+When Copilot is unavailable, one alert covers every affected update until a later request succeeds.
 
 ## Review dependency security
 The approval gate compares dependency graph snapshots and resolves old and new stable versions to upstream GitHub commits.
@@ -576,7 +632,8 @@ A PR that a person reviewed or commented on still holds at "human activity or re
 `record` prints `assumed_open` and saves it in the file, so you can see whether the simulation applied.
 
 `replay` serves the GitHub, PyPI and Docker Hub responses from the file, refuses every write and treats a missing read as an outage.
-It uses the PR's own organization as the scope. It leaves out the optional repair lane and your configured exclusions.
+It uses the PR's own organization as the scope. It leaves out the optional repair lane, your configured exclusions, and `copilot_review`.
+For an update in a listed organization, replay counts Copilot's check as CI and doesn't wait for a review. Its decision can differ from the job's.
 It prints the decision, then any change from the recorded decision.
 A changed decision doesn't change the exit status, because a rule change is expected to move some decisions.
 `replay` exits with status 1 and lists each broken safety rule:

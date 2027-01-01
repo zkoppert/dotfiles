@@ -1,0 +1,433 @@
+{
+ "pr": {
+  "number": 868,
+  "title": "chore(deps): bump mypy from 2.4.1 to 2.5.0 in the dependencies group",
+  "body": "",
+  "state": "closed",
+  "draft": false,
+  "user": {
+   "login": "dependabot[bot]",
+   "type": "Bot"
+  },
+  "head": {
+   "sha": "d6ca0fd03208dfe5e4b8e1ec0d56563edab38151",
+   "repo": {
+    "full_name": "github-community-projects/issue-metrics"
+   }
+  },
+  "base": {
+   "sha": "77da67962e503df1d0c81901685922a7f90bc823",
+   "repo": {
+    "full_name": "github-community-projects/issue-metrics"
+   }
+  }
+ },
+ "reviews": [],
+ "timeline": [],
+ "check_runs": [
+  {
+   "name": "release / release_discussion",
+   "head_sha": "d6ca0fd03208dfe5e4b8e1ec0d56563edab38151",
+   "status": "completed",
+   "conclusion": "skipped",
+   "app": {
+    "slug": "github-actions"
+   },
+   "check_suite": {
+    "id": 140048940514
+   }
+  },
+  {
+   "name": "release / publish_release",
+   "head_sha": "d6ca0fd03208dfe5e4b8e1ec0d56563edab38151",
+   "status": "completed",
+   "conclusion": "skipped",
+   "app": {
+    "slug": "github-actions"
+   },
+   "check_suite": {
+    "id": 140048940514
+   }
+  },
+  {
+   "name": "release / attest_sboms",
+   "head_sha": "d6ca0fd03208dfe5e4b8e1ec0d56563edab38151",
+   "status": "completed",
+   "conclusion": "skipped",
+   "app": {
+    "slug": "github-actions"
+   },
+   "check_suite": {
+    "id": 140048940514
+   }
+  },
+  {
+   "name": "release / release_image",
+   "head_sha": "d6ca0fd03208dfe5e4b8e1ec0d56563edab38151",
+   "status": "completed",
+   "conclusion": "skipped",
+   "app": {
+    "slug": "github-actions"
+   },
+   "check_suite": {
+    "id": 140048940514
+   }
+  },
+  {
+   "name": "release / create_release",
+   "head_sha": "d6ca0fd03208dfe5e4b8e1ec0d56563edab38151",
+   "status": "completed",
+   "conclusion": "skipped",
+   "app": {
+    "slug": "github-actions"
+   },
+   "check_suite": {
+    "id": 140048940514
+   }
+  },
+  {
+   "name": "release / release_goreleaser",
+   "head_sha": "d6ca0fd03208dfe5e4b8e1ec0d56563edab38151",
+   "status": "completed",
+   "conclusion": "skipped",
+   "app": {
+    "slug": "github-actions"
+   },
+   "check_suite": {
+    "id": 140048940514
+   }
+  },
+  {
+   "name": "release / check_release",
+   "head_sha": "d6ca0fd03208dfe5e4b8e1ec0d56563edab38151",
+   "status": "completed",
+   "conclusion": "success",
+   "app": {
+    "slug": "github-actions"
+   },
+   "check_suite": {
+    "id": 140048940514
+   }
+  },
+  {
+   "name": "CodeQL",
+   "head_sha": "d6ca0fd03208dfe5e4b8e1ec0d56563edab38151",
+   "status": "completed",
+   "conclusion": "success",
+   "app": {
+    "slug": "github-advanced-security"
+   },
+   "check_suite": {
+    "id": 140047115486
+   }
+  },
+  {
+   "name": "copilot-pull-request-reviewer",
+   "head_sha": "d6ca0fd03208dfe5e4b8e1ec0d56563edab38151",
+   "status": "completed",
+   "conclusion": "success",
+   "app": {
+    "slug": "github-actions"
+   },
+   "check_suite": {
+    "id": 140046891626
+   }
+  },
+  {
+   "name": "Mark as ready after successful checks",
+   "head_sha": "d6ca0fd03208dfe5e4b8e1ec0d56563edab38151",
+   "status": "completed",
+   "conclusion": "skipped",
+   "app": {
+    "slug": "github-actions"
+   },
+   "check_suite": {
+    "id": 140046808152
+   }
+  },
+  {
+   "name": "build (3.11)",
+   "head_sha": "d6ca0fd03208dfe5e4b8e1ec0d56563edab38151",
+   "status": "completed",
+   "conclusion": "success",
+   "app": {
+    "slug": "github-actions"
+   },
+   "check_suite": {
+    "id": 140046807847
+   }
+  },
+  {
+   "name": "build (3.13)",
+   "head_sha": "d6ca0fd03208dfe5e4b8e1ec0d56563edab38151",
+   "status": "completed",
+   "conclusion": "success",
+   "app": {
+    "slug": "github-actions"
+   },
+   "check_suite": {
+    "id": 140046807847
+   }
+  },
+  {
+   "name": "build (3.14)",
+   "head_sha": "d6ca0fd03208dfe5e4b8e1ec0d56563edab38151",
+   "status": "completed",
+   "conclusion": "success",
+   "app": {
+    "slug": "github-actions"
+   },
+   "check_suite": {
+    "id": 140046807847
+   }
+  },
+  {
+   "name": "build (3.12)",
+   "head_sha": "d6ca0fd03208dfe5e4b8e1ec0d56563edab38151",
+   "status": "completed",
+   "conclusion": "success",
+   "app": {
+    "slug": "github-actions"
+   },
+   "check_suite": {
+    "id": 140046807847
+   }
+  },
+  {
+   "name": "Lint Code Base",
+   "head_sha": "d6ca0fd03208dfe5e4b8e1ec0d56563edab38151",
+   "status": "completed",
+   "conclusion": "success",
+   "app": {
+    "slug": "github-actions"
+   },
+   "check_suite": {
+    "id": 140046807650
+   }
+  },
+  {
+   "name": "build",
+   "head_sha": "d6ca0fd03208dfe5e4b8e1ec0d56563edab38151",
+   "status": "completed",
+   "conclusion": "success",
+   "app": {
+    "slug": "github-actions"
+   },
+   "check_suite": {
+    "id": 140046807936
+   }
+  },
+  {
+   "name": "dependency-review",
+   "head_sha": "d6ca0fd03208dfe5e4b8e1ec0d56563edab38151",
+   "status": "completed",
+   "conclusion": "success",
+   "app": {
+    "slug": "github-actions"
+   },
+   "check_suite": {
+    "id": 140046807786
+   }
+  },
+  {
+   "name": "Analyze (python)",
+   "head_sha": "d6ca0fd03208dfe5e4b8e1ec0d56563edab38151",
+   "status": "completed",
+   "conclusion": "success",
+   "app": {
+    "slug": "github-actions"
+   },
+   "check_suite": {
+    "id": 140046807690
+   }
+  },
+  {
+   "name": "main / Auto label pull requests",
+   "head_sha": "d6ca0fd03208dfe5e4b8e1ec0d56563edab38151",
+   "status": "completed",
+   "conclusion": "success",
+   "app": {
+    "slug": "github-actions"
+   },
+   "check_suite": {
+    "id": 140046806844
+   }
+  },
+  {
+   "name": "main / Validate PR title",
+   "head_sha": "d6ca0fd03208dfe5e4b8e1ec0d56563edab38151",
+   "status": "completed",
+   "conclusion": "success",
+   "app": {
+    "slug": "github-actions"
+   },
+   "check_suite": {
+    "id": 140046806838
+   }
+  },
+  {
+   "name": "Analyze (python)",
+   "head_sha": "d6ca0fd03208dfe5e4b8e1ec0d56563edab38151",
+   "status": "completed",
+   "conclusion": "success",
+   "app": {
+    "slug": "github-actions"
+   },
+   "check_suite": {
+    "id": 140046799139
+   }
+  }
+ ],
+ "workflow_runs": [
+  {
+   "check_suite_id": 140048940514,
+   "path": ".github/workflows/release.yml"
+  },
+  {
+   "check_suite_id": 140046891626,
+   "path": "dynamic/agents/copilot-pull-request-reviewer"
+  },
+  {
+   "check_suite_id": 140046807786,
+   "path": ".github/workflows/dependency-review.yml"
+  },
+  {
+   "check_suite_id": 140046807847,
+   "path": ".github/workflows/python-package.yml"
+  },
+  {
+   "check_suite_id": 140046807690,
+   "path": ".github/workflows/codeql.yml"
+  },
+  {
+   "check_suite_id": 140046807650,
+   "path": ".github/workflows/linter.yaml"
+  },
+  {
+   "check_suite_id": 140046807936,
+   "path": ".github/workflows/docker-image.yml"
+  },
+  {
+   "check_suite_id": 140046808152,
+   "path": ".github/workflows/mark-ready-when-ready.yml"
+  },
+  {
+   "check_suite_id": 140046806838,
+   "path": ".github/workflows/pr-title.yml"
+  },
+  {
+   "check_suite_id": 140046806844,
+   "path": ".github/workflows/auto-labeler.yml"
+  },
+  {
+   "check_suite_id": 140046799139,
+   "path": "dynamic/github-code-quality/codeql"
+  }
+ ],
+ "statuses": [
+  {
+   "context": "--> Linted: YAML_PRETTIER",
+   "state": "success"
+  },
+  {
+   "context": "--> Linted: YAML",
+   "state": "success"
+  },
+  {
+   "context": "--> Linted: TRIVY",
+   "state": "success"
+  },
+  {
+   "context": "--> Linted: SPELL_CODESPELL",
+   "state": "success"
+  },
+  {
+   "context": "--> Linted: SHELL_SHFMT",
+   "state": "success"
+  },
+  {
+   "context": "--> Linted: PYTHON_RUFF",
+   "state": "success"
+  },
+  {
+   "context": "--> Linted: PYTHON_MYPY",
+   "state": "success"
+  },
+  {
+   "context": "--> Linted: PYTHON_ISORT",
+   "state": "success"
+  },
+  {
+   "context": "--> Linted: PYTHON_FLAKE8",
+   "state": "success"
+  },
+  {
+   "context": "--> Linted: PYTHON_PYLINT",
+   "state": "success"
+  },
+  {
+   "context": "--> Linted: PYTHON_BLACK",
+   "state": "success"
+  },
+  {
+   "context": "--> Linted: PRE_COMMIT",
+   "state": "success"
+  },
+  {
+   "context": "--> Linted: NATURAL_LANGUAGE",
+   "state": "success"
+  },
+  {
+   "context": "--> Linted: MARKDOWN_PRETTIER",
+   "state": "success"
+  },
+  {
+   "context": "--> Linted: MARKDOWN",
+   "state": "success"
+  },
+  {
+   "context": "--> Linted: JSON_PRETTIER",
+   "state": "success"
+  },
+  {
+   "context": "--> Linted: JSON",
+   "state": "success"
+  },
+  {
+   "context": "--> Linted: JSCPD",
+   "state": "success"
+  },
+  {
+   "context": "--> Linted: GIT_MERGE_CONFLICT_MARKERS",
+   "state": "success"
+  },
+  {
+   "context": "--> Linted: GITLEAKS",
+   "state": "success"
+  },
+  {
+   "context": "--> Linted: GITHUB_ACTIONS_ZIZMOR",
+   "state": "success"
+  },
+  {
+   "context": "--> Linted: GITHUB_ACTIONS",
+   "state": "success"
+  },
+  {
+   "context": "--> Linted: DOCKERFILE_HADOLINT",
+   "state": "success"
+  },
+  {
+   "context": "--> Linted: CHECKOV",
+   "state": "success"
+  },
+  {
+   "context": "--> Linted: BASH_EXEC",
+   "state": "success"
+  },
+  {
+   "context": "--> Linted: BASH",
+   "state": "success"
+  }
+ ]
+}
