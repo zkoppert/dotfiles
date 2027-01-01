@@ -118,8 +118,13 @@ def validate_hunks(patch: str) -> None:
 
 
 def checked_patches(
-    files: list[dict[str, Any]], expected: int | None = None
-) -> list[dict[str, str]]:
+    files: list[dict[str, Any]], expected: int | None = None, renames: bool = False
+) -> list[dict[str, Any]]:
+    """Return every file's complete patch.
+
+    With renames, a renamed file without a patch passes, marked for checked_modes
+    to prove that its content didn't change.
+    """
     if len(files) >= 300:
         raise ReviewBlocked(
             "file comparison reaches the API inventory limit", "large_review_required"
@@ -131,6 +136,22 @@ def checked_patches(
     patches = []
     for item in files:
         patch = item.get("patch")
+        if (
+            renames
+            and not patch
+            and item.get("status") == "renamed"
+            and item.get("previous_filename")
+            and item["additions"] == item["deletions"] == 0
+        ):
+            patches.append(
+                {
+                    "path": item["filename"],
+                    "previous_path": item["previous_filename"],
+                    "patch": "",
+                    "unchanged_rename": True,
+                }
+            )
+            continue
         if not isinstance(patch, str) or not patch:
             raise ReviewBlocked(
                 f"patch unavailable: {item['filename']}", "source_unavailable"
@@ -570,11 +591,11 @@ def upstream_comparison(
 
 
 def checked_modes(
-    client: Any, repo: str, before: str, after: str, patches: list[dict[str, str]]
+    client: Any, repo: str, before: str, after: str, patches: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     trees = {}
 
-    def mode_at(commit, path):
+    def file_at(commit, path):
         tree = commit
         parts = path.split("/")
         for index, part in enumerate(parts):
@@ -592,7 +613,7 @@ def checked_modes(
             if index == len(parts) - 1:
                 if entry["type"] != "blob" or entry["mode"] not in {"100644", "100755"}:
                     raise ReviewBlocked("non-regular files require manual review")
-                return entry["mode"]
+                return entry
             if entry["type"] != "tree":
                 raise ReviewBlocked("non-directory path component")
             tree = entry["sha"]
@@ -600,13 +621,23 @@ def checked_modes(
 
     result = []
     for patch in patches:
-        old = mode_at(before, patch["previous_path"] or patch["path"])
-        new = mode_at(after, patch["path"])
+        old = file_at(before, patch["previous_path"] or patch["path"])
+        new = file_at(after, patch["path"])
         if old is None and new is None:
             raise ReviewBlocked("file is missing from both immutable trees")
-        if old is not None and new is not None and old != new:
+        if old is not None and new is not None and old["mode"] != new["mode"]:
             raise ReviewBlocked("file-mode changes require manual review")
-        result.append({**patch, "old_mode": old, "new_mode": new})
+        # GitHub also omits the patch of a renamed binary file that changed.
+        if patch.get("unchanged_rename") and (
+            old is None or new is None or old["sha"] != new["sha"]
+        ):
+            raise ReviewBlocked(
+                f"renamed file without a patch is not unchanged: {patch['path']}",
+                "source_unavailable",
+            )
+        result.append(
+            {**patch, "old_mode": old and old["mode"], "new_mode": new and new["mode"]}
+        )
     return result
 
 
@@ -805,7 +836,7 @@ def collect(
                     upstream,
                     before,
                     after,
-                    checked_patches(comparison["files"]),
+                    checked_patches(comparison["files"], renames=True),
                 )
             )
         dependencies.append(

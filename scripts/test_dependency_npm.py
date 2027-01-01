@@ -24,7 +24,13 @@ BASE, HEAD = (
     {name: (TESTDATA / f"{side}-{name}").read_text() for name in FILES}
     for side in ("base", "head")
 )
-OLD_UPSTREAM, NEW_UPSTREAM = "a" * 40, "b" * 40
+UPSTREAM = "/repos/prettier/prettier/"
+SOURCE = {"src/index.js": b"format(old)\n"}, {"src/index.js": b"format(new)\n"}
+# Two paths prettier renamed between these releases, unchanged.
+RENAMES = {
+    "tests/format/js/ignore/decorator.js": "tests/format/js/prettier-ignore/decorator.js",
+    "tests/format/js/ignore/ignore.js": "tests/format/js/prettier-ignore/ignore.js",
+}
 
 
 def graph_rows(name, old, new, source, manifest="package-lock.json"):
@@ -58,34 +64,23 @@ def edited(files, name, change):
 class ConsumerAPI(GitAPI):
     """A consumer repository in real Git objects, with its graph and one upstream."""
 
-    def __init__(self, directory, base, head, graph):
+    def __init__(self, directory, base, head, graph, source=SOURCE):
         super().__init__(directory)
         self.git("init", "--quiet")
         self.upstream = EvidenceAPI()
         self.upstream.changes = graph
+        self.old_source = self.commit(source[0])
+        self.new_source = self.commit(source[1], self.old_source)
         self.upstream.comparison.update(
-            merge_base_commit={"sha": OLD_UPSTREAM},
-            commits=[{"sha": NEW_UPSTREAM}],
+            merge_base_commit={"sha": self.old_source},
+            commits=[{"sha": self.new_source}],
+            files=self.compared(self.old_source, self.new_source),
         )
         before = self.commit({name: value.encode() for name, value in base.items()})
         after = self.commit(
             {name: value.encode() for name, value in head.items()}, before
         )
-        files = []
-        for name in sorted(head):
-            if base[name] == head[name]:
-                continue
-            patch = self.diff(before, after, name)
-            lines = patch.split("\n")
-            files.append(
-                {
-                    **PATCH,
-                    "filename": name,
-                    "patch": patch,
-                    "additions": sum(line.startswith("+") for line in lines),
-                    "deletions": sum(line.startswith("-") for line in lines),
-                }
-            )
+        files = self.compared(before, after)
         self.comparison = {"files": files, "merge_base": before}
         self.pr = {
             "base": {"sha": before},
@@ -93,15 +88,46 @@ class ConsumerAPI(GitAPI):
             "changed_files": len(files),
         }
 
+    def compared(self, before, after):
+        """GitHub's compare file rows, which carry no patch for a pure rename."""
+        output = self.git(
+            "diff", "--find-renames", "--name-status", "-z", before, after
+        ).decode()
+        values = iter(output.split("\0")[:-1])
+        files = []
+        for status in values:
+            previous = next(values) if status.startswith("R") else None
+            name = next(values)
+            row = {"filename": name, "status": "modified"}
+            if previous:
+                row.update(status="renamed", previous_filename=previous)
+            diff = self.git(
+                "diff", "--find-renames", before, after, "--", previous or name, name
+            ).decode(errors="replace")
+            patch = diff[diff.index("@@") :].removesuffix("\n") if "@@" in diff else ""
+            lines = patch.split("\n")
+            row.update(
+                additions=sum(line.startswith("+") for line in lines),
+                deletions=sum(line.startswith("-") for line in lines),
+            )
+            if patch:
+                row["patch"] = patch
+            files.append(row)
+        return sorted(files, key=lambda row: row["filename"])
+
     def request(self, method, path, payload=None, expression="."):
         if path.startswith(f"/repos/{REPO}/git/"):
             return super().request(method, path, payload, expression)
+        if path.startswith(UPSTREAM + "git/"):
+            own = path.replace(UPSTREAM, f"/repos/{REPO}/")
+            if "/git/trees/" in own:
+                return super().request(method, own, payload, expression)
         if path.startswith(f"/repos/{REPO}/compare/"):
             return self.comparison
         if "/matching-refs/tags/v" in path:
             version = path.rpartition("/v")[2]
             older = version in {"3.10.2", "0.24.2", "5.5.0"}
-            sha = OLD_UPSTREAM if older else NEW_UPSTREAM
+            sha = self.old_source if older else self.new_source
             ref = {"ref": f"refs/tags/v{version}"}
             return [{**ref, "object": {"type": "commit", "sha": sha}}]
         if "/matching-refs/" in path:
@@ -112,10 +138,10 @@ class ConsumerAPI(GitAPI):
 class CollectTests(unittest.TestCase):
     """The goal: a matching npm bump reaches review and any other one holds."""
 
-    def api(self, head=HEAD, graph=PRETTIER, base=BASE):
+    def api(self, head=HEAD, graph=PRETTIER, base=BASE, source=SOURCE):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        return ConsumerAPI(directory.name, base, head, graph)
+        return ConsumerAPI(directory.name, base, head, graph, source)
 
     def collect(self, api):
         return security.collect(api, REPO, api.pr)
@@ -218,6 +244,58 @@ class CollectTests(unittest.TestCase):
 
                 with self.assertRaisesRegex(ReviewBlocked, f"'{manifest}'"):
                     self.collect(self.api(head, graph, base))
+
+
+class RenameTests(unittest.TestCase):
+    """Prettier releases rename unchanged files, which GitHub lists with no patch."""
+
+    api = CollectTests.api
+    collect = CollectTests.collect
+
+    def renamed(self, content=b"// prettier-ignore\n", changed=None, mode="100644"):
+        before = {old: content for old in RENAMES}
+        after = {new: (mode, changed or content) for new in RENAMES.values()}
+        return self.api(source=({**SOURCE[0], **before}, {**SOURCE[1], **after}))
+
+    def test_unchanged_renames_reach_review_and_are_listed(self):
+        evidence = self.collect(self.renamed())
+
+        patches = evidence["dependencies"][0]["patches"]
+        self.assertEqual(
+            [
+                ("src/index.js", "", False),
+                *((new, old, True) for old, new in RENAMES.items()),
+            ],
+            [
+                (
+                    item["path"],
+                    item["previous_path"],
+                    item.get("unchanged_rename", False),
+                )
+                for item in patches
+            ],
+        )
+
+    def test_renamed_binary_file_that_changed_holds(self):
+        # Git, like GitHub, gives a binary file no patch even when it changed.
+        image = bytes(range(256)) * 40
+        api = self.renamed(image, changed=image + b"\0")
+
+        with self.assertRaisesRegex(ReviewBlocked, "is not unchanged"):
+            self.collect(api)
+
+    def test_rename_that_changes_the_file_mode_holds(self):
+        with self.assertRaisesRegex(ReviewBlocked, "file-mode changes"):
+            self.collect(self.renamed(mode="100755"))
+
+    def test_changed_file_without_a_patch_still_holds(self):
+        image = bytes(range(256))
+        api = self.api(
+            source=({"logo.png": image}, {"logo.png": image + b"\0"}),
+        )
+
+        with self.assertRaisesRegex(ReviewBlocked, "patch unavailable: logo.png"):
+            self.collect(api)
 
 
 def covered(base=BASE, head=HEAD, graph=PRETTIER, previous_path=""):
