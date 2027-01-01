@@ -28,6 +28,8 @@ LOG = logging.getLogger("dependabot-automerge")
 GROUP = "dependabot-automerge-help"
 JOB_ALERT_PATH = Path.home() / ".local/bin/job-alert"
 ENV_LAUNCH_FAILURES = (126, 127)
+# One key for every refusal, so an outage alerts once whichever updates it reaches.
+COPILOT_UNAVAILABLE = "copilot:unavailable"
 # A held update is often merged by hand soon after it opens. Wait before alerting.
 ALERT_WAIT = dt.timedelta(hours=2)
 # Hourly scans don't start exactly an hour apart, so the second rescan can be early.
@@ -153,8 +155,23 @@ def waiting_updates(
     return waiting
 
 
+def copilot_decisions(report: dict[str, Any], state: str) -> list[dict[str, Any]]:
+    scope = confirmed_scope(report)
+    if scope is None:
+        return []
+    return [
+        item
+        for item in report.get("decisions", [])
+        if item.get("copilot_review", {}).get("state") == state
+        and in_scope(item["repo"], scope)
+    ]
+
+
 def actionable(report: dict[str, Any]) -> dict[str, tuple[str, str]]:
     items = {}
+    if copilot_decisions(report, "unavailable"):
+        digest = hashlib.sha256(COPILOT_UNAVAILABLE.encode()).hexdigest()
+        items[COPILOT_UNAVAILABLE] = (digest, "")
     for decision in held_decisions(report):
         key = f"{decision['repo']}#{decision['number']}@{decision['sha']}"
         security = decision.get("security_review") or {}
@@ -273,6 +290,9 @@ def report_markdown(report: dict[str, Any]) -> str:
         elif reason.startswith("CI checks"):
             explanation = "The required CI checks have not finished successfully."
             step = "Wait for the checks and inspect any failures before approval."
+        elif reason.startswith("Copilot commented"):
+            explanation = "Copilot left a comment on the current commit."
+            step = "Read the Copilot comment, then merge or close the update yourself."
         elif reason.startswith("human"):
             explanation = "Human activity or requested changes stopped automation."
             step = "Review the discussion and address the human feedback."
@@ -323,6 +343,21 @@ def report_markdown(report: dict[str, Any]) -> str:
                 "PR details are withheld until the current repository scope is confirmed.",
                 "",
             ]
+    unreviewed = copilot_decisions(report, "unavailable")
+    if unreviewed:
+        lines += [
+            "## Check Copilot reviews",
+            "",
+            "Copilot could not review these updates. The other merge gates still apply.",
+            "Check Copilot access and quota.",
+            "",
+        ]
+        lines += [
+            f"- [`{item['repo']}` #{int(item['number'])}]"
+            f"(https://github.com/{item['repo']}/pull/{int(item['number'])})"
+            for item in unreviewed
+        ]
+        lines += [""]
     errors = list(
         dict.fromkeys([*report.get("previous_errors", []), *report.get("errors", [])])
     )
@@ -576,7 +611,16 @@ def notify(
         else {}
     )
     delivered = {}
+    # A scan that asked nothing says nothing about Copilot; only a request that
+    # went through shows it is back.
+    copilot_back = bool(copilot_decisions(report, "asked")) and not copilot_decisions(
+        report, "unavailable"
+    )
     for key, value in previous.items():
+        if key == COPILOT_UNAVAILABLE:
+            if not copilot_back:
+                delivered[key] = value
+            continue
         identity, _, revision = key.partition("@")
         if key.startswith("error:") or observed.get(identity, revision) != revision:
             continue

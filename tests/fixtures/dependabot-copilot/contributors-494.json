@@ -1,0 +1,16 @@
+{
+ "reviews": [
+  {
+   "id": 4430435851,
+   "user": {
+    "login": "copilot-pull-request-reviewer[bot]",
+    "type": "Bot"
+   },
+   "state": "COMMENTED",
+   "commit_id": "f7397f89295f234e9b076cc8b6a7e8d068c22ada",
+   "submitted_at": "2026-06-04T18:24:31Z",
+   "is_copilot_code_review": true,
+   "body": "Copilot encountered an error and was unable to review this pull request. You can try again by re-requesting a review."
+  }
+ ]
+}

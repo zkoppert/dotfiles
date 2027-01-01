@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import dependabot_copilot
 import dependabot_docker
 import dependabot_repair
 import dependency_advisories
@@ -69,11 +70,14 @@ API_ERRORS = (
 def load_config(path: Path) -> dict[str, Any]:
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     keys = {"enabled", "organizations", "repositories", "exclude_repositories"}
-    if not isinstance(data, dict) or set(data) - keys - {"repair"}:
+    if not isinstance(data, dict) or set(data) - keys - {"repair", "copilot_review"}:
         raise AutomationError("config must be a mapping with supported keys only")
     if type(data.get("enabled")) is not bool:
         raise AutomationError("enabled must be true or false")
     data["repair"] = dependabot_repair.parse_settings(data.get("repair"))
+    data["copilot_review"] = dependabot_copilot.parse_settings(
+        data.get("copilot_review")
+    )
     for key in keys - {"enabled"}:
         values = data.get(key, [])
         pattern = NAME if key == "organizations" else rf"{NAME}/\.?{NAME}"
@@ -303,6 +307,10 @@ def handle(
     if not in_scope(repo, config):
         raise AutomationError(f"repository outside policy: {repo}")
     path = f"/repos/{repo}/pulls/{number}"
+    settings = config.get("copilot_review")
+    wants_review = dependabot_copilot.applies(settings, repo)
+    if wants_review:
+        client = dependabot_copilot.WithoutCopilotChecks(client, repo)
     pr = client.request("GET", path)
     action, reason = evaluate(client, repo, pr, login)
     sha = pr["head"]["sha"]
@@ -316,7 +324,23 @@ def handle(
         "bump": detect_bump(pr),
         "dry_run": dry_run,
     }
-    if (action, reason) == CI_FAILING and lane is not None:
+    asked = None
+    if wants_review:
+        asked = dependabot_copilot.request(client, repo, pr, settings, action, dry_run)
+        if asked:
+            result["copilot_review"] = asked
+
+    def copilot_blocks(current: dict[str, Any]) -> bool:
+        if not wants_review:
+            return False
+        block = dependabot_copilot.merge_block(client, repo, current, asked)
+        if block:
+            result.update(action=block[0], reason=block[1])
+        return bool(block)
+
+    # An unanswered request may still arrive, so this scan writes nothing more.
+    uncertain = (asked or {}).get("state") == "uncertain"
+    if (action, reason) == CI_FAILING and lane is not None and not uncertain:
         update = lane.attempt(
             client,
             repo,
@@ -347,6 +371,8 @@ def handle(
                 },
             )
             return result
+    if action == "merge" and copilot_blocks(pr):
+        return result
     if action == "merge":
         try:
             receipt = None
@@ -439,7 +465,7 @@ def handle(
         if repaired is not None and (native := lane.native(client, repo, sha)):
             result.update(action="hold", reason=f"{REPAIR_NATIVE}: {native}")
             return result
-        if not advisory_cleared(client, security, result):
+        if not advisory_cleared(client, security, result) or copilot_blocks(current):
             return result
         client.request(
             "POST",
@@ -480,7 +506,7 @@ def handle(
     if repaired is not None and (native := lane.native(client, repo, sha)):
         result.update(action="hold", reason=f"{REPAIR_NATIVE}: {native}")
         return result
-    if not advisory_cleared(client, security, result):
+    if not advisory_cleared(client, security, result) or copilot_blocks(ready):
         return result
     response = client.request(
         "PUT", f"{path}/merge", {"sha": sha, "merge_method": "squash"}
