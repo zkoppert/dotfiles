@@ -112,6 +112,15 @@ def moment(value: str) -> dt.datetime:
     return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
+def copilot_requests(events: list[dict[str, Any]]) -> list[dt.datetime]:
+    return [
+        moment(event["created_at"])
+        for event in events
+        if event.get("event") == "review_requested"
+        and (event.get("requested_reviewer") or {}).get("login") == "Copilot"
+    ]
+
+
 def read_state(client: Any, repo: str, pr: dict[str, Any]) -> State:
     number, sha = pr["number"], pr["head"]["sha"]
     reviews = [
@@ -127,11 +136,14 @@ def read_state(client: Any, repo: str, pr: dict[str, Any]) -> State:
     ]
     since = timeline[pushes[-1] + 1 :] if pushes else timeline
     # requested_reviewers leaves out a pending Copilot request; the timeline has it.
-    requested = [
-        moment(event["created_at"])
-        for event in since
-        if event.get("event") == "review_requested"
-        and (event.get("requested_reviewer") or {}).get("login") == "Copilot"
+    requested = copilot_requests(since)
+    answered = [moment(review["submitted_at"]) for review in reviews]
+    # A request left over from before the push can still block a new one (409),
+    # so the wait is counted from it when nobody has asked since.
+    stale = [
+        asked
+        for asked in copilot_requests(timeline)
+        if not any(done >= asked for done in answered)
     ]
     on_head = [review for review in reviews if review.get("commit_id") == sha]
     errors = [
@@ -146,16 +158,15 @@ def read_state(client: Any, repo: str, pr: dict[str, Any]) -> State:
             else set()
         ),
         errors=len(errors),
-        pending=bool(requested)
-        and not any(
-            moment(review["submitted_at"]) >= requested[-1] for review in reviews
-        ),
-        first_requested=requested[0] if requested else None,
+        pending=bool(requested) and not any(done >= requested[-1] for done in answered),
+        first_requested=(requested[:1] or stale[-1:] or [None])[0],
+        # Dependabot can leave a comment unanswered, so it only counts for a while.
         rebase_asked=any(
             event.get("event") == "commented"
             and (event.get("body") or "").startswith(
                 ("@dependabot rebase", "@dependabot recreate")
             )
+            and dt.datetime.now(dt.UTC) - moment(event["created_at"]) < REVIEW_WAIT
             for event in since
         ),
     )
@@ -200,6 +211,7 @@ def request(
         current["head"]["sha"] != pr["head"]["sha"]
         or current.get("state") != "open"
         or current.get("draft")
+        or current.get("mergeable_state") in {"behind", "dirty"}
     ):
         return None
     try:
@@ -211,7 +223,7 @@ def request(
     except (AutomationError, subprocess.SubprocessError, ValueError, OSError) as exc:
         answer = str(exc)
         if ALREADY_ASKED.search(answer):
-            return {"state": "asked"}
+            return {"state": "asked", "already_pending": True}
         return {
             "state": "unavailable" if REFUSED.search(answer) else "uncertain",
             "detail": answer[:600],
@@ -234,9 +246,11 @@ def merge_block(
     answer = (asked or {}).get("state")
     if answer == "uncertain":
         return "wait", UNCONFIRMED
+    # The timeline may not show a request from this scan yet, only an older one.
+    if answer == "asked" and not asked.get("already_pending"):
+        return "wait", WAITING
     if answer == "unavailable" or state.errors >= ERROR_LIMIT:
         return None
-    # A request sent moments ago may not be in the timeline yet.
     first = state.first_requested
     if first and dt.datetime.now(dt.UTC) - first >= REVIEW_WAIT:
         return None

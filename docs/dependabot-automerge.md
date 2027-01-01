@@ -57,6 +57,7 @@ A request isn't an approval. Copilot's review never counts as a required approva
 The job asks for each open, non-draft Dependabot PR in a listed organization, inside the scan scope.
 Held updates get a request too.
 No request goes out while a rebase is due or somebody asked Dependabot for one.
+A rebase comment with no new commit after two hours no longer holds the request back.
 Each commit gets one request, whatever the number of scans. A request that a person made counts too.
 A new commit gets one new request.
 Just before the request, the job reads the head again.
@@ -75,6 +76,7 @@ The job reads the request from the PR timeline, because `requested_reviewers` om
 ### What must happen before a merge?
 The job waits for Copilot's review of the current commit before it runs the source review, approves, or merges.
 The wait ends two hours after the first request for that commit.
+When nobody asked since the last push, it counts from the newest unanswered request before the push.
 A Copilot review comment on that commit holds the update for you.
 Resolving the comment doesn't restart the job. Merge the update yourself, or wait for a new commit.
 The job checks again before it approves and before it merges.
@@ -630,7 +632,8 @@ A PR that a person reviewed or commented on still holds at "human activity or re
 `record` prints `assumed_open` and saves it in the file, so you can see whether the simulation applied.
 
 `replay` serves the GitHub, PyPI and Docker Hub responses from the file, refuses every write and treats a missing read as an outage.
-It uses the PR's own organization as the scope. It leaves out the optional repair lane and your configured exclusions.
+It uses the PR's own organization as the scope. It leaves out the optional repair lane, your configured exclusions, and `copilot_review`.
+For an update in a listed organization, replay counts Copilot's check as CI and doesn't wait for a review. Its decision can differ from the job's.
 It prints the decision, then any change from the recorded decision.
 A changed decision doesn't change the exit status, because a rule change is expected to move some decisions.
 `replay` exits with status 1 and lists each broken safety rule:

@@ -126,7 +126,11 @@ class Recorded:
         if method == "GET":
             if "/compare/" in path:
                 return {"merge_base": self.pr["base"]["sha"]}
-            return copy.deepcopy(self.pr)
+            pr = copy.deepcopy(self.pr)
+            # GitHub's own merge state counts Copilot's check like any other.
+            if self.copilot_check()["conclusion"] != "success":
+                pr["mergeable_state"] = "unstable"
+            return pr
         self.writes.append((method, path, payload))
         if path.endswith("/merge"):
             return {"merged": True}
@@ -236,6 +240,7 @@ class ScanTests(unittest.TestCase):
     def test_due_or_requested_rebase_sends_none(self):
         self.github.without_copilot()
         self.github.pr["mergeable_state"] = "behind"
+        self.assertIsNone(self.state(self.scan(dry_run=True)))
         self.assertIsNone(self.state(self.scan()))
         self.github.pr["mergeable_state"] = "clean"
         self.github.timeline.append(
@@ -243,6 +248,52 @@ class ScanTests(unittest.TestCase):
         )
         self.assertIsNone(self.state(self.scan()))
         self.assertEqual([], self.github.requests_sent())
+
+    def test_rebase_due_on_the_reread_sends_none(self):
+        self.github.without_copilot()
+        unknown = copy.deepcopy(self.github.pr)
+        unknown["mergeable_state"] = "unknown"
+        for state in ("behind", "dirty"):
+            with self.subTest(state=state):
+                due = {**copy.deepcopy(self.github.pr), "mergeable_state": state}
+                with mock.patch.object(
+                    self.github, "request", side_effect=[unknown, due, due]
+                ) as request:
+                    self.scan()
+                self.assertEqual(
+                    {"GET"}, {call.args[0] for call in request.call_args_list}
+                )
+
+    def test_unanswered_rebase_comment_stops_holding_back_the_request(self):
+        self.github.without_copilot()
+        old = dt.datetime.now(dt.UTC) - dt.timedelta(hours=2, minutes=1)
+        self.github.timeline.append(
+            {
+                "event": "commented",
+                "body": "@dependabot rebase",
+                "created_at": old.isoformat(),
+            }
+        )
+        self.assertEqual("asked", self.state(self.scan()))
+        self.assertEqual(1, len(self.github.requests_sent()))
+
+    def test_request_stuck_from_before_the_push_ends_the_wait(self):
+        self.github.without_copilot()
+        old = dt.datetime.now(dt.UTC) - dt.timedelta(hours=2, minutes=1)
+        self.github.add_request(old.isoformat())
+        self.github.timeline.insert(0, self.github.timeline.pop())
+        self.github.answer = 409
+        result = self.scan()
+        self.assertEqual(("merged", "asked"), (result["action"], self.state(result)))
+
+    def test_new_request_is_awaited_although_an_old_one_went_unanswered(self):
+        self.github.without_copilot()
+        old = dt.datetime.now(dt.UTC) - dt.timedelta(hours=2, minutes=1)
+        self.github.add_request(old.isoformat())
+        self.github.timeline.insert(0, self.github.timeline.pop())
+        # GitHub accepts the request before the timeline shows it.
+        with mock.patch.object(self.github, "add_request"):
+            self.assertEqual("wait", self.scan()["action"])
 
     def test_head_that_moved_before_the_request_sends_none(self):
         self.github.without_copilot()
@@ -353,9 +404,17 @@ class ScanTests(unittest.TestCase):
     def test_clean_review_lets_todays_gates_merge(self):
         self.assertEqual("merged", self.scan()["action"])
 
-    def test_failed_copilot_check_does_not_stop_a_merge(self):
+    def test_failed_copilot_check_leaves_the_merge_to_branch_policy(self):
         self.github.copilot_check()["conclusion"] = "failure"
-        self.assertEqual("merged", self.scan()["action"])
+        result = self.scan()
+        self.assertEqual(
+            ("hold", "waiting for branch policy after approval"),
+            (result["action"], result["reason"]),
+        )
+        self.assertEqual(
+            [("POST", f"/repos/{self.github.repo}/pulls/499/reviews")],
+            self.github.other_writes(),
+        )
 
     def test_wait_ends_two_hours_after_the_first_request(self):
         self.github.without_copilot()
