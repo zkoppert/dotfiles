@@ -610,6 +610,58 @@ class AlertTests(unittest.TestCase):
             delivered,
         )
 
+    def test_refusal_after_a_late_delivered_alert_alerts_again(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(alerts, "publish_gist", return_value="https://gist"),
+            mock.patch.object(
+                alerts, "send_alert", side_effect=[OSError("offline"), None, None]
+            ) as send,
+        ):
+            path = Path(directory) / "report.json"
+            alerts.publish(self.report("unavailable"), path)
+            # Copilot takes a request again while the first alert is still unsent.
+            alerts.publish(self.report("asked", 500), path)
+            alerts.publish(self.report("unavailable", 501), path)
+        self.assertEqual(3, send.call_count)
+
+    def test_undelivered_alert_drops_an_update_copilot_was_asked_about(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(
+                alerts, "publish_gist", return_value="https://gist"
+            ) as publish_gist,
+            mock.patch.object(
+                alerts,
+                "send_alert",
+                side_effect=[OSError("offline"), OSError("offline"), None],
+            ),
+        ):
+            path = Path(directory) / "report.json"
+            alerts.publish(self.report("unavailable"), path)
+            # A scan problem keeps the delivery failing after the request went through.
+            failing = {**self.report("asked"), "errors": ["scan failed"]}
+            alerts.publish(failing, path)
+            alerts.publish({**self.report("asked"), "decisions": []}, path)
+        delivered = alerts.report_markdown(publish_gist.call_args.args[0])
+        self.assertIn("## Check scan problems", delivered)
+        self.assertNotIn("## Check Copilot reviews", delivered)
+
+    def test_malformed_carried_entry_is_reported_not_raised(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(alerts, "publish_gist", return_value="https://gist"),
+            mock.patch.object(alerts, "send_alert"),
+        ):
+            path = Path(directory) / "report.json"
+            saved = {"notification_pending": True, "previous_unreviewed": ["x"]}
+            path.write_text(json.dumps(saved))
+            alerts.publish(self.report("asked"), path)
+            errors = json.loads(path.read_text())["errors"]
+        self.assertTrue(
+            errors[0].startswith("previous alert report unavailable"), errors
+        )
+
     def test_help_report_names_the_unreviewed_update(self):
         body = alerts.report_markdown(self.report("unavailable"))
         section = body.partition("## Check Copilot reviews")[2].partition("\n## ")[0]

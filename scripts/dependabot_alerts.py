@@ -155,6 +155,11 @@ def waiting_updates(
     return waiting
 
 
+def latest_decisions(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One decision for each update; the later one replaces the earlier."""
+    return list({(item["repo"], item["number"]): item for item in items}.values())
+
+
 def copilot_decisions(report: dict[str, Any], state: str) -> list[dict[str, Any]]:
     scope = confirmed_scope(report)
     if scope is None:
@@ -162,11 +167,9 @@ def copilot_decisions(report: dict[str, Any], state: str) -> list[dict[str, Any]
     items = report.get("decisions", [])
     if state == "unavailable":
         items = [*report.get("previous_unreviewed", []), *items]
-    # This scan's decision replaces an earlier one for the same update.
-    latest = {(item["repo"], item["number"]): item for item in items}
     return [
         item
-        for item in latest.values()
+        for item in latest_decisions(items)
         if item.get("copilot_review", {}).get("state") == state
         and in_scope(item["repo"], scope)
     ]
@@ -617,9 +620,11 @@ def notify(
     )
     delivered = {}
     # A scan that asked nothing says nothing about Copilot; only a request that
-    # went through shows it is back.
-    copilot_back = bool(copilot_decisions(report, "asked")) and not copilot_decisions(
-        report, "unavailable"
+    # went through shows it is back. A refusal carried from an earlier scan says
+    # nothing about this one.
+    scan = {**report, "previous_unreviewed": []}
+    copilot_back = bool(copilot_decisions(scan, "asked")) and not copilot_decisions(
+        scan, "unavailable"
     )
     for key, value in previous.items():
         if key == COPILOT_UNAVAILABLE:
@@ -641,6 +646,9 @@ def notify(
         for key, value in items.items()
         if not key.startswith("error:") or key in current_errors
     }
+    if copilot_back:
+        # A carried refusal is still delivered, but the next one must alert.
+        updated.pop(COPILOT_UNAVAILABLE, None)
     delivered.update(
         {key: value for key, value in updated.items() if previous.get(key) == value}
     )
@@ -792,16 +800,6 @@ def _publish(report: dict[str, Any], path: Path) -> None:
                     )
                 )
             )
-            # An update can merge before its alert is delivered, and no later
-            # scan decides it again.
-            report["previous_unreviewed"] = [
-                item
-                for item in [
-                    *previous.get("previous_unreviewed", []),
-                    *previous.get("decisions", []),
-                ]
-                if item.get("copilot_review", {}).get("state") == "unavailable"
-            ]
         observed = {
             (item["repo"], item["number"]): item for item in report.get("decisions", [])
         }
@@ -840,6 +838,18 @@ def _publish(report: dict[str, Any], path: Path) -> None:
             ):
                 retained[key] = held
         report["previous_holds"] = list(retained.values())
+        if previous.get("notification_pending"):
+            # An update can merge before its alert is delivered, and no later
+            # scan decides it again.
+            earlier = [
+                *previous.get("previous_unreviewed", []),
+                *previous.get("decisions", []),
+            ]
+            report["previous_unreviewed"] = [
+                item
+                for item in latest_decisions(earlier)
+                if item.get("copilot_review", {}).get("state") == "unavailable"
+            ]
     except (OSError, TypeError, ValueError, KeyError) as exc:
         report["errors"].append(f"previous alert report unavailable: {exc}")
         previously_held = None
