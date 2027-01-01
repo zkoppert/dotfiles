@@ -129,7 +129,7 @@ An empty `--available-tools=` restores this CLI's default catalog and must not r
 The reviewer uses temporary configuration directories and an explicit environment allowlist, without approval-token environment variables.
 
 Missing source links, new or removed packages, unresolved tags, divergent histories, incomplete patches, and oversized changes require manual review.
-One upstream file can lack a patch: a renamed file with the same content and mode at both commits. The review lists its old and new paths. This applies to updates other than Actions and typeshed stubs, which compare immutable trees.
+An upstream file can lack a patch only if it was renamed with the same content and mode at both commits. The review lists the old and new paths of each such file. This applies to updates other than Actions and typeshed stubs, which compare immutable trees.
 Every consumer file must have matching dependency evidence. Mixed or partially mapped updates require manual review.
 Exact dependency replacements in `pyproject.toml` can use the adjacent `uv.lock` graph entries.
 A `package.json` edit can use the adjacent `package-lock.json` under the [npm match rule](#npm-manifest-edits).
