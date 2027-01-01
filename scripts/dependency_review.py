@@ -722,12 +722,9 @@ def collect(
         pairs, action_manifests = dependency_pairs(changes), set()
     manifests = {new["manifest"] for _, new in pairs}
     # A graph row must not let a package.json edit skip the check against its lock.
-    manifests -= {
-        str(Path(new["manifest"]).with_name("package.json"))
-        for _, new in pairs
-        if new["ecosystem"] == "npm"
-        and Path(new["manifest"]).name == "package-lock.json"
-    }
+    # A workspace keeps that lock above the member's package.json.
+    if any(Path(path).name == "package-lock.json" for path in manifests):
+        manifests = {path for path in manifests if Path(path).name != "package.json"}
     manifests |= action_manifests | companion_manifests(pairs, consumer)
     if not actions:
         manifests |= npm_manifests(client, repo, consumer_base, head, pairs, consumer)
