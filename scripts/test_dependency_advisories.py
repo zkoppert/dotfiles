@@ -220,6 +220,8 @@ class RangeTests(unittest.TestCase):
             ("< v2.14.2", "v2.14.1", True),
             ("2.15.1", "2.15.1", True),
             ("<= 1.2.3", "1.2.3.post1", True),
+            ("< 1.2.3.post1", "1.2.3.post1", False),
+            ("< 1.2.3.post1", "1.2.3.post2", False),
         ):
             with self.subTest(range=text, version=version):
                 self.assertIs(expected, advisories.covers(text, version))
@@ -232,6 +234,7 @@ class RangeTests(unittest.TestCase):
             "< 2.0.0-rc.1",
             "2.15",
             "<= 1.2",
+            "> 1",
             "1.0.0 and 1.1.0",
             "< 2.0.0, 1.0.0",
             "< 1.0.0 or",

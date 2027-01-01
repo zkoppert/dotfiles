@@ -39,8 +39,9 @@ def _within(text: str, version: str) -> bool | None:
             LIMIT.fullmatch(term)
             for term in re.split(r"\s*,\s*|\s+and\s+", alternative)
         ]
-        # "<= 1.2" means every 1.2.x to npm, so a short upper bound is unreadable.
-        if any(m and m[1] == "<=" and not EXACT.fullmatch(m[2]) for m in limits):
+        # To npm, "<= 1.2" includes every 1.2.x and "> 1.2" excludes them, so a
+        # short bound there is unreadable.
+        if any(m and m[1] in ("<=", ">") and not EXACT.fullmatch(m[2]) for m in limits):
             return None
         exact = [EXACT.fullmatch(term) for term in re.split(r"\s*,\s*", alternative)]
         target = _key(version)
@@ -64,9 +65,13 @@ def covers(text: Any, version: str) -> bool | None:
     if not isinstance(text, str):
         return None
     hit = _within(text, version)
-    # A post release repackages its base version, so it carries the same flaw.
+    # A post release repackages its base version, so it carries the same flaw,
+    # unless the range itself draws a line between that version's post releases.
     base = version.partition(".post")[0]
-    return hit if hit or base == version else _within(text, base)
+    own_post = rf"(?<![\d.]){re.escape(base.removeprefix('v'))}\.post"
+    if hit or base == version or re.search(own_post, text):
+        return hit
+    return _within(text, base)
 
 
 def _name(ecosystem: str, name: Any) -> str:
